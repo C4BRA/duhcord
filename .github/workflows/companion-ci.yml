@@ -189,8 +189,9 @@ jobs:
         run: |
           set -euo pipefail
           git -c core.hooksPath=/dev/null init Vencord
+          git -C Vencord remote add origin https://github.com/Vendicated/Vencord
           git -C Vencord -c core.hooksPath=/dev/null -c protocol.file.allow=never \
-            fetch --depth 1 https://github.com/Vendicated/Vencord "$VENCORD_COMMIT"
+            fetch --depth 1 origin "$VENCORD_COMMIT"
           git -C Vencord -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
           test "$(git -C Vencord rev-parse HEAD)" = "$VENCORD_COMMIT"
           # src/userplugins is gitignored, so a fresh clone doesn't have it: without mkdir, cp would
