@@ -66,25 +66,21 @@ public final class SecureSession: NSObject, URLSessionDelegate, URLSessionTaskDe
         return ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"].contains(host)
     }
 
-    // The system anchor array is immutable; the lock protects its one-time publication.
-    private struct AnchorArray: @unchecked Sendable {
-        let value: CFArray
-    }
+    // DER-encoded certificates from the macOS System trust domain, read once.
+    private static let systemRootsLock = OSAllocatedUnfairLock<Set<Data>?>(initialState: nil)
 
-    private static let anchorLock = OSAllocatedUnfairLock<AnchorArray?>(initialState: nil)
-
-    /// Apple's built-in roots, read once.
-    private static func setSystemAnchors(on trust: SecTrust) -> Bool {
-        anchorLock.withLock { stored in
-            if let stored {
-                SecTrustSetAnchorCertificates(trust, stored.value)
-                return true
+    /// Apple's built-in roots (System trust domain only — excluding Admin and User roots).
+    private static func systemRootDERs() -> Set<Data>? {
+        systemRootsLock.withLock { stored in
+            if let stored { return stored }
+            var certs: CFArray?
+            let status = SecTrustSettingsCopyCertificates(.system, &certs)
+            guard status == errSecSuccess, let list = certs as? [SecCertificate], !list.isEmpty else {
+                return nil
             }
-            var anchors: CFArray?
-            guard SecTrustCopyAnchorCertificates(&anchors) == errSecSuccess, let anchors else { return false }
-            stored = AnchorArray(value: anchors)
-            SecTrustSetAnchorCertificates(trust, anchors)
-            return true
+            let ders = Set(list.map { SecCertificateCopyData($0) as Data })
+            stored = ders
+            return ders
         }
     }
 
@@ -113,9 +109,22 @@ public final class SecureSession: NSObject, URLSessionDelegate, URLSessionTaskDe
         guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               hostPolicy(space.host),
               let trust = space.serverTrust else { return false }
-        SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, space.host as CFString))
-        guard Self.setSystemAnchors(on: trust) else { return false }
-        SecTrustSetAnchorCertificatesOnly(trust, true)
-        return SecTrustEvaluateWithError(trust, nil)
+        // Run native Apple TLS evaluation (preserving Certificate Transparency and dynamic CA distrusts).
+        guard SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, space.host as CFString)) == errSecSuccess else {
+            return false
+        }
+        guard SecTrustEvaluateWithError(trust, nil) else { return false }
+        // Apple built-in roots evaluate to .unspecified; any User or Admin trust override evaluates to .proceed.
+        var result: SecTrustResultType = .invalid
+        guard SecTrustGetTrustResult(trust, &result) == errSecSuccess, result == .unspecified else {
+            return false
+        }
+        // Defense-in-depth: also confirm the evaluated chain terminates at a System-domain root certificate.
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let root = chain.last,
+              let systemRoots = Self.systemRootDERs() else {
+            return false
+        }
+        return systemRoots.contains(SecCertificateCopyData(root) as Data)
     }
 }

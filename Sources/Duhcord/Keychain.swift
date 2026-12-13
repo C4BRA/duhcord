@@ -61,8 +61,7 @@ enum Keychain {
         case .value(let data):
             guard var vault = cache else { return .denied }
             vault.entries[key] = data
-            cache = vault
-            if persist() {
+            if persist(vault) {
                 if legacyDeleteAttempted.insert(key).inserted {
                     _ = deleteItem(service: service, account: account, allowPrompt: false)
                 }
@@ -94,9 +93,8 @@ enum Keychain {
         guard var vault = cache else { return false }
         let key = entryKey(service: service, account: account)
         vault.entries[key] = data
-        cache = vault
+        guard persist(vault) else { return false }
         deniedKeys.remove(key)
-        guard persist() else { return false }
         if legacyDeleteAttempted.insert(key).inserted {
             _ = deleteItem(service: service, account: account, allowPrompt: false)
         }
@@ -106,8 +104,7 @@ enum Keychain {
     static func delete(service: String, account: String) {
         if prepare(), var vault = cache {
             vault.entries.removeValue(forKey: entryKey(service: service, account: account))
-            cache = vault
-            _ = persist()
+            _ = persist(vault)
         }
         _ = deleteItem(service: service, account: account, allowPrompt: true)
     }
@@ -219,6 +216,10 @@ enum Keychain {
             if case .ready = result { claim(data, readFrom: service) }
             return result
         case .missing:
+            // If a pending item disappeared externally, still try reading the main vault before creating a blank one.
+            if service == pendingService {
+                return prompt(service: vaultService)
+            }
             cache = Vault()
             slot = vaultService
             return .ready
@@ -269,8 +270,7 @@ enum Keychain {
         guard let vault = try? JSONDecoder().decode(Vault.self, from: data) else {
             guard writeItem(service: corruptService, account: vaultAccount, data: data) else { return .denied }
             slot = service
-            cache = Vault()
-            guard persist() else {
+            guard persist(Vault()) else {
                 cache = nil
                 return .denied
             }
@@ -286,8 +286,9 @@ enum Keychain {
     }
 
     @discardableResult
-    private static func persist() -> Bool {
-        guard var vault = cache, let slotData = encoded(&vault) else { return false }
+    private static func persist(_ candidate: Vault) -> Bool {
+        var vault = candidate
+        guard let slotData = encoded(&vault) else { return false }
         guard writeItem(service: slot, account: vaultAccount, data: slotData) else { return false }
         cache = vault
         return true

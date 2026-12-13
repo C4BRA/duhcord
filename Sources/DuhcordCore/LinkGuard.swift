@@ -20,16 +20,19 @@ public enum LinkGuard {
     /// `shownText` is the text the link was displayed as, for masked links.
     public static func check(_ url: URL, shownText: String? = nil) -> Verdict {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              let host = url.host?.lowercased(), !host.isEmpty else {
+              let rawHost = url.host?.lowercased(), !rawHost.isEmpty else {
             return .block("Duhcord only opens web links.")
         }
+        // A trailing DNS root dot (e.g. "discord.com.") resolves to the same host in browsers.
+        let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+        guard !host.isEmpty else { return .block("Duhcord only opens web links.") }
 
         var reasons: [String] = []
 
         if isOfficial(host) {
-            // Browsers resolve "." and ".." and ignore empty segments, so check the path the way they will see it:
-            // otherwise discord.com/./ra/… would slip past the checks below.
-            let segments = url.standardized.path.lowercased().split(separator: "/").map(String.init)
+            // Browsers percent-decode "%2e" before resolving "." and ".." segments, whereas URL.standardized
+            // runs before percent-decoding. Collapse dot-segments on decoded segments so /x/%2e%2e/ra/... is caught.
+            let segments = normalizedPathSegments(of: url)
             // discord.com/ra/… is someone's QR login code as a link. Approving it logs *them* in as you.
             if segments.first == "ra" {
                 return .block("This is a Discord login link. Opening it and approving would log someone else into your account. It's a common scam, so Duhcord never opens these.")
@@ -43,9 +46,9 @@ public enum LinkGuard {
             } else if looksLikeDiscord(host) {
                 reasons.append("\(host) is not a Discord website, but its name imitates one. Fake Discord sites steal accounts.")
             }
-            if url.user != nil || url.password != nil {
-                reasons.append("The link hides its real destination (\(host)).")
-            }
+        }
+        if url.user != nil || url.password != nil {
+            reasons.append("The link hides its real destination (\(host)).")
         }
 
         if let shownText, let shownHost = hostMentioned(in: shownText), !sameSite(shownHost, host) {
@@ -55,22 +58,46 @@ public enum LinkGuard {
         return reasons.isEmpty ? .open : .warn(reasons)
     }
 
-    // MARK: - OAuth
+    // MARK: - Path & OAuth
+
+    /// Resolves "." and ".." segments after percent-decoding (matching WHATWG browser URL parsing),
+    /// treating both raw "/" and percent-encoded "%2f" as separators.
+    static func normalizedPathSegments(of url: URL) -> [String] {
+        let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? url.path
+        let decoded = rawPath.removingPercentEncoding ?? rawPath
+        var resolved: [String] = []
+        for piece in decoded.lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }) {
+            let segment = String(piece)
+            switch segment {
+            case "", ".":
+                continue
+            case "..":
+                if !resolved.isEmpty { resolved.removeLast() }
+            default:
+                resolved.append(segment)
+            }
+        }
+        return resolved
+    }
 
     static func isOAuthAuthorize(_ segments: [String]) -> Bool {
-        guard let i = segments.firstIndex(of: "oauth2") else { return false }
-        return segments.dropFirst(i + 1).first == "authorize"
+        zip(segments, segments.dropFirst()).contains { $0 == "oauth2" && $1 == "authorize" }
     }
 
     /// Explains what an "Authorize" link would let the app do, in plain words.
     static func oauthReasons(_ url: URL) -> [String] {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        func values(_ name: String) -> [String] {
+            items.filter { $0.name.lowercased() == name }.compactMap(\.value)
+        }
 
-        let scopes = Set((value("scope") ?? "").split(whereSeparator: { $0 == " " || $0 == "+" }).map { String($0).lowercased() })
+        // Union every `scope` parameter and bitwise-OR every `permissions` parameter so duplicates can't hide grants.
+        let scopes = Set(values("scope").flatMap {
+            $0.split(whereSeparator: { $0 == " " || $0 == "+" }).map { String($0).lowercased() }
+        })
         var reasons = ["This link asks you to authorize an app on your Discord account. Approving gives the app lasting access until you remove it under Settings → Authorized Apps."]
 
-        let permissions = UInt64(value("permissions") ?? "") ?? 0
+        let permissions = values("permissions").reduce(UInt64(0)) { $0 | (UInt64($1) ?? 0) }
         if scopes.contains("bot") {
             if permissions & Permissions.administrator != 0 {
                 reasons.append("It adds a bot with ADMINISTRATOR permission to a server you choose: full control of that server, including banning everyone and deleting every channel.")

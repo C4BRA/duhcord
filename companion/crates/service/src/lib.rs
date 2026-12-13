@@ -373,8 +373,21 @@ impl Service {
                 })
             }
             BridgeEvent::Open { conn, channel } => {
-                let user = self.lock().connections.get(&conn).map(|c| c.user_id);
-                if let Some(user_id) = user {
+                let target = {
+                    let inner = self.lock();
+                    if inner.session_locked {
+                        None
+                    } else {
+                        inner.connections.get(&conn).and_then(|c| {
+                            let has_dm = matches!(
+                                inner.accounts.get(&c.user_id),
+                                Some(Account::Open(engine)) if engine.dm(channel).is_some()
+                            );
+                            has_dm.then_some(c.user_id)
+                        })
+                    }
+                };
+                if let Some(user_id) = target {
                     self.emit(UiEvent::OpenChat {
                         user_id: user_id.to_string(),
                         channel_id: channel.to_string(),
@@ -730,6 +743,7 @@ impl Service {
     }
 
     pub fn chat(&self, user_id: UserId, channel: ChannelId) -> Result<ChatDto, ServiceError> {
+        let locked = self.is_locked();
         self.read(user_id, |engine| {
             let dm = engine.dm(channel).ok_or(ServiceError::NoChat)?;
             let keys = engine
@@ -744,27 +758,31 @@ impl Service {
                 class: class_name(key.class),
                 trust: trust_name(key.trust),
             };
-            let messages = engine
-                .view(channel)
-                .iter()
-                .map(|view| MessageDto {
-                    id: view.id.to_string(),
-                    from_me: view.from_me,
-                    text: view.text.clone(),
-                    warnings: view.warnings.iter().map(|warning| warning.text()).collect(),
-                    trusted: view.trusted,
-                    images: if view.trusted {
-                        view.images
-                            .iter()
-                            .map(|image| image.attachment_id.clone())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
-                    unsupported_video: view.unsupported_video,
-                    timestamp_ms: (view.id >> 22) + DISCORD_EPOCH_MS,
-                })
-                .collect();
+            let messages = if locked {
+                Vec::new()
+            } else {
+                engine
+                    .view(channel)
+                    .iter()
+                    .map(|view| MessageDto {
+                        id: view.id.to_string(),
+                        from_me: view.from_me,
+                        text: view.text.clone(),
+                        warnings: view.warnings.iter().map(|warning| warning.text()).collect(),
+                        trusted: view.trusted,
+                        images: if view.trusted {
+                            view.images
+                                .iter()
+                                .map(|image| image.attachment_id.clone())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
+                        unsupported_video: view.unsupported_video,
+                        timestamp_ms: (view.id >> 22) + DISCORD_EPOCH_MS,
+                    })
+                    .collect()
+            };
             let status = engine.status(channel);
             let peer_id = dm.peer.id;
             let class_of = |class: duhcord_private_protocol::ClientClass| match class {
@@ -954,6 +972,9 @@ impl Service {
         key: &str,
         accept: bool,
     ) -> Result<(), ServiceError> {
+        if self.is_locked() {
+            return Err(ServiceError::SessionLocked);
+        }
         let key = parse_key(key)?;
         let channels = {
             let mut inner = self.lock();
@@ -1101,6 +1122,9 @@ impl Service {
         message: MessageId,
         attachment_id: &str,
     ) -> Result<ImageData, ServiceError> {
+        if self.is_locked() {
+            return Err(ServiceError::SessionLocked);
+        }
         let image = self.read(user_id, |engine| {
             engine
                 .view(channel)

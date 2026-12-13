@@ -42,6 +42,7 @@ async fn start(
     tokio::sync::mpsc::UnboundedReceiver<BridgeEvent>,
     PathBuf,
 ) {
+    Store::use_mock_keyring();
     let path = test_dir(label);
     std::fs::create_dir_all(&path).unwrap();
     let (handle, events) = Bridge::start(&path, BridgeConfig::default()).await.unwrap();
@@ -89,15 +90,48 @@ async fn next_json(socket: &mut ClientSocket) -> Option<Value> {
     }
 }
 
-fn hello(token: Option<&str>) -> Value {
+const CLIENT_NONCE: [u8; 16] = [0x42; 16];
+
+fn hello_v2() -> Value {
     json!({
         "t": "hello",
         "v": BRIDGE_VERSION,
         "host": "vencord",
         "plugin": "1.0.0",
         "userId": "123456789",
-        "token": token
+        "clientNonce": URL_SAFE_NO_PAD.encode(CLIENT_NONCE),
     })
+}
+
+async fn send_hello_verify_challenge_and_auth(
+    handle: &BridgeHandle,
+    socket: &mut ClientSocket,
+    token: Option<&str>,
+) {
+    send_json(socket, hello_v2()).await;
+    let challenge = next_json(socket).await.unwrap();
+    assert_eq!(challenge["t"], "challenge");
+    assert_eq!(challenge["companionKey"], handle.companion_key());
+    let server_nonce = URL_SAFE_NO_PAD
+        .decode(challenge["serverNonce"].as_str().unwrap())
+        .unwrap();
+    let pubkey = URL_SAFE_NO_PAD
+        .decode(challenge["companionKey"].as_str().unwrap())
+        .unwrap();
+    let sig = URL_SAFE_NO_PAD
+        .decode(challenge["sig"].as_str().unwrap())
+        .unwrap();
+    let transcript = bridge_auth_transcript(
+        handle.local_addr().port(),
+        123_456_789,
+        "vencord",
+        &CLIENT_NONCE,
+        &server_nonce,
+    );
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pubkey)
+        .verify(&transcript, &sig)
+        .expect("challenge signature must verify");
+    send_json(socket, json!({"t": "auth", "token": token})).await;
 }
 
 async fn pairing_requested(
@@ -135,6 +169,7 @@ async fn approve(
     handle.approve_pairing(conn).unwrap();
     let paired = next_json(socket).await.unwrap();
     assert_eq!(paired["t"], "paired");
+    assert_eq!(paired["companionKey"], handle.companion_key());
     let token = URL_SAFE_NO_PAD
         .decode(paired["token"].as_str().unwrap())
         .unwrap();
@@ -150,6 +185,30 @@ fn outgoing_send_and_edit_require_protocol_content() {
             nonce: "1".to_owned(),
             channel_id: 2,
             content: "not encrypted".to_owned(),
+        }),
+        Err(BridgeError::NotPrivate)
+    ));
+    let valid_handshake = protocol::handshake_content(&protocol::Handshake {
+        key: protocol::PrivateKey::generate().public_key(),
+        wants_reply: true,
+        class: protocol::ClientClass::Companion,
+        host: protocol::Host::VENCORD,
+        features: protocol::Features::COMPANION_V1,
+        accepted_key_ids: Vec::new(),
+    });
+    assert!(validate_frame(&CompanionFrame::Send {
+        nonce: "1".to_owned(),
+        channel_id: 2,
+        content: valid_handshake.clone(),
+    })
+    .is_ok());
+    // Plaintext prepended before a valid dhc3: last line must be rejected.
+    let last_line = valid_handshake.rsplit('\n').next().unwrap();
+    assert!(matches!(
+        validate_frame(&CompanionFrame::Send {
+            nonce: "1".to_owned(),
+            channel_id: 2,
+            content: format!("leaked plaintext\n{last_line}"),
         }),
         Err(BridgeError::NotPrivate)
     ));
@@ -187,7 +246,7 @@ async fn unpaired_frames_receive_error_and_unknown_types_are_ignored_after_pairi
     send_json(&mut socket, json!({"t":"dm"})).await;
     assert_eq!(next_json(&mut socket).await.unwrap()["code"], "unpaired");
 
-    send_json(&mut socket, hello(None)).await;
+    send_hello_verify_challenge_and_auth(&handle, &mut socket, None).await;
     let token = approve(&handle, &mut events, &mut socket).await;
     assert_eq!(token.len(), 32);
     assert!(matches!(
@@ -209,13 +268,13 @@ async fn approved_pairing_token_works_on_reconnect_and_revocation_rejects_it() {
     let _guard = TEST_LOCK.lock().await;
     let (handle, mut events, path) = start("pairing").await;
     let mut first = connect(&handle, None, None).await.unwrap();
-    send_json(&mut first, hello(None)).await;
+    send_hello_verify_challenge_and_auth(&handle, &mut first, None).await;
     let token = approve(&handle, &mut events, &mut first).await;
     first.close(None).await.unwrap();
 
     let token_string = URL_SAFE_NO_PAD.encode(&token);
     let mut reconnected = connect(&handle, None, None).await.unwrap();
-    send_json(&mut reconnected, hello(Some(&token_string))).await;
+    send_hello_verify_challenge_and_auth(&handle, &mut reconnected, Some(&token_string)).await;
     assert_eq!(next_json(&mut reconnected).await.unwrap()["t"], "ready");
 
     let token_hash = Store::pairing_hash(&token);
@@ -223,7 +282,7 @@ async fn approved_pairing_token_works_on_reconnect_and_revocation_rejects_it() {
     assert!(reconnected.next().await.is_some());
 
     let mut revoked = connect(&handle, None, None).await.unwrap();
-    send_json(&mut revoked, hello(Some(&token_string))).await;
+    send_hello_verify_challenge_and_auth(&handle, &mut revoked, Some(&token_string)).await;
     assert_eq!(next_json(&mut revoked).await.unwrap()["t"], "pairing");
     let _ = pairing_requested(&mut events).await;
 
@@ -276,9 +335,13 @@ async fn bridge_binds_only_loopback_and_falls_back_when_default_port_is_busy() {
     let config: Value =
         serde_json::from_slice(&std::fs::read(path.join("bridge.json")).unwrap()).unwrap();
     assert_eq!(config["port"], handle.local_addr().port());
-    assert_eq!(config["version"], 1);
+    assert_eq!(config["version"], BRIDGE_VERSION);
     drop(blocked);
     handle.shutdown().await;
+    assert!(
+        !path.join("bridge.json").exists(),
+        "bridge.json removed on shutdown"
+    );
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -313,9 +376,12 @@ async fn ten_bad_frames_close_the_connection() {
 async fn mismatched_bridge_versions_say_which_side_to_update() {
     let _guard = TEST_LOCK.lock().await;
     let (handle, _events, path) = start("versions").await;
-    for (version, code) in [(1, "plugin-outdated"), (3, "companion-outdated")] {
+    for (version, code) in [
+        (BRIDGE_VERSION - 1, "plugin-outdated"),
+        (BRIDGE_VERSION + 1, "companion-outdated"),
+    ] {
         let mut socket = connect(&handle, None, None).await.unwrap();
-        let mut frame = hello(None);
+        let mut frame = hello_v2();
         frame["v"] = json!(version);
         send_json(&mut socket, frame).await;
         assert_eq!(next_json(&mut socket).await.unwrap()["code"], code);

@@ -6,8 +6,9 @@
 # certificate in your keychain (see scripts/create-signing-certificate.sh), else ad-hoc.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
 APP="${1:?Usage: scripts/sign-bundle.sh <path/to/Duhcord.app>}"
+case "$APP" in /*) ;; *) APP="$PWD/$APP" ;; esac
+cd "$(dirname "$0")/.."
 XPC="$APP/Contents/XPCServices/com.duhcord.app.Updater.xpc"
 VOICE="$APP/Contents/XPCServices/com.duhcord.app.Voice.xpc"
 MEDIA_DECODER="$APP/Contents/XPCServices/com.duhcord.app.MediaDecoder.xpc"

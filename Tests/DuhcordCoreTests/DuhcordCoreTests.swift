@@ -716,11 +716,29 @@ final class MarkdownPerformanceTests: XCTestCase {
 
 final class LinkGuardNormalizationTests: XCTestCase {
     func testDotSegmentsDontBypassChecks() {
-        for link in ["https://discord.com/./ra/abc", "https://discord.com/x/../ra/abc", "https://discord.com//ra/abc"] {
+        for link in [
+            "https://discord.com/./ra/abc",
+            "https://discord.com/x/../ra/abc",
+            "https://discord.com//ra/abc",
+            "https://discord.com/x/%2e%2e/ra/abc",
+            "https://discord.com/%2e/ra/abc",
+            "https://discord.com./ra/abc",
+        ] {
             guard case .block = LinkGuard.check(URL(string: link)!) else { return XCTFail(link) }
         }
         guard case .warn = LinkGuard.check(URL(string: "https://discord.com/oauth2/authorize/.?client_id=1&scope=bot")!) else { return XCTFail() }
         guard case .warn = LinkGuard.check(URL(string: "https://discord.com/api/v10/oauth2/authorize?client_id=1&scope=identify")!) else { return XCTFail() }
+        guard case .warn = LinkGuard.check(URL(string: "https://discord.com/oauth2/x/%2e%2e/authorize?client_id=1&scope=bot&permissions=8")!) else { return XCTFail() }
+        guard case .warn = LinkGuard.check(URL(string: "https://discord.com/oauth2/foo/oauth2/authorize?client_id=1&scope=identify")!) else { return XCTFail() }
+        guard case .warn = LinkGuard.check(URL(string: "https://discord.com./oauth2/authorize?client_id=1&scope=identify")!) else { return XCTFail() }
+        guard case .warn(let dupReasons) = LinkGuard.check(
+            URL(string: "https://discord.com/oauth2/authorize?scope=identify&scope=bot+guilds.join&permissions=0&permissions=8")!
+        ) else { return XCTFail("duplicate query params must still warn") }
+        XCTAssertTrue(dupReasons.joined(separator: " ").contains("ADMINISTRATOR"))
+        XCTAssertTrue(dupReasons.joined(separator: " ").contains("join servers"))
+        guard case .warn = LinkGuard.check(URL(string: "https://safe.example@discord.com/channels/@me")!) else {
+            return XCTFail("userinfo on official host must warn")
+        }
     }
 }
 

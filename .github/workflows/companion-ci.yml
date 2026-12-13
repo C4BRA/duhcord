@@ -14,6 +14,7 @@ on:
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-guard.yml"
+      - ".github/workflows/refresh-update-manifest.yml"
   pull_request:
     paths:
       - "companion/**"
@@ -23,6 +24,7 @@ on:
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-guard.yml"
+      - ".github/workflows/refresh-update-manifest.yml"
   workflow_dispatch:
 
 permissions:
@@ -49,31 +51,61 @@ jobs:
       - name: Check the workflow boundaries
         run: |
           set -euo pipefail
-          fail() { echo "::error::$1"; exit 1; }
-          companion=(.github/workflows/companion-*.yml .github/workflows/interop.yml)
-          # Companion workflows run third-party npm and cargo code: no Duhcord secrets, no Duhcord release environment.
-          if grep -nE 'secrets\.DUHCORD_|environment:[[:space:]]*release[[:space:]]*$' "${companion[@]}"; then
-            fail "a companion workflow references Duhcord's signing/update secrets or its release environment"
-          fi
-          # Every action is pinned to a commit, as in Duhcord's workflows.
-          if grep -nE '^\s*-?\s*uses:\s*[^ ]+@' .github/workflows/*.yml | grep -vE '@[0-9a-f]{40}( |$)'; then
-            fail "an action isn't pinned to a full commit SHA"
-          fi
-          # Companion tags must never trigger Duhcord's release (which fires on v* tags), and vice versa.
-          grep -qE "tags: \['v\*'\]" .github/workflows/release.yml || fail "Duhcord's release trigger changed; re-check tag separation"
-          grep -qE 'companion-v\*' .github/workflows/companion-release.yml || fail "companion releases must use companion-v* tags"
-          # Companion releases live in this repository too: they must never become the "latest" release that
-          # Duhcord's updater reads.
-          grep -q -- '--prerelease --latest=false' .github/workflows/companion-release.yml \
-            || fail "companion releases must be created with --prerelease --latest=false"
-          test -f .github/workflows/release-guard.yml || fail "release-guard.yml is missing"
-          # Duhcord's signed builds must not restore caches that companion jobs could have written.
-          if grep -n 'actions/cache' .github/workflows/release.yml; then
-            fail "Duhcord's release workflow must not restore CI caches"
-          fi
-          # Duhcord's Swift package must not reach into companion/.
-          if grep -n 'companion' Package.swift; then fail "Package.swift references companion/"; fi
-          echo "boundaries ok"
+          python3 - <<'PY'
+          import glob, pathlib, re, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          workflows = sorted(glob.glob(".github/workflows/*.yml"))
+          companion = {p for p in workflows if pathlib.Path(p).name.startswith("companion-") or pathlib.Path(p).name == "interop.yml"}
+          duhcord = {".github/workflows/ci.yml", ".github/workflows/release.yml", ".github/workflows/refresh-update-manifest.yml"}
+
+          for path in workflows:
+              text = pathlib.Path(path).read_text(encoding="utf-8")
+              # Every action must be pinned to a full 40-char commit SHA.
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  m = re.match(r"^\s*-?\s*uses:\s*(\S+)", line)
+                  if m and "@" in m.group(1):
+                      ref = m.group(1).split("@", 1)[1]
+                      if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                          fail(f"{path}:{lineno}: action {m.group(1)} is not pinned to a 40-char commit SHA")
+
+              if path in companion:
+                  if re.search(r"secrets(?:\.|\[\s*['\"])DUHCORD_", text):
+                      fail(f"{path} references a Duhcord secret")
+                  if re.search(r"(?m)^\s*(?:environment|name):\s*['\"]?release['\"]?\s*(?:#.*)?$", text):
+                      fail(f"{path} references Duhcord's release environment")
+
+              if path in duhcord:
+                  if re.search(r"secrets(?:\.|\[\s*['\"])COMPANION_", text):
+                      fail(f"{path} references a Companion secret")
+                  if re.search(r"(?m)^\s*(?:environment|name):\s*['\"]?companion-release['\"]?\s*(?:#.*)?$", text):
+                      fail(f"{path} references the companion-release environment")
+
+          ci_text = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+          if re.search(r"secrets(?:\.|\[\s*['\"])DUHCORD_(?:SIGNING_|UPDATE_)", ci_text):
+              fail("ci.yml must build ad-hoc and never reference production signing or update secrets")
+
+          release_text = pathlib.Path(".github/workflows/release.yml").read_text(encoding="utf-8")
+          if "tags: ['v*']" not in release_text:
+              fail("Duhcord's release trigger changed; re-check tag separation")
+          if "actions/cache" in release_text:
+              fail("Duhcord's release workflow must not restore CI caches")
+
+          comp_rel = pathlib.Path(".github/workflows/companion-release.yml").read_text(encoding="utf-8")
+          if "companion-v*" not in comp_rel:
+              fail("companion releases must use companion-v* tags")
+          if "--prerelease --latest=false" not in comp_rel:
+              fail("companion releases must be created with --prerelease --latest=false")
+
+          if not pathlib.Path(".github/workflows/release-guard.yml").is_file():
+              fail("release-guard.yml is missing")
+          if "companion" in pathlib.Path("Package.swift").read_text(encoding="utf-8"):
+              fail("Package.swift references companion/")
+          print("boundaries ok")
+          PY
 
   rust:
     name: Rust (${{ matrix.os }})
@@ -151,8 +183,16 @@ jobs:
           name: companion-plugins
           path: dist
       - name: Build Vencord with the userplugin
+        env:
+          # Pinned commit on Vendicated/Vencord main (update deliberately after review).
+          VENCORD_COMMIT: 7d6d15f29979cd557232362909290060dbc22cdc
         run: |
-          git clone --depth 1 https://github.com/Vendicated/Vencord
+          set -euo pipefail
+          git -c core.hooksPath=/dev/null init Vencord
+          git -C Vencord -c core.hooksPath=/dev/null -c protocol.file.allow=never \
+            fetch --depth 1 https://github.com/Vendicated/Vencord "$VENCORD_COMMIT"
+          git -C Vencord -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+          test "$(git -C Vencord rev-parse HEAD)" = "$VENCORD_COMMIT"
           # src/userplugins is gitignored, so a fresh clone doesn't have it: without mkdir, cp would
           # turn the plugin folder itself into userplugins/ and Vencord would load its files as plugins.
           mkdir -p Vencord/src/userplugins
@@ -160,7 +200,7 @@ jobs:
           test -f Vencord/src/userplugins/duhcordPrivate/index.ts
           cd Vencord
           corepack enable
-          pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --ignore-scripts
           pnpm build
           pnpm exec tsc --noEmit -p . 2>&1 | tee tsc.log || true
           if grep -n "userplugins/duhcordPrivate" tsc.log; then

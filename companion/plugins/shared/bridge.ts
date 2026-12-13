@@ -77,6 +77,8 @@ export interface Adapter {
   sendMessage(channelId: string, content: string): Promise<string>;
   editMessage(channelId: string, messageId: string, content: string): Promise<void>;
   deleteMessage(channelId: string, messageId: string): Promise<void>;
+  /** Returns false when `messageId` is known locally to be a non-private message (blocks edit/delete). */
+  canModifyMessage?(channelId: string, messageId: string): boolean;
   /** Messages before `before` (or the newest when null), oldest → newest. */
   loadHistory(channelId: string, before: string | null): Promise<History>;
   /** Re-reports the open DM after (re)connecting. */
@@ -89,17 +91,131 @@ export interface Adapter {
   log?(...args: unknown[]): void;
 }
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 export const DEFAULT_PORTS = [47823, 47824, 47825, 47826, 47827];
+const NOTICE = "-# encrypted messaging by C4BRA/duhcord 🤫";
 const PREFIX = "dhc3:";
+const DENSE_TEXT = /^[\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uC03F]+[\uC040-\uC0BF]?$/;
+const MIN_DENSE_SCALARS = 22; // smallest valid v3 frame is a 40-byte handshake = 22 DenseText scalars
 const SNOWFLAKE = /^\d{1,20}$/;
 const OPEN = 1;
+const ED25519_SPKI_PREFIX = Uint8Array.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+
+interface StoredPairing {
+  token: string;
+  companionKey: string;
+}
+
+export function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function decodeBase64Url(text: string): Uint8Array<ArrayBuffer> | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(text)) return null;
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (text.length % 4)) % 4);
+  try {
+    const binary = atob(padded);
+    const out = new Uint8Array(new ArrayBuffer(binary.length));
+    for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** Exact transcript signed by the companion's Ed25519 bridge-identity key (spec/BRIDGE.md). */
+export function bridgeAuthTranscript(
+  port: number,
+  userId: string,
+  host: string,
+  clientNonce: Uint8Array,
+  serverNonce: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  const enc = new TextEncoder();
+  const prefix = enc.encode("duhcord-bridge-v3\0");
+  const portBytes = new Uint8Array([(port >> 8) & 0xff, port & 0xff]);
+  const userBytes = enc.encode(userId);
+  const hostBytes = enc.encode(host);
+  const zero = new Uint8Array([0]);
+  const total = prefix.length + 2 + userBytes.length + 1 + hostBytes.length + 1 + clientNonce.length + 1 + serverNonce.length;
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const part of [prefix, portBytes, userBytes, zero, hostBytes, zero, clientNonce, zero, serverNonce]) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+export async function verifyCompanionChallenge(
+  companionKeyB64: string,
+  sigB64: string,
+  transcript: Uint8Array<ArrayBuffer>,
+): Promise<boolean> {
+  const pub = decodeBase64Url(companionKeyB64);
+  const sig = decodeBase64Url(sigB64);
+  if (!pub || pub.length !== 32 || !sig || sig.length !== 64) return false;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return false;
+  const spki = new Uint8Array(new ArrayBuffer(ED25519_SPKI_PREFIX.length + pub.length));
+  spki.set(ED25519_SPKI_PREFIX);
+  spki.set(pub, ED25519_SPKI_PREFIX.length);
+  try {
+    const key = await subtle.importKey("spki", spki, { name: "Ed25519" }, false, ["verify"]);
+    return await subtle.verify({ name: "Ed25519" }, key, sig, transcript);
+  } catch {
+    return false;
+  }
+}
+
+export function parseStoredPairing(raw: string | null): StoredPairing | null {
+  if (!raw || !raw.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.token === "string" &&
+      parsed.token.length > 0 &&
+      typeof parsed.companionKey === "string" &&
+      decodeBase64Url(parsed.companionKey)?.length === 32
+    ) {
+      return { token: parsed.token, companionKey: parsed.companionKey };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function serializeStoredPairing(pairing: StoredPairing): string {
+  return JSON.stringify({ token: pairing.token, companionKey: pairing.companionKey });
+}
 
 /** True when Duhcord would read this content as a private frame (spec/PROTOCOL.md §1). */
 export function isPrivateContent(content: unknown): content is string {
-  if (typeof content !== "string" || content.length > 2000) return false;
+  if (typeof content !== "string" || content.length > 2000 || content.includes("\r")) return false;
   const lastLine = content.slice(content.lastIndexOf("\n") + 1);
-  return lastLine.startsWith(PREFIX) && lastLine.length > PREFIX.length;
+  if (!lastLine.startsWith(PREFIX)) return false;
+  const payload = lastLine.slice(PREFIX.length);
+  return payload.length > 0 && DENSE_TEXT.test(payload);
+}
+
+/** Strict outbound guard for send/edit: allows only exact NOTICE+\ndhc3:<DenseText> or dhc3:<DenseText>. */
+export function isStrictPrivateFrame(content: unknown): content is string {
+  if (typeof content !== "string" || content.length > 2000 || content.includes("\r")) return false;
+  const withNotice = `${NOTICE}\n${PREFIX}`;
+  let payload: string;
+  if (content.startsWith(withNotice)) {
+    payload = content.slice(withNotice.length);
+  } else if (content.startsWith(PREFIX)) {
+    payload = content.slice(PREFIX.length);
+  } else {
+    return false;
+  }
+  if (payload.includes("\n")) return false;
+  return payload.length >= MIN_DENSE_SCALARS && DENSE_TEXT.test(payload);
 }
 
 export function isSnowflake(value: unknown): value is string {
@@ -116,6 +232,12 @@ export class DuhcordBridge {
   private stopped = true;
   private userId: string | null = null;
   private retry = 0;
+  private connectGen = 0;
+  private activePort: number | null = null;
+  private clientNonce: Uint8Array | null = null;
+  private verifiedCompanionKey: string | null = null;
+  private awaitingChallenge = false;
+  private awaitingPairing = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly statuses = new Map<string, Status>();
   private readonly dms = new Map<string, Dm>();
@@ -148,9 +270,17 @@ export class DuhcordBridge {
   stop(): void {
     const wasRunning = !this.stopped;
     this.stopped = true;
+    this.connectGen += 1;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.ready = false;
+    this.activePort = null;
+    this.clientNonce = null;
+    this.verifiedCompanionKey = null;
+    this.awaitingChallenge = false;
+    this.awaitingPairing = false;
+    this.statuses.clear();
+    this.dms.clear();
     const socket = this.socket;
     this.socket = null;
     if (socket) {
@@ -198,21 +328,32 @@ export class DuhcordBridge {
 
   /** The user clicked the plugin's Private button: the companion brings that chat forward. */
   open(channelId: string): void {
-    if (isSnowflake(channelId)) this.send({ t: "open", channelId });
+    if (isSnowflake(channelId) && this.dms.has(channelId)) this.send({ t: "open", channelId });
   }
 
   private send(frame: Record<string, unknown>): boolean {
     if (!this.ready || !this.socket || this.socket.readyState !== OPEN) return false;
-    this.socket.send(JSON.stringify(frame));
-    return true;
+    try {
+      this.socket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  private raw(frame: Record<string, unknown>): void {
-    if (this.socket && this.socket.readyState === OPEN) this.socket.send(JSON.stringify(frame));
+  private raw(socket: SocketLike, frame: Record<string, unknown>): boolean {
+    if (this.socket !== socket || socket.readyState !== OPEN) return false;
+    try {
+      socket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async connect(): Promise<void> {
     if (this.stopped || !this.userId) return;
+    const gen = ++this.connectGen;
     const userId = this.userId;
     let ports: number[];
     try {
@@ -220,6 +361,7 @@ export class DuhcordBridge {
     } catch {
       ports = DEFAULT_PORTS;
     }
+    if (this.stopped || this.connectGen !== gen || this.userId !== userId) return;
     if (ports.length === 0) ports = DEFAULT_PORTS;
     const port = ports[this.retry % ports.length];
     let socket: SocketLike;
@@ -231,40 +373,44 @@ export class DuhcordBridge {
       return;
     }
     this.socket = socket;
-    socket.onopen = async () => {
-      if (this.socket !== socket) return;
-      let token: string | null = null;
-      try {
-        token = await this.adapter.loadToken(userId);
-      } catch {
-        token = null;
-      }
-      if (this.socket !== socket) return;
-      socket.send(
-        JSON.stringify({
-          t: "hello",
-          v: PROTOCOL_VERSION,
-          host: this.adapter.host,
-          plugin: this.adapter.pluginVersion,
-          userId,
-          token: typeof token === "string" && token.length > 0 ? token : null,
-        }),
-      );
+    this.activePort = port;
+    this.verifiedCompanionKey = null;
+    this.awaitingChallenge = false;
+    this.awaitingPairing = false;
+    socket.onopen = () => {
+      if (this.socket !== socket || this.connectGen !== gen) return;
+      const nonce = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(nonce);
+      this.clientNonce = nonce;
+      this.awaitingChallenge = true;
+      this.raw(socket, {
+        t: "hello",
+        v: PROTOCOL_VERSION,
+        host: this.adapter.host,
+        plugin: this.adapter.pluginVersion,
+        userId,
+        clientNonce: encodeBase64Url(nonce),
+      });
     };
     socket.onmessage = (event) => {
-      if (this.socket !== socket || typeof event.data !== "string") return;
+      if (this.socket !== socket || this.connectGen !== gen || typeof event.data !== "string") return;
       let frame: Record<string, unknown>;
       try {
         frame = JSON.parse(event.data);
       } catch {
         return;
       }
-      void this.handle(frame).catch((error) => this.adapter.log?.("bridge frame failed", error));
+      void this.handle(socket, gen, frame).catch((error) => this.adapter.log?.("bridge frame failed", error));
     };
     socket.onerror = () => {};
     socket.onclose = () => {
       if (this.socket !== socket) return;
       this.socket = null;
+      this.activePort = null;
+      this.clientNonce = null;
+      this.verifiedCompanionKey = null;
+      this.awaitingChallenge = false;
+      this.awaitingPairing = false;
       const wasReady = this.ready;
       this.ready = false;
       if (wasReady) this.adapter.onConnection?.(false);
@@ -285,15 +431,43 @@ export class DuhcordBridge {
     }, delay);
   }
 
-  private async handle(frame: Record<string, unknown>): Promise<void> {
+  private async handle(socket: SocketLike, gen: number, frame: Record<string, unknown>): Promise<void> {
+    if (this.socket !== socket || this.connectGen !== gen) return;
     switch (frame.t) {
+      case "challenge":
+        return this.onChallenge(socket, gen, frame);
       case "pairing":
-        if (typeof frame.code === "string" && /^\d{6}$/.test(frame.code)) this.adapter.onPairing?.(frame.code);
+        if (!this.verifiedCompanionKey || this.ready) return;
+        if (typeof frame.code === "string" && /^\d{6}$/.test(frame.code)) {
+          this.awaitingPairing = true;
+          this.adapter.onPairing?.(frame.code);
+        }
         return;
       case "paired":
-        if (typeof frame.token === "string" && this.userId) await this.adapter.saveToken(this.userId, frame.token);
+        if (!this.awaitingPairing || !this.verifiedCompanionKey || this.ready) return;
+        if (
+          typeof frame.token === "string" &&
+          frame.token.length > 0 &&
+          frame.companionKey === this.verifiedCompanionKey &&
+          this.userId
+        ) {
+          this.awaitingPairing = false;
+          await this.adapter.saveToken(
+            this.userId,
+            serializeStoredPairing({ token: frame.token, companionKey: this.verifiedCompanionKey }),
+          );
+        }
         return;
       case "ready":
+        // Refuse `ready` unless the companion proved its Ed25519 bridge identity via `challenge`.
+        if (!this.verifiedCompanionKey || this.awaitingChallenge || this.awaitingPairing) {
+          try {
+            socket.close(1008, "unauthenticated server");
+          } catch {
+            /* already closed */
+          }
+          return;
+        }
         this.ready = true;
         this.retry = 0;
         this.adapter.onPairing?.(null);
@@ -304,7 +478,10 @@ export class DuhcordBridge {
       case "error":
         if (frame.code === "denied") {
           this.adapter.onPairing?.(null);
-          if (this.userId) await this.adapter.saveToken(this.userId, null);
+          // Only clear a stored token if the server actually proved our pinned companionKey (or we had none).
+          if (this.userId && this.verifiedCompanionKey) {
+            await this.adapter.saveToken(this.userId, null);
+          }
           // Don't nag: wait for the next start() (Discord restart or plugin toggle).
           this.stop();
         } else if (frame.code === "plugin-outdated" || frame.code === "companion-outdated") {
@@ -314,18 +491,66 @@ export class DuhcordBridge {
         }
         return;
       case "status":
+        if (!this.ready) return;
         return this.onStatus(frame);
       case "send":
+        if (!this.ready) return;
         return this.onSend(frame);
       case "edit":
+        if (!this.ready) return;
         return this.onEdit(frame);
       case "delete":
+        if (!this.ready) return;
         return this.onDelete(frame);
       case "needHistory":
+        if (!this.ready) return;
         return this.onNeedHistory(frame);
       default:
         return; // unknown frames are ignored
     }
+  }
+
+  private async onChallenge(socket: SocketLike, gen: number, frame: Record<string, unknown>): Promise<void> {
+    if (!this.awaitingChallenge || !this.userId || this.activePort === null || !this.clientNonce) return;
+    this.awaitingChallenge = false;
+    const serverNonceStr = typeof frame.serverNonce === "string" ? frame.serverNonce : "";
+    const companionKey = typeof frame.companionKey === "string" ? frame.companionKey : "";
+    const sig = typeof frame.sig === "string" ? frame.sig : "";
+    const serverNonce = decodeBase64Url(serverNonceStr);
+    if (!serverNonce || serverNonce.length < 16 || serverNonce.length > 64) {
+      socket.close(1008, "bad challenge");
+      return;
+    }
+    const transcript = bridgeAuthTranscript(
+      this.activePort,
+      this.userId,
+      this.adapter.host,
+      this.clientNonce,
+      serverNonce,
+    );
+    const valid = await verifyCompanionChallenge(companionKey, sig, transcript);
+    if (this.socket !== socket || this.connectGen !== gen) return;
+    if (!valid) {
+      this.adapter.log?.("companion bridge challenge signature invalid; closing");
+      socket.close(1008, "bad challenge signature");
+      return;
+    }
+    let rawStored: string | null = null;
+    try {
+      rawStored = await this.adapter.loadToken(this.userId);
+    } catch {
+      rawStored = null;
+    }
+    if (this.socket !== socket || this.connectGen !== gen) return;
+    const stored = parseStoredPairing(rawStored);
+    if (stored && stored.companionKey !== companionKey) {
+      // Never send our pairing token to a listener whose Ed25519 bridge key doesn't match our pinned companion.
+      this.adapter.log?.("bridge companionKey mismatch; refusing to send token");
+      socket.close(1008, "companion key mismatch");
+      return;
+    }
+    this.verifiedCompanionKey = companionKey;
+    this.raw(socket, { t: "auth", token: stored ? stored.token : null });
   }
 
   private onStatus(frame: Record<string, unknown>): void {
@@ -348,7 +573,7 @@ export class DuhcordBridge {
       this.send({ t: "sendFailed", nonce, error: "unknown-channel" });
       return;
     }
-    if (!isPrivateContent(frame.content)) {
+    if (!isStrictPrivateFrame(frame.content)) {
       this.send({ t: "sendFailed", nonce, error: "not-private" });
       return;
     }
@@ -366,7 +591,7 @@ export class DuhcordBridge {
       this.send({ t: "sendFailed", nonce, error: "unknown-channel" });
       return;
     }
-    if (!isPrivateContent(frame.content)) {
+    if (!isStrictPrivateFrame(frame.content) || this.adapter.canModifyMessage?.(frame.channelId, frame.messageId) === false) {
       this.send({ t: "sendFailed", nonce, error: "not-private" });
       return;
     }
@@ -382,6 +607,10 @@ export class DuhcordBridge {
     const nonce = typeof frame.nonce === "string" ? frame.nonce : "";
     if (!isSnowflake(frame.channelId) || !isSnowflake(frame.messageId) || !this.dms.has(frame.channelId)) {
       this.send({ t: "sendFailed", nonce, error: "unknown-channel" });
+      return;
+    }
+    if (this.adapter.canModifyMessage?.(frame.channelId, frame.messageId) === false) {
+      this.send({ t: "sendFailed", nonce, error: "not-private" });
       return;
     }
     try {
@@ -421,7 +650,7 @@ export class DuhcordBridge {
 
   /** For tests and diagnostics. */
   _rawSend(frame: Record<string, unknown>): void {
-    this.raw(frame);
+    if (this.socket) this.raw(this.socket, frame);
   }
 }
 

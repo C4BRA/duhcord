@@ -191,7 +191,10 @@ export class DuhcordPrivatePlugin {
     this.options = options;
   }
 
+  private selectTimer: ReturnType<typeof setTimeout> | null = null;
+
   start(): void {
+    this.stop();
     this.outdated = null;
     this.discord = findDiscord(this.options.findByProps);
     const adapter: Adapter = {
@@ -212,6 +215,10 @@ export class DuhcordPrivatePlugin {
       },
       deleteMessage: async (channelId, messageId) => {
         await this.discord!.RestAPI.del({ url: `/channels/${channelId}/messages/${messageId}` });
+      },
+      canModifyMessage: (channelId, messageId) => {
+        const existing = this.discord?.MessageStore.getMessage?.(channelId, messageId);
+        return existing ? isPrivateContent(existing.content) : true;
       },
       loadHistory: (channelId, before) => this.history(channelId, before),
       onReady: () => {
@@ -236,7 +243,13 @@ export class DuhcordPrivatePlugin {
     this.bridge = new DuhcordBridge(adapter);
 
     this.subscribe("CONNECTION_OPEN", () => this.startBridge());
-    this.subscribe("CHANNEL_SELECT", () => setTimeout(() => this.reportSelected(), 0));
+    this.subscribe("CHANNEL_SELECT", () => {
+      if (this.selectTimer) clearTimeout(this.selectTimer);
+      this.selectTimer = setTimeout(() => {
+        this.selectTimer = null;
+        this.reportSelected();
+      }, 0);
+    });
     this.subscribe("LOAD_MESSAGES_SUCCESS", (event) => {
       if (event.channelId === this.selectedChannel()) this.reportSelected();
     });
@@ -251,10 +264,16 @@ export class DuhcordPrivatePlugin {
   }
 
   stop(): void {
+    if (this.selectTimer) clearTimeout(this.selectTimer);
+    this.selectTimer = null;
     for (const [type, handler] of this.subscriptions) this.discord?.Dispatcher.unsubscribe(type, handler);
     this.subscriptions.length = 0;
     this.bridge?.stop();
     this.bridge = null;
+    this.discord = null;
+    this.connected = false;
+    this.pairingCode = null;
+    this.outdated = null;
     this.observer?.disconnect();
     this.observer = null;
     this.pill?.remove();
@@ -438,24 +457,26 @@ export class DuhcordPrivatePlugin {
     document.body.append(pill);
     this.pill = pill;
 
+    const syncFold = (el: Element) => {
+      const inDm = this.dmInfo(this.selectedChannel()) !== null;
+      const shouldFold = inDm && isPrivateContent(lastLineText(el));
+      el.classList.toggle(FOLDED, shouldFold);
+    };
     const fold = (root: ParentNode) => {
-      root.querySelectorAll?.('[id^="message-content-"]').forEach((el) => {
-        if (el.classList.contains(FOLDED)) return;
-        if (isPrivateContent(lastLineText(el))) el.classList.add(FOLDED);
-      });
+      root.querySelectorAll?.('[id^="message-content-"]').forEach(syncFold);
     };
     fold(document);
     this.observer = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
         mutation.addedNodes.forEach((node) => {
           if (node instanceof Element) {
-            if (node.id?.startsWith("message-content-")) fold(node.parentElement ?? node);
+            if (node.id?.startsWith("message-content-")) syncFold(node);
             else fold(node);
           }
         });
         if (mutation.type === "characterData") {
           const el = mutation.target.parentElement?.closest('[id^="message-content-"]');
-          if (el && !el.classList.contains(FOLDED) && isPrivateContent(lastLineText(el))) el.classList.add(FOLDED);
+          if (el) syncFold(el);
         }
       }
     });
@@ -468,7 +489,7 @@ export class DuhcordPrivatePlugin {
     const target = event.target instanceof Element ? event.target.closest(`.${FOLDED}`) : null;
     if (!target) return;
     const channelId = this.selectedChannel();
-    if (channelId && this.bridge?.isReady) this.bridge.open(channelId);
+    if (channelId && this.dmInfo(channelId) !== null && this.bridge?.isReady) this.bridge.open(channelId);
   };
 
   private renderPill(): void {
@@ -536,8 +557,8 @@ export class DuhcordPrivatePlugin {
 }
 
 function lastLineText(el: Element): string {
-  const text = (el as HTMLElement).innerText ?? el.textContent ?? "";
-  return text.trimEnd().slice(text.trimEnd().lastIndexOf("\n") + 1).trim();
+  const text = el.textContent ?? "";
+  return text.slice(text.lastIndexOf("\n") + 1);
 }
 
 function makeNonce(): string {

@@ -164,7 +164,7 @@ cd /tmp && codesign -d --extract-certificates /Applications/Duhcord.app && shasu
 **Signing certificate:**
 1. Run `scripts/create-signing-certificate.sh` and choose a strong password. Everything goes to `~/Duhcord-signing`.
 2. Back up `duhcord-signing.p12` and its password offline.
-3. Add the repository secrets `DUHCORD_SIGNING_P12` (the contents of `duhcord-signing.p12.base64`) and `DUHCORD_SIGNING_PASSWORD`.
+3. Add `DUHCORD_SIGNING_P12` (the contents of `duhcord-signing.p12.base64`) and `DUHCORD_SIGNING_PASSWORD` as secrets of the protected GitHub Environment named `release` (not repository-level secrets, so CI and Companion workflows never have access to them).
 4. Commit `fingerprint.txt` as `signing/certificate.sha256`.
 
 **Update approval key:**

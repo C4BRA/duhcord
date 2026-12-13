@@ -661,6 +661,12 @@ impl Engine {
             return Vec::new();
         }
         let channel = dm.channel_id;
+        // Discord 1:1 DM peers are immutable: reject a plugin reassigning an existing channel to another peer.
+        if let Some(existing) = self.dms.get(&channel) {
+            if existing.peer.id != dm.peer.id {
+                return Vec::new();
+            }
+        }
         let changed = self.dms.get(&channel) != Some(&dm);
         self.dms.insert(channel, dm);
         if changed {
@@ -678,6 +684,10 @@ impl Engine {
         before: Option<MessageId>,
         exhausted: bool,
     ) -> Vec<Action> {
+        // While locked, never ingest or decrypt new messages into memory (unlock_session reloads history).
+        if self.locked {
+            return Vec::new();
+        }
         let Some(dm) = self.dms.get(&channel).cloned() else {
             return Vec::new();
         };

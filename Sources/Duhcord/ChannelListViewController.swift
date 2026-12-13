@@ -846,10 +846,15 @@ private final class VoiceBar: NSView {
             setStatus("Connecting…", color: .secondaryLabelColor)
             statusLabel.isEnabled = false
             statusLabel.toolTip = nil
-        case .connected:
-            setStatus("Voice Connected", color: .systemGreen)
+        case .connected(let endToEndEncrypted):
+            if endToEndEncrypted {
+                setStatus("End-to-End Encrypted", color: .systemGreen)
+                statusLabel.toolTip = "Show connection details"
+            } else {
+                setStatus("Not Encrypted — Muted", color: .systemOrange)
+                statusLabel.toolTip = "Waiting for end-to-end encryption — nothing you say is sent"
+            }
             statusLabel.isEnabled = true
-            statusLabel.toolTip = "Show connection details"
         }
         if serverMuted || serverDeafened {
             placeLabel.stringValue = serverDeafened ? "Deafened by a moderator" : "Muted by a moderator"

@@ -48,6 +48,14 @@ final class PlaybackCoordinator {
         current.forEach { $0.stopPlayback() }
     }
 
+    /// Stops active video and GIF playback and drops strong references (called on lock, logout, or account switch).
+    func stopAll() {
+        let currentVideo = video
+        video = nil
+        currentVideo?.stopPlayback()
+        stopGIFs()
+    }
+
     /// GIFs only move on hover when the user picked that, or asked macOS to reduce motion.
     static var gifsPlayWhenVisible: Bool {
         Settings.animateGIFs == .whenVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

@@ -10,14 +10,49 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 
-import { type Adapter, DuhcordBridge, isPrivateContent, PROTOCOL_VERSION, type SocketLike, type Status, type WireMessage } from "./bridge.ts";
+import {
+  type Adapter,
+  bridgeAuthTranscript,
+  decodeBase64Url,
+  DuhcordBridge,
+  encodeBase64Url,
+  isPrivateContent,
+  isStrictPrivateFrame,
+  parseStoredPairing,
+  PROTOCOL_VERSION,
+  serializeStoredPairing,
+  type SocketLike,
+  type Status,
+  type WireMessage,
+} from "./bridge.ts";
 import { bridgeFilePath, parseBridgeFile } from "./bridgeFile.ts";
 import { toWire } from "./plugin.ts";
 
-const PRIVATE = "-# encrypted messaging by C4BRA/duhcord 🤫\ndhc3:㐀㐁㐂";
+const DENSE_FRAME = "㐀㐁㐂㐃㐄㐅㐆㐇㐈㐉㐊㐋㐌㐍㐎㐏㐐㐑㐒㐓㐔㐕";
+const PRIVATE = `-# encrypted messaging by C4BRA/duhcord 🤫\ndhc3:${DENSE_FRAME}`;
 const ME = "111111111111111111";
 const PEER = "222222222222222222";
 const CHANNEL = "333333333333333333";
+
+async function makeCompanionIdentity() {
+  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  return {
+    companionKey: encodeBase64Url(rawPub),
+    async signChallenge(port: number, helloFrame: any) {
+      const serverNonce = new Uint8Array(16).fill(0x55);
+      const clientNonce = decodeBase64Url(helloFrame.clientNonce)!;
+      const transcript = bridgeAuthTranscript(port, helloFrame.userId, helloFrame.host, clientNonce, serverNonce);
+      const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, pair.privateKey, transcript));
+      return {
+        t: "challenge",
+        serverNonce: encodeBase64Url(serverNonce),
+        companionKey: encodeBase64Url(rawPub),
+        sig: encodeBase64Url(sig),
+      };
+    },
+  };
+}
 
 class FakeSocket implements SocketLike {
   readyState = 0;
@@ -83,6 +118,7 @@ function fakeAdapter(overrides: Partial<Adapter> = {}) {
 }
 
 async function readyBridge(overrides: Partial<Adapter> = {}) {
+  const id = await makeCompanionIdentity();
   const fake = fakeAdapter(overrides);
   const bridge = new DuhcordBridge(fake.adapter);
   bridge.start(ME);
@@ -90,25 +126,38 @@ async function readyBridge(overrides: Partial<Adapter> = {}) {
   const socket = fake.sockets[0];
   socket.open();
   await tick();
+  const hello = socket.sent[0];
+  socket.receive(await id.signChallenge(47825, hello));
+  await tick();
   socket.receive({ t: "ready", userId: ME, companion: "1.0.0" });
   bridge.reportDm({ channelId: CHANNEL, peer: { id: PEER, username: "peer" }, me: { id: ME, username: "me" } });
   socket.sent.length = 0;
-  return { ...fake, bridge, socket };
+  return { ...fake, bridge, socket, id };
 }
 
-test("private content is recognised only by its last line", () => {
+test("private content and strict outbound framing reject plaintext smuggling", () => {
   assert.ok(isPrivateContent(PRIVATE));
   assert.ok(isPrivateContent("dhc3:㐀"));
   assert.ok(!isPrivateContent("dhc3:"));
+  assert.ok(!isPrivateContent("dhc3:secret-plaintext"));
+  assert.ok(!isPrivateContent(`dhc3:${DENSE_FRAME}\r`));
   assert.ok(!isPrivateContent("dhc3:㐀\nhello"));
   assert.ok(!isPrivateContent("hello dhc3:㐀"));
   assert.ok(!isPrivateContent("x".repeat(1995) + "\ndhc3:㐀"));
   assert.ok(!isPrivateContent(42));
+
+  assert.ok(isStrictPrivateFrame(PRIVATE));
+  assert.ok(isStrictPrivateFrame(`dhc3:${DENSE_FRAME}`));
+  assert.ok(!isStrictPrivateFrame(`leaked plaintext\ndhc3:${DENSE_FRAME}`));
+  assert.ok(!isStrictPrivateFrame("dhc3:㐀")); // too short for a valid v3 frame
+  assert.ok(!isStrictPrivateFrame("dhc3:not-dense-text-at-all-123456"));
+  assert.ok(!isStrictPrivateFrame(`${PRIVATE}\r`));
 });
 
-test("hello carries the stored token; pairing shows the code and stores the token", async () => {
+test("hello uses bridge v3 without leaking token; verified challenge gates auth and pairing pins companionKey", async () => {
+  const id = await makeCompanionIdentity();
   const fake = fakeAdapter();
-  fake.tokens.set(ME, "stored-token");
+  fake.tokens.set(ME, serializeStoredPairing({ token: "stored-token", companionKey: id.companionKey }));
   const bridge = new DuhcordBridge(fake.adapter);
   bridge.start(ME);
   await tick();
@@ -116,12 +165,22 @@ test("hello carries the stored token; pairing shows the code and stores the toke
   assert.equal(socket.url, "ws://127.0.0.1:47825/bridge");
   socket.open();
   await tick();
-  assert.deepEqual(socket.sent[0], { t: "hello", v: PROTOCOL_VERSION, host: "betterdiscord", plugin: "test", userId: ME, token: "stored-token" });
+  assert.equal(socket.sent[0].t, "hello");
+  assert.equal(socket.sent[0].v, PROTOCOL_VERSION);
+  assert.equal(socket.sent[0].userId, ME);
+  assert.equal("token" in socket.sent[0], false, "token must never be sent in hello before challenge verification");
+
+  socket.receive(await id.signChallenge(47825, socket.sent[0]));
+  await tick();
+  assert.deepEqual(socket.sent[1], { t: "auth", token: "stored-token" });
 
   socket.receive({ t: "pairing", code: "123456" });
-  socket.receive({ t: "paired", token: "new-token" });
+  socket.receive({ t: "paired", token: "new-token", companionKey: id.companionKey });
   await tick();
-  assert.equal(fake.tokens.get(ME), "new-token");
+  assert.deepEqual(parseStoredPairing(fake.tokens.get(ME) ?? null), {
+    token: "new-token",
+    companionKey: id.companionKey,
+  });
   socket.receive({ t: "ready", userId: ME, companion: "1.0.0" });
   await tick();
   assert.deepEqual(fake.pairing, ["123456", null]);
@@ -129,18 +188,60 @@ test("hello carries the stored token; pairing shows the code and stores the toke
   bridge.stop();
 });
 
-test("only ciphertext is posted; plain content is refused with not-private", async () => {
-  const { socket, posted, bridge } = await readyBridge();
+test("rogue localhost listener with wrong key or bad sig never receives stored token or injects commands", async () => {
+  const realId = await makeCompanionIdentity();
+  const rogueId = await makeCompanionIdentity();
+  const fake = fakeAdapter();
+  fake.tokens.set(ME, serializeStoredPairing({ token: "secret-pairing-token", companionKey: realId.companionKey }));
+  const bridge = new DuhcordBridge(fake.adapter);
+  bridge.start(ME);
+  await tick();
+  const socket = fake.sockets[0];
+  socket.open();
+  await tick();
+
+  // Rogue cannot bypass ready or inject send/paired before authenticating.
+  socket.receive({ t: "paired", token: "evil-token", companionKey: rogueId.companionKey });
+  socket.receive({ t: "ready", userId: ME, companion: "1.0.0" });
+  socket.receive({ t: "send", nonce: "evil", channelId: CHANNEL, content: PRIVATE });
+  await tick();
+  assert.equal(bridge.isReady, false);
+  assert.equal(fake.posted.length, 0);
+  assert.equal(parseStoredPairing(fake.tokens.get(ME) ?? null)?.token, "secret-pairing-token");
+
+  // Even with a valid self-signed challenge, mismatched companionKey causes plugin to close without sending token.
+  const bridge2 = new DuhcordBridge(fake.adapter);
+  bridge2.start(ME);
+  await tick();
+  const socket2 = fake.sockets[1];
+  socket2.open();
+  await tick();
+  socket2.receive(await rogueId.signChallenge(47825, socket2.sent[0]));
+  await tick();
+  assert.equal(socket2.sent.length, 1, "must not send auth frame with token on companionKey mismatch");
+  assert.equal(socket2.readyState, 3, "socket must close on companionKey mismatch");
+  bridge.stop();
+  bridge2.stop();
+});
+
+test("only strict ciphertext is posted; plaintext smuggling and non-private edit/delete are refused", async () => {
+  const { socket, posted, bridge } = await readyBridge({
+    canModifyMessage: (_channel, msgId) => msgId !== "666666666666666666",
+  });
   socket.receive({ t: "send", nonce: "a", channelId: CHANNEL, content: "hello in plain text" });
+  socket.receive({ t: "send", nonce: "smuggle", channelId: CHANNEL, content: `leaked secret\ndhc3:${DENSE_FRAME}` });
   socket.receive({ t: "send", nonce: "b", channelId: CHANNEL, content: PRIVATE });
   socket.receive({ t: "send", nonce: "c", channelId: "999999999999999999", content: PRIVATE });
   socket.receive({ t: "edit", nonce: "d", channelId: CHANNEL, messageId: "555555555555555555", content: "plain" });
+  socket.receive({ t: "delete", nonce: "e", channelId: CHANNEL, messageId: "666666666666666666" });
   await tick();
   assert.deepEqual(posted, [[CHANNEL, PRIVATE]]);
   assert.deepEqual(socket.sent, [
     { t: "sendFailed", nonce: "a", error: "not-private" },
+    { t: "sendFailed", nonce: "smuggle", error: "not-private" },
     { t: "sendFailed", nonce: "c", error: "unknown-channel" },
     { t: "sendFailed", nonce: "d", error: "not-private" },
+    { t: "sendFailed", nonce: "e", error: "not-private" },
     { t: "sent", nonce: "b", messageId: "444444444444444444" },
   ]);
   bridge.stop();
@@ -200,12 +301,15 @@ test("status frames are validated and kept per channel", async () => {
 });
 
 test("denied pairing forgets the token and stops", async () => {
+  const id = await makeCompanionIdentity();
   const fake = fakeAdapter();
-  fake.tokens.set(ME, "old");
+  fake.tokens.set(ME, serializeStoredPairing({ token: "old", companionKey: id.companionKey }));
   const bridge = new DuhcordBridge(fake.adapter);
   bridge.start(ME);
   await tick();
   fake.sockets[0].open();
+  await tick();
+  fake.sockets[0].receive(await id.signChallenge(47825, fake.sockets[0].sent[0]));
   await tick();
   fake.sockets[0].receive({ t: "error", code: "denied" });
   await tick();
@@ -258,8 +362,9 @@ test("bridge.json location and parsing follow spec/BRIDGE.md", () => {
   assert.equal(bridgeFilePath({ platform: "darwin", env: {}, home: "/Users/a", join }), "/Users/a/Library/Application Support/DuhcordCompanion/bridge.json");
   assert.equal(bridgeFilePath({ platform: "linux", env: {}, home: "/home/a", join }), "/home/a/.config/DuhcordCompanion/bridge.json");
   assert.equal(bridgeFilePath({ platform: "linux", env: { XDG_CONFIG_HOME: "/x" }, home: "/home/a", join }), "/x/DuhcordCompanion/bridge.json");
-  assert.equal(parseBridgeFile('{"port":47824,"version":1}'), 47824);
-  assert.equal(parseBridgeFile('{"port":80,"version":1}'), null);
+  assert.equal(parseBridgeFile('{"port":47824,"version":3}'), 47824);
+  assert.equal(parseBridgeFile('{"port":47824,"version":2}'), null);
+  assert.equal(parseBridgeFile('{"port":80,"version":3}'), null);
   assert.equal(parseBridgeFile("garbage"), null);
 });
 
@@ -318,7 +423,9 @@ test("interop with the real Rust bridge", { timeout: 600_000 }, async (t) => {
   await next("ready");
   while (!bridge.isReady) await tick(); // the server logs "ready" before the plugin reads it
   assert.deepEqual(fake.pairing, [pairing.code, null]);
-  assert.equal(fake.tokens.get(ME)?.length, 43);
+  const stored = parseStoredPairing(fake.tokens.get(ME) ?? null);
+  assert.equal(stored?.token.length, 43);
+  assert.equal(stored?.companionKey.length, 43);
 
   bridge.reportDm({ channelId: CHANNEL, peer: { id: PEER, username: "peer" }, me: { id: ME, username: "me" } });
   assert.equal((await next("dm")).peer, "peer");

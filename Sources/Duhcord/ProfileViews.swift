@@ -187,7 +187,7 @@ final class ProfileCardViewController: NSViewController, NSTextFieldDelegate {
                 views.append(spinner)
             }
         }
-        messageField.isHidden = userID == store.me?.id
+        messageField.isHidden = userID == store.me?.id || controller.isDirectMessagePrivateOrLocked(userID)
         messageField.placeholderString = "Message @\(user.username)"
         messageField.setAccessibilityLabel("Message \(user.displayName)")
         for subview in views {
@@ -237,6 +237,10 @@ final class ProfileCardViewController: NSViewController, NSTextFieldDelegate {
     }
 
     @objc private func send() {
+        guard !controller.isDirectMessagePrivateOrLocked(userID) else {
+            messageField.isHidden = true
+            return
+        }
         let text = messageField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !sending else { return }
         sending = true

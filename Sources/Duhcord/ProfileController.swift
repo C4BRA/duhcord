@@ -19,6 +19,8 @@ final class ProfileController {
     var onOpenDM: ((Snowflake) -> Void)?
     /// True while the app is locked because Discord can't be reached: nothing opens then.
     var isLocked: () -> Bool = { false }
+    /// True when the DM with `userID` is in Private or Keychain-locked mode (quick-message must not send plaintext).
+    var isDirectMessagePrivateOrLocked: (Snowflake) -> Bool = { _ in false }
 
     let session: DiscordSession
     private var popover: NSPopover?

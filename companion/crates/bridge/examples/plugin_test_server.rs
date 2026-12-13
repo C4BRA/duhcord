@@ -3,11 +3,13 @@
 //! and a history request. Events are printed to stdout as JSON lines.
 
 use duhcord_companion_bridge::{Bridge, BridgeConfig, BridgeEvent, CompanionFrame};
+use duhcord_companion_store::Store;
 use duhcord_private_protocol::{self as protocol, ClientClass, Features, Handshake, Host};
 use serde_json::json;
 
 #[tokio::main]
 async fn main() {
+    Store::use_mock_keyring();
     let dir = std::env::args().nth(1).expect("config folder argument");
     let (bridge, mut events) = Bridge::start(&dir, BridgeConfig::default())
         .await

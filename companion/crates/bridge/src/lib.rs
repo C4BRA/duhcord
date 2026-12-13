@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -18,6 +18,7 @@ use duhcord_companion_engine::{
 use duhcord_companion_store::{Store, StoreError};
 use duhcord_private_protocol::{self as protocol, Kind};
 use futures_util::{SinkExt, StreamExt};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::{
@@ -33,20 +34,51 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
+use zeroize::Zeroizing;
 
-/// The bridge protocol version (spec/BRIDGE.md), sent as `v` in the plugin's `hello`. 2 = private messaging v3
-/// (`dhc3:`): a v1 plugin would refuse to post v3 content, so it's turned away with `plugin-outdated`.
-pub const BRIDGE_VERSION: u64 = 2;
+/// The bridge protocol version (spec/BRIDGE.md), sent as `v` in the plugin's `hello`. 3 = mutual Ed25519
+/// challenge-response authentication + private messaging v3 (`dhc3:`): v1/v2 plugins are turned away with
+/// `plugin-outdated`.
+pub const BRIDGE_VERSION: u64 = 3;
 const PORT_START: u16 = 47_823;
 const PORT_END: u16 = 47_827;
 const MAX_FRAME_SIZE: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 8;
+const MAX_UNAUTH_CONNECTIONS: usize = 4;
 const MAX_FRAMES_PER_SECOND: usize = 200;
+const MAX_UNPAIRED_ERRORS: usize = 10;
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 const ALLOWED_ORIGINS: [&str; 3] = [
     "https://discord.com",
     "https://ptb.discord.com",
     "https://canary.discord.com",
 ];
+
+/// Exact signed transcript for bridge v3 mutual authentication (spec/BRIDGE.md).
+pub fn bridge_auth_transcript(
+    port: u16,
+    user_id: UserId,
+    host: &str,
+    client_nonce: &[u8],
+    server_nonce: &[u8],
+) -> Vec<u8> {
+    let user_text = user_id.to_string();
+    let mut out = Vec::with_capacity(
+        18 + 2 + user_text.len() + 1 + host.len() + 1 + client_nonce.len() + 1 + server_nonce.len(),
+    );
+    out.extend_from_slice(b"duhcord-bridge-v3\0");
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(user_text.as_bytes());
+    out.push(0);
+    out.extend_from_slice(host.as_bytes());
+    out.push(0);
+    out.extend_from_slice(client_nonce);
+    out.push(0);
+    out.extend_from_slice(server_nonce);
+    out
+}
 
 pub type ConnectionId = u64;
 
@@ -183,6 +215,8 @@ enum ConnectionCommand {
 
 pub struct BridgeHandle {
     local_addr: SocketAddr,
+    bridge_file: PathBuf,
+    companion_key: String,
     connections: Arc<Mutex<HashMap<ConnectionId, Connection>>>,
     store: Arc<Store>,
     shutdown: watch::Sender<bool>,
@@ -193,6 +227,8 @@ impl Clone for BridgeHandle {
     fn clone(&self) -> Self {
         Self {
             local_addr: self.local_addr,
+            bridge_file: self.bridge_file.clone(),
+            companion_key: self.companion_key.clone(),
             connections: Arc::clone(&self.connections),
             store: Arc::clone(&self.store),
             shutdown: self.shutdown.clone(),
@@ -204,6 +240,11 @@ impl Clone for BridgeHandle {
 impl BridgeHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The companion's persistent Ed25519 bridge-identity public key (base64url, 32 raw bytes).
+    pub fn companion_key(&self) -> &str {
+        &self.companion_key
     }
 
     pub fn approve_pairing(&self, conn: ConnectionId) -> Result<(), BridgeError> {
@@ -251,11 +292,13 @@ impl BridgeHandle {
             .values()
             .filter(|connection| connection.ready && connection.user_id == Some(user_id))
         {
-            connection
+            if connection
                 .commands
                 .send(ConnectionCommand::Frame(clone_frame(&frame)))
-                .map_err(|_| BridgeError::Closed)?;
-            sent += 1;
+                .is_ok()
+            {
+                sent += 1;
+            }
         }
         Ok(sent)
     }
@@ -283,6 +326,7 @@ impl BridgeHandle {
         if !*done.borrow() {
             let _ = done.changed().await;
         }
+        let _ = std::fs::remove_file(&self.bridge_file);
     }
 }
 
@@ -304,11 +348,18 @@ impl Bridge {
         config: BridgeConfig,
     ) -> Result<(BridgeHandle, mpsc::UnboundedReceiver<BridgeEvent>), BridgeError> {
         let config_dir = config_dir.as_ref();
+        let seed = store.load_or_create_bridge_key()?;
+        let identity = Arc::new(
+            Ed25519KeyPair::from_seed_unchecked(&seed[..])
+                .map_err(|_| BridgeError::Store(StoreError::Crypto))?,
+        );
+        let companion_key = URL_SAFE_NO_PAD.encode(identity.public_key().as_ref());
         let (listener, local_addr) = bind_listener().await?;
-        let config_file = json!({"port": local_addr.port(), "version": 1});
-        std::fs::write(
-            config_dir.join("bridge.json"),
-            serde_json::to_vec(&config_file).expect("bridge config serializes"),
+        let bridge_file = config_dir.join("bridge.json");
+        let config_file = json!({"port": local_addr.port(), "version": BRIDGE_VERSION});
+        Store::write_private_file(
+            &bridge_file,
+            &serde_json::to_vec(&config_file).expect("bridge config serializes"),
         )?;
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -316,8 +367,11 @@ impl Bridge {
         let connections = Arc::new(Mutex::new(HashMap::new()));
         let next_connection = Arc::new(AtomicU64::new(1));
         let active_connections = Arc::new(AtomicUsize::new(0));
+        let unauth_connections = Arc::new(AtomicUsize::new(0));
         let handle = BridgeHandle {
             local_addr,
+            bridge_file,
+            companion_key,
             connections: Arc::clone(&connections),
             store: Arc::clone(&store),
             shutdown: shutdown_tx,
@@ -341,11 +395,19 @@ impl Bridge {
                             drop(stream);
                             continue;
                         }
+                        if unauth_connections.fetch_add(1, Ordering::AcqRel) >= MAX_UNAUTH_CONNECTIONS {
+                            unauth_connections.fetch_sub(1, Ordering::AcqRel);
+                            active_connections.fetch_sub(1, Ordering::AcqRel);
+                            drop(stream);
+                            continue;
+                        }
                         let conn = next_connection.fetch_add(1, Ordering::Relaxed);
                         let connection_handle = accept_handle.clone();
                         let permit = ConnectionPermit(Arc::clone(&active_connections));
+                        let unauth_permit = ConnectionPermit(Arc::clone(&unauth_connections));
                         let event_tx = event_tx.clone();
                         let config = config.clone();
+                        let identity = Arc::clone(&identity);
                         tokio::spawn(async move {
                             handle_connection(
                                 connection_handle,
@@ -353,6 +415,8 @@ impl Bridge {
                                 stream,
                                 remote_addr,
                                 permit,
+                                unauth_permit,
+                                identity,
                                 config,
                                 event_tx,
                             )
@@ -380,38 +444,53 @@ async fn bind_listener() -> Result<(TcpListener, SocketAddr), BridgeError> {
     Err(BridgeError::NoPort)
 }
 
-#[allow(clippy::result_large_err)]
+#[derive(Debug)]
+enum AuthState {
+    AwaitingHello,
+    AwaitingAuth { host: String, user_id: UserId },
+    AwaitingPairing { host: String, user_id: UserId },
+    Ready,
+}
+
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn handle_connection(
     handle: BridgeHandle,
     conn: ConnectionId,
     stream: TcpStream,
     _remote_addr: SocketAddr,
     _permit: ConnectionPermit,
+    unauth_permit: ConnectionPermit,
+    identity: Arc<Ed25519KeyPair>,
     config: BridgeConfig,
     event_tx: mpsc::UnboundedSender<BridgeEvent>,
 ) {
+    let mut unauth_permit = Some(unauth_permit);
     let origin_allowed = Arc::new(Mutex::new(true));
     let origin_status = Arc::clone(&origin_allowed);
     let port = handle.local_addr.port();
     let callback = move |request: &Request, response: Response| {
-        let host_valid = request
-            .headers()
-            .get("host")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|host| {
-                host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
-            });
+        let mut hosts = request.headers().get_all("host").iter();
+        let host_valid = match (hosts.next(), hosts.next()) {
+            (Some(value), None) => value.to_str().ok().is_some_and(|host| {
+                host == format!("127.0.0.1:{port}")
+                    || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+            }),
+            _ => false,
+        };
         if !host_valid {
             return Err(Response::builder()
                 .status(403)
                 .body(Some("Host must be localhost".to_owned()))
                 .expect("valid rejection response"));
         }
-        let origin_valid = request.headers().get("origin").is_none_or(|value| {
-            value
+        let mut origins = request.headers().get_all("origin").iter();
+        let origin_valid = match (origins.next(), origins.next()) {
+            (None, _) => true,
+            (Some(value), None) => value
                 .to_str()
-                .is_ok_and(|origin| ALLOWED_ORIGINS.contains(&origin))
-        });
+                .is_ok_and(|origin| ALLOWED_ORIGINS.contains(&origin)),
+            _ => false,
+        };
         *origin_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = origin_valid;
@@ -420,7 +499,11 @@ async fn handle_connection(
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(MAX_FRAME_SIZE);
     ws_config.max_frame_size = Some(MAX_FRAME_SIZE);
-    let Ok(mut socket) = accept_hdr_async_with_config(stream, callback, Some(ws_config)).await
+    let Ok(Ok(mut socket)) = tokio::time::timeout(
+        UPGRADE_TIMEOUT,
+        accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+    )
+    .await
     else {
         return;
     };
@@ -444,15 +527,26 @@ async fn handle_connection(
         },
     );
     let mut user_id = None;
-    let mut host = None;
-    let mut ready = false;
-    let mut pairing_requested = false;
+    let mut auth_state = AuthState::AwaitingHello;
+    let mut auth_deadline = Some(tokio::time::Instant::now() + AUTH_TIMEOUT);
     let mut bad_frames = 0usize;
+    let mut unpaired_errors = 0usize;
     let mut window_start = Instant::now();
     let mut frame_count = 0usize;
 
     loop {
+        let timeout_fut = async {
+            if let Some(deadline) = auth_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
+            _ = timeout_fut => {
+                close_socket(&mut socket, CloseCode::Policy, "authentication timeout").await;
+                break;
+            }
             incoming = socket.next() => {
                 let Some(incoming) = incoming else { break };
                 let message = match incoming {
@@ -498,88 +592,81 @@ async fn handle_connection(
                             }
                             continue;
                         };
-                        if !ready && frame_type != "hello" {
-                            if send_json(&mut socket, json!({"t":"error","code":"unpaired"})).await.is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                        if !ready && frame_type == "hello" {
-                            if pairing_requested {
-                                if send_json(&mut socket, json!({"t":"error","code":"bad-frame"})).await.is_err() {
-                                    break;
+                        match &auth_state {
+                            AuthState::AwaitingHello => {
+                                if frame_type != "hello" {
+                                    unpaired_errors += 1;
+                                    if send_json(&mut socket, json!({"t":"error","code":"unpaired"})).await.is_err()
+                                        || unpaired_errors >= MAX_UNPAIRED_ERRORS
+                                    {
+                                        close_socket(&mut socket, CloseCode::Policy, "unpaired").await;
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                bad_frames += 1;
-                                continue;
-                            }
-                            // spec/BRIDGE.md "Versions": say which side to update, then close.
-                            if let Some(version) = value.get("v").and_then(Value::as_u64) {
-                                if version != BRIDGE_VERSION {
-                                    let code = if version < BRIDGE_VERSION {
-                                        "plugin-outdated"
-                                    } else {
-                                        "companion-outdated"
-                                    };
-                                    let _ = send_json(&mut socket, json!({"t":"error","code":code})).await;
-                                    close_socket(&mut socket, CloseCode::Policy, code).await;
-                                    let _ = event_tx.send(BridgeEvent::VersionMismatch {
-                                        conn,
-                                        host: value.get("host").and_then(Value::as_str).map(str::to_owned),
-                                        plugin_version: value.get("plugin").and_then(Value::as_str).map(str::to_owned),
-                                        plugin_outdated: version < BRIDGE_VERSION,
-                                    });
-                                    break;
-                                }
-                            }
-                            match parse_hello(&value) {
-                                Some(hello) => {
-                                    user_id = Some(hello.user_id);
-                                    host = Some(hello.host.clone());
-                                    let valid_token = hello.token.as_deref().and_then(decode_token);
-                                    if let Some(token) = valid_token {
-                                        match handle.store.has_pairing(&token, &hello.host, hello.user_id) {
-                                            Ok(true) => {
-                                                ready = true;
-                                                let token_hash = Some(Store::pairing_hash(&token));
-                                                update_connection(&handle, conn, |entry| {
-                                                    entry.user_id = user_id;
-                                                    entry.ready = true;
-                                                    entry.token_hash = token_hash;
-                                                });
-                                                let _ = send_json(&mut socket, json!({"t":"ready","userId":hello.user_id.to_string(),"companion":config.companion_version})).await;
-                                                let _ = event_tx.send(BridgeEvent::Ready {
-                                                    conn,
-                                                    user_id: hello.user_id,
-                                                    host: hello.host,
-                                                });
-                                            }
-                                            Ok(false) | Err(_) => {
-                                                begin_pairing(
-                                                    &handle,
-                                                    conn,
-                                                    hello.host,
-                                                    hello.user_id,
-                                                    &mut pairing_requested,
-                                                    &mut socket,
-                                                    &event_tx,
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                    } else {
-                                        begin_pairing(
-                                            &handle,
+                                // spec/BRIDGE.md "Versions": say which side to update, then close.
+                                if let Some(version) = value.get("v").and_then(Value::as_u64) {
+                                    if version != BRIDGE_VERSION {
+                                        let code = if version < BRIDGE_VERSION {
+                                            "plugin-outdated"
+                                        } else {
+                                            "companion-outdated"
+                                        };
+                                        let _ = send_json(&mut socket, json!({"t":"error","code":code})).await;
+                                        close_socket(&mut socket, CloseCode::Policy, code).await;
+                                        let _ = event_tx.send(BridgeEvent::VersionMismatch {
                                             conn,
-                                            hello.host,
-                                            hello.user_id,
-                                            &mut pairing_requested,
-                                            &mut socket,
-                                            &event_tx,
-                                        )
-                                        .await;
+                                            host: value.get("host").and_then(Value::as_str).map(str::to_owned),
+                                            plugin_version: value.get("plugin").and_then(Value::as_str).map(str::to_owned),
+                                            plugin_outdated: version < BRIDGE_VERSION,
+                                        });
+                                        break;
                                     }
                                 }
-                                None => {
+                                match parse_hello(&value) {
+                                    Some(hello) => {
+                                        let mut server_nonce = [0u8; 16];
+                                        if getrandom::fill(&mut server_nonce).is_err() {
+                                            close_socket(&mut socket, CloseCode::Error, "rng failed").await;
+                                            break;
+                                        }
+                                        let transcript = bridge_auth_transcript(
+                                            port,
+                                            hello.user_id,
+                                            &hello.host,
+                                            &hello.client_nonce,
+                                            &server_nonce,
+                                        );
+                                        let sig = identity.sign(&transcript);
+                                        let challenge = json!({
+                                            "t": "challenge",
+                                            "serverNonce": URL_SAFE_NO_PAD.encode(server_nonce),
+                                            "companionKey": handle.companion_key,
+                                            "sig": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+                                        });
+                                        if send_json(&mut socket, challenge).await.is_err() {
+                                            break;
+                                        }
+                                        user_id = Some(hello.user_id);
+                                        auth_state = AuthState::AwaitingAuth {
+                                            host: hello.host,
+                                            user_id: hello.user_id,
+                                        };
+                                    }
+                                    None => {
+                                        bad_frames += 1;
+                                        if send_json(&mut socket, json!({"t":"error","code":"bad-frame"})).await.is_err()
+                                            || bad_frames >= 10
+                                        {
+                                            close_socket(&mut socket, CloseCode::Policy, "too many bad frames").await;
+                                            break;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            AuthState::AwaitingAuth { host, user_id: uid } => {
+                                if frame_type == "hello" {
                                     bad_frames += 1;
                                     if send_json(&mut socket, json!({"t":"error","code":"bad-frame"})).await.is_err()
                                         || bad_frames >= 10
@@ -587,9 +674,87 @@ async fn handle_connection(
                                         close_socket(&mut socket, CloseCode::Policy, "too many bad frames").await;
                                         break;
                                     }
+                                    continue;
                                 }
+                                if frame_type != "auth" {
+                                    unpaired_errors += 1;
+                                    if send_json(&mut socket, json!({"t":"error","code":"unpaired"})).await.is_err()
+                                        || unpaired_errors >= MAX_UNPAIRED_ERRORS
+                                    {
+                                        close_socket(&mut socket, CloseCode::Policy, "unpaired").await;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let Some(raw_token) = parse_auth(&value) else {
+                                    bad_frames += 1;
+                                    if send_json(&mut socket, json!({"t":"error","code":"bad-frame"})).await.is_err()
+                                        || bad_frames >= 10
+                                    {
+                                        close_socket(&mut socket, CloseCode::Policy, "too many bad frames").await;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let host = host.clone();
+                                let uid = *uid;
+                                let valid_token = raw_token.as_deref().and_then(decode_token);
+                                let paired = valid_token.as_ref().is_some_and(|token| {
+                                    matches!(handle.store.has_pairing(token, &host, uid), Ok(true))
+                                });
+                                if paired {
+                                    let token = valid_token.expect("checked paired");
+                                    let token_hash = Some(Store::pairing_hash(&token));
+                                    auth_state = AuthState::Ready;
+                                    auth_deadline = None;
+                                    drop(unauth_permit.take());
+                                    update_connection(&handle, conn, |entry| {
+                                        entry.user_id = Some(uid);
+                                        entry.ready = true;
+                                        entry.token_hash = token_hash;
+                                    });
+                                    let _ = send_json(&mut socket, json!({"t":"ready","userId":uid.to_string(),"companion":config.companion_version})).await;
+                                    let _ = event_tx.send(BridgeEvent::Ready {
+                                        conn,
+                                        user_id: uid,
+                                        host,
+                                    });
+                                } else {
+                                    begin_pairing(
+                                        &handle,
+                                        conn,
+                                        host.clone(),
+                                        uid,
+                                        &mut socket,
+                                        &event_tx,
+                                    )
+                                    .await;
+                                    auth_state = AuthState::AwaitingPairing { host, user_id: uid };
+                                    auth_deadline = Some(tokio::time::Instant::now() + PAIRING_TIMEOUT);
+                                }
+                                continue;
                             }
-                            continue;
+                            AuthState::AwaitingPairing { .. } => {
+                                if frame_type == "hello" || frame_type == "auth" {
+                                    bad_frames += 1;
+                                    if send_json(&mut socket, json!({"t":"error","code":"bad-frame"})).await.is_err()
+                                        || bad_frames >= 10
+                                    {
+                                        close_socket(&mut socket, CloseCode::Policy, "too many bad frames").await;
+                                        break;
+                                    }
+                                } else {
+                                    unpaired_errors += 1;
+                                    if send_json(&mut socket, json!({"t":"error","code":"unpaired"})).await.is_err()
+                                        || unpaired_errors >= MAX_UNPAIRED_ERRORS
+                                    {
+                                        close_socket(&mut socket, CloseCode::Policy, "unpaired").await;
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            AuthState::Ready => {}
                         }
 
                         if !dispatch_plugin_frame(
@@ -618,6 +783,15 @@ async fn handle_connection(
                     }
                     Message::Close(_) => break,
                     Message::Ping(bytes) => {
+                        if window_start.elapsed() >= Duration::from_secs(1) {
+                            window_start = Instant::now();
+                            frame_count = 0;
+                        }
+                        frame_count += 1;
+                        if frame_count > MAX_FRAMES_PER_SECOND {
+                            close_socket(&mut socket, CloseCode::Policy, "rate limit exceeded").await;
+                            break;
+                        }
                         if socket.send(Message::Pong(bytes)).await.is_err() {
                             break;
                         }
@@ -631,28 +805,35 @@ async fn handle_connection(
                     break;
                 };
                 match command {
-                    ConnectionCommand::Approve if pairing_requested && !ready => {
-                        let Some(host_value) = host.clone() else { continue };
-                        let Some(user_value) = user_id else { continue };
-                        let mut token = [0u8; 32];
-                        if getrandom::fill(&mut token).is_err() {
-                            let _ = send_json(&mut socket, json!({"t":"error","code":"denied"})).await;
+                    ConnectionCommand::Approve => {
+                        let AuthState::AwaitingPairing { host: host_value, user_id: user_value } = &auth_state else {
                             continue;
-                        }
-                        let token_string = URL_SAFE_NO_PAD.encode(token);
-                        if handle.store.add_pairing(&token, &host_value, user_value).is_err() {
+                        };
+                        let host_value = host_value.clone();
+                        let user_value = *user_value;
+                        let mut token = Zeroizing::new([0u8; 32]);
+                        if getrandom::fill(&mut *token).is_err()
+                            || handle.store.add_pairing(&token[..], &host_value, user_value).is_err()
+                        {
                             let _ = send_json(&mut socket, json!({"t":"error","code":"denied"})).await;
-                            continue;
+                            close_socket(&mut socket, CloseCode::Error, "pairing failed").await;
+                            break;
                         }
-                        let token_hash = Some(Store::pairing_hash(&token));
-                        ready = true;
-                        pairing_requested = false;
+                        let token_string = Zeroizing::new(URL_SAFE_NO_PAD.encode(*token));
+                        let token_hash = Some(Store::pairing_hash(&token[..]));
+                        auth_state = AuthState::Ready;
+                        auth_deadline = None;
+                        drop(unauth_permit.take());
                         update_connection(&handle, conn, |entry| {
                             entry.ready = true;
                             entry.pairing_pending = false;
                             entry.token_hash = token_hash;
                         });
-                        let _ = send_json(&mut socket, json!({"t":"paired","token":token_string})).await;
+                        let _ = send_json(&mut socket, json!({
+                            "t": "paired",
+                            "token": &*token_string,
+                            "companionKey": handle.companion_key,
+                        })).await;
                         let _ = send_json(&mut socket, json!({"t":"ready","userId":user_value.to_string(),"companion":config.companion_version})).await;
                         let _ = event_tx.send(BridgeEvent::Ready {
                             conn,
@@ -660,12 +841,15 @@ async fn handle_connection(
                             host: host_value,
                         });
                     }
-                    ConnectionCommand::Deny if pairing_requested => {
+                    ConnectionCommand::Deny => {
+                        if !matches!(auth_state, AuthState::AwaitingPairing { .. }) {
+                            continue;
+                        }
                         let _ = send_json(&mut socket, json!({"t":"error","code":"denied"})).await;
                         close_socket(&mut socket, CloseCode::Policy, "pairing denied").await;
                         break;
                     }
-                    ConnectionCommand::Frame(frame) if ready => {
+                    ConnectionCommand::Frame(frame) if matches!(auth_state, AuthState::Ready) => {
                         if send_json(&mut socket, frame_value(&frame)).await.is_err() {
                             break;
                         }
@@ -674,7 +858,7 @@ async fn handle_connection(
                         close_socket(&mut socket, CloseCode::Policy, "pairing revoked").await;
                         break;
                     }
-                    ConnectionCommand::Approve | ConnectionCommand::Deny | ConnectionCommand::Frame(_) => {}
+                    ConnectionCommand::Frame(_) => {}
                 }
             }
         }
@@ -688,12 +872,10 @@ async fn begin_pairing(
     conn: ConnectionId,
     host: String,
     user_id: UserId,
-    requested: &mut bool,
     socket: &mut WebSocketStream<TcpStream>,
     events: &mpsc::UnboundedSender<BridgeEvent>,
 ) {
     let code = pairing_code();
-    *requested = true;
     update_connection(handle, conn, |entry| {
         entry.user_id = Some(user_id);
         entry.pairing_pending = true;
@@ -754,7 +936,7 @@ async fn dispatch_plugin_frame(
 struct Hello {
     host: String,
     user_id: UserId,
-    token: Option<String>,
+    client_nonce: Vec<u8>,
 }
 
 fn parse_hello(value: &Value) -> Option<Hello> {
@@ -770,16 +952,24 @@ fn parse_hello(value: &Value) -> Option<Hello> {
     }
     value.get("plugin")?.as_str()?;
     let user_id = parse_snowflake(value.get("userId")?)?;
-    let token = match value.get("token")? {
-        Value::Null => None,
-        Value::String(token) => Some(token.clone()),
-        _ => return None,
-    };
+    let nonce_str = value.get("clientNonce")?.as_str()?;
+    let client_nonce = URL_SAFE_NO_PAD.decode(nonce_str).ok()?;
+    if !(16..=64).contains(&client_nonce.len()) {
+        return None;
+    }
     Some(Hello {
         host: host.to_owned(),
         user_id,
-        token,
+        client_nonce,
     })
+}
+
+fn parse_auth(value: &Value) -> Option<Option<String>> {
+    match value.get("token")? {
+        Value::Null => Some(None),
+        Value::String(token) => Some(Some(token.clone())),
+        _ => None,
+    }
 }
 
 fn parse_dm(value: &Value) -> Option<DmInfo> {
@@ -902,6 +1092,21 @@ fn validate_frame(frame: &CompanionFrame) -> Result<(), BridgeError> {
         | CompanionFrame::NeedHistory { .. }
         | CompanionFrame::Status { .. } => return Ok(()),
     };
+    // Enforce exact spec/PROTOCOL.md §1 framing so no plaintext prefix or oversized content can ever cross the bridge.
+    if content.encode_utf16().count() > protocol::MAX_CONTENT_UTF16 || content.contains('\r') {
+        return Err(BridgeError::NotPrivate);
+    }
+    let expected_with_notice = format!("{}\n{}", protocol::NOTICE, protocol::PREFIX);
+    let body = if let Some(rest) = content.strip_prefix(&expected_with_notice) {
+        rest
+    } else if let Some(rest) = content.strip_prefix(protocol::PREFIX) {
+        rest
+    } else {
+        return Err(BridgeError::NotPrivate);
+    };
+    if body.contains('\n') {
+        return Err(BridgeError::NotPrivate);
+    }
     match protocol::kind(content) {
         Kind::Handshake(_) | Kind::Encrypted(_) => Ok(()),
         // The companion never produces another version's frames or plain text.
@@ -1012,8 +1217,8 @@ async fn close_socket(socket: &mut WebSocketStream<TcpStream>, code: CloseCode, 
     let _ = socket.send(Message::Close(Some(frame))).await;
 }
 
-fn decode_token(token: &str) -> Option<Vec<u8>> {
-    let token = URL_SAFE_NO_PAD.decode(token).ok()?;
+fn decode_token(token: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let token = Zeroizing::new(URL_SAFE_NO_PAD.decode(token).ok()?);
     (token.len() == 32).then_some(token)
 }
 

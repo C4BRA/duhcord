@@ -15,7 +15,6 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
     outputs:
-      version: ${{ steps.tag.outputs.version }}
       sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,7 +33,6 @@ jobs:
           [[ "$status" == "identical" || "$status" == "behind" ]] || {
             echo "error: $TAG points at a commit that isn't on $DEFAULT_BRANCH ($status)" >&2; exit 1; }
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       # libdave is always built from its pinned sources here, never restored from a CI cache: any workflow in this
       # repository (including the companion's, which run npm and cargo packages) can write cache entries.
       - name: Build libdave
@@ -65,24 +63,49 @@ jobs:
       contents: write
     env:
       TAG: ${{ github.ref_name }}
-      VERSION: ${{ needs.build.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-tags: true
+      - name: Validate release tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: tags must look like v1.2.3" >&2; exit 1; }
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
       # An upload with `archive: false` is named after the file, not the `name:` input.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Duhcord-unsigned.zip
-          path: build
+          path: ${{ runner.temp }}/release-in
           # Keep the zip as uploaded so its hash can be checked before it's unpacked.
           skip-decompress: true
-      - name: Check unsigned app hash
-        run: echo "${{ needs.build.outputs.sha256 }}  build/Duhcord-unsigned.zip" | shasum -a 256 -c -
-      - name: Unpack unsigned app
-        run: ditto -x -k build/Duhcord-unsigned.zip build/
+      - name: Check unsigned app hash and unpack outside workspace
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "error: invalid sha256 output from build job" >&2; exit 1; }
+          archive="$RUNNER_TEMP/release-in/Duhcord-unsigned.zip"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$archive" | shasum -a 256 -c -
+          python3 - "$archive" <<'PY'
+          import stat, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if name.startswith("/") or ".." in name.split("/"):
+                      raise SystemExit(f"error: unsafe archive path {name!r}")
+                  if not (name == "Duhcord.app/" or name.startswith("Duhcord.app/") or name == "__MACOSX/" or name.startswith("__MACOSX/")):
+                      raise SystemExit(f"error: unexpected archive entry {name!r}")
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"error: archive contains symlink {name!r}")
+          PY
+          stage="$RUNNER_TEMP/release-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage" build
+          ditto -x -k "$archive" "$stage"
+          test -d "$stage/Duhcord.app" && test ! -L "$stage/Duhcord.app"
       - name: Import signing certificate
         env:
           DUHCORD_SIGNING_P12: ${{ secrets.DUHCORD_SIGNING_P12 }}
@@ -90,9 +113,11 @@ jobs:
         run: scripts/ci-import-certificate.sh
       - name: Sign and verify app
         run: |
-          scripts/sign-bundle.sh build/Duhcord.app
-          DUHCORD_REQUIRE_RELEASE_SIGNATURE=1 scripts/verify-bundle.sh build/Duhcord.app
-          ditto -c -k --keepParent build/Duhcord.app build/Duhcord.zip
+          set -euo pipefail
+          app="$RUNNER_TEMP/release-stage/Duhcord.app"
+          scripts/sign-bundle.sh "$app"
+          DUHCORD_REQUIRE_RELEASE_SIGNATURE=1 scripts/verify-bundle.sh "$app"
+          ditto -c -k --keepParent "$app" build/Duhcord.zip
       - name: Remove signing keychain
         if: always() && env.DUHCORD_SIGN_KEYCHAIN != ''
         run: security delete-keychain "$DUHCORD_SIGN_KEYCHAIN"

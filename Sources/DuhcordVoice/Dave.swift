@@ -24,6 +24,8 @@ final class Dave {
     private var recognizedUserIDs: Set<String> = []
     private var pendingTransitions: [UInt16: UInt16] = [:]
     private var latestPreparedVersion: UInt16 = 0
+    /// True only while we hold an active E2EE key ratchet for ourselves in a non-zero DAVE protocol version.
+    private(set) var isEncrypted = false
 
     /// Sends a JSON opcode to the voice gateway.
     var sendJSON: ((Int, [String: Any]) -> Void)?
@@ -37,7 +39,12 @@ final class Dave {
         Self.installLogSink()
         guard let session = daveSessionCreate(nil, nil, { source, reason, _ in
             voiceLog.error("DAVE MLS failure in \(source.map { String(cString: $0) } ?? "?", privacy: .public): \(reason.map { String(cString: $0) } ?? "?", privacy: .public)")
-        }, nil), let encryptor = daveEncryptorCreate() else { return nil }
+        }, nil) else { return nil }
+        guard let encryptor = daveEncryptorCreate() else {
+            daveSessionDestroy(session)
+            return nil
+        }
+        daveEncryptorSetPassthroughMode(encryptor, false)
         self.session = session
         self.encryptor = encryptor
         self.selfUserID = selfUserID
@@ -72,8 +79,9 @@ final class Dave {
         daveEncryptorAssignSsrcToCodec(encryptor, ssrc, DAVE_CODEC_OPUS)
     }
 
-    /// Our Opus frame, end-to-end encrypted. Nil while there's no key yet (the frame is then not sent).
+    /// Our Opus frame, end-to-end encrypted. Nil while there's no active E2EE key (the frame is then not sent).
     func encrypt(_ frame: [UInt8], ssrc: UInt32) -> [UInt8]? {
+        guard isEncrypted, protocolVersion != Self.disabledVersion else { return nil }
         let capacity = daveEncryptorGetMaxCiphertextByteSize(encryptor, DAVE_MEDIA_TYPE_AUDIO, frame.count)
         var output = [UInt8](repeating: 0, count: capacity)
         var written = 0
@@ -85,9 +93,9 @@ final class Dave {
         return output
     }
 
-    /// Someone's Opus frame, decrypted. Nil if it doesn't decrypt (wrong key, forged, replayed).
+    /// Someone's Opus frame, decrypted. Nil if E2EE is inactive or the frame doesn't decrypt (wrong key, forged, replayed).
     func decrypt(_ frame: [UInt8], from userID: String) -> [UInt8]? {
-        let handle = decryptor(for: userID)
+        guard protocolVersion != Self.disabledVersion, let handle = decryptor(for: userID) else { return nil }
         let capacity = daveDecryptorGetMaxPlaintextByteSize(handle, DAVE_MEDIA_TYPE_AUDIO, frame.count)
         var output = [UInt8](repeating: 0, count: capacity)
         var written = 0
@@ -99,11 +107,12 @@ final class Dave {
         return output
     }
 
-    private func decryptor(for userID: String) -> OpaquePointer {
+    private func decryptor(for userID: String) -> OpaquePointer? {
         if let existing = decryptors[userID] { return existing }
-        let created: OpaquePointer = daveDecryptorCreate()
+        guard let created = daveDecryptorCreate() else { return nil }
+        daveDecryptorTransitionToPassthroughMode(created, false)
         decryptors[userID] = created
-        // Someone we hadn't been told about yet: give them the current keys.
+        // Someone we hadn't been told about yet: give them the current keys (never passthrough).
         setUpKeyRatchet(for: userID, version: latestPreparedVersion)
         return created
     }
@@ -248,30 +257,34 @@ final class Dave {
         sendBinary?(26, keyPackage)
     }
 
-    /// Hands a sender's current key ratchet to the encryptor (us) or their decryptor. Version 0 means no
-    /// end-to-end encryption, so frames pass through.
+    /// Hands a sender's current key ratchet to the encryptor (us) or their decryptor. Duhcord always fails
+    /// closed: passthrough mode is never enabled, so version 0 or missing ratchets hold back/drop audio rather
+    /// than sending or playing unencrypted frames.
     private func setUpKeyRatchet(for userID: String, version: UInt16) {
         let ratchet: OpaquePointer? = version == Self.disabledVersion ? nil : daveSessionGetKeyRatchet(session, userID)
         // libdave copies the ratchet, so ours can go straight away.
         defer { if let ratchet { daveKeyRatchetDestroy(ratchet) } }
 
         if userID == selfUserID {
+            daveEncryptorSetPassthroughMode(encryptor, false)
             if let ratchet {
                 daveEncryptorSetKeyRatchet(encryptor, ratchet)
-                daveEncryptorSetPassthroughMode(encryptor, false)
+                isEncrypted = true
             } else {
-                daveEncryptorSetPassthroughMode(encryptor, true)
+                isEncrypted = false
             }
-            voiceLog.notice("DAVE: own key for version \(version, privacy: .public): \(ratchet != nil, privacy: .public)")
-            onEncryptionChange?(ratchet != nil)
+            voiceLog.notice("DAVE: own key for version \(version, privacy: .public): \(self.isEncrypted, privacy: .public)")
+            onEncryptionChange?(isEncrypted)
         } else if let handle = decryptors[userID] {
+            daveDecryptorTransitionToPassthroughMode(handle, false)
             if let ratchet {
                 daveDecryptorTransitionToKeyRatchet(handle, ratchet)
-                daveDecryptorTransitionToPassthroughMode(handle, false)
-            } else {
-                daveDecryptorTransitionToPassthroughMode(handle, true)
+            } else if version == Self.disabledVersion {
+                // Drop stale decryptor on downgrade so previous epoch keys can't be reused.
+                decryptors.removeValue(forKey: userID)
+                daveDecryptorDestroy(handle)
             }
-        } else if recognizedUserIDs.contains(userID) {
+        } else if recognizedUserIDs.contains(userID), version != Self.disabledVersion {
             // Create it now so it's ready before their first frame arrives.
             _ = decryptor(for: userID)
         }

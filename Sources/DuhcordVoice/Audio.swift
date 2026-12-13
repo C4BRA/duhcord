@@ -105,7 +105,7 @@ final class AudioIO {
 
     private var engine: AVAudioEngine?
     private var capturing = false
-    private var pending: [Float] = []
+    private var tapBuffer: TapBuffer?
     /// The call's speaker volume. 1 leaves the samples as they are; this never changes the Mac's volume.
     private var outputVolume: Float = 1
 
@@ -131,12 +131,26 @@ final class AudioIO {
             }
             select(inputUID, on: input)
             let format = input.outputFormat(forBus: 0)
-            let converter = format.sampleRate == Opus.sampleRate ? nil : AVAudioConverter(
-                from: AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false)!,
-                to: Self.mono)
-            pending = []
+            guard format.sampleRate > 0 else {
+                throw NSError(domain: "DuhcordVoice.AudioIO", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Microphone input reported a 0 Hz sample rate"])
+            }
+            let converter: AVAudioConverter?
+            if format.sampleRate == Opus.sampleRate {
+                converter = nil
+            } else {
+                guard let monoInput = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                                                    channels: 1, interleaved: false),
+                      let created = AVAudioConverter(from: monoInput, to: Self.mono) else {
+                    throw NSError(domain: "DuhcordVoice.AudioIO", code: 2,
+                                  userInfo: [NSLocalizedDescriptionKey: "Could not configure audio input converter"])
+                }
+                converter = created
+            }
+            let tapBuffer = TapBuffer()
+            self.tapBuffer = tapBuffer
             input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(Opus.frameSize), format: format) { [weak self] buffer, _ in
-                self?.captured(buffer, converter: converter)
+                self?.captured(buffer, converter: converter, tapBuffer: tapBuffer)
             }
             capturing = true
         }
@@ -171,6 +185,8 @@ final class AudioIO {
     }
 
     func stop() {
+        tapBuffer?.invalidate()
+        tapBuffer = nil
         guard let engine else { return }
         // The input node is only touched if it was used: creating it can wake the microphone.
         if capturing { engine.inputNode.removeTap(onBus: 0) }
@@ -181,7 +197,7 @@ final class AudioIO {
     }
 
     /// First channel only (voice processing may hand over several), converted to 48 kHz, cut into 20 ms frames.
-    private func captured(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter?) {
+    private func captured(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter?, tapBuffer: TapBuffer) {
         guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
         var samples: [Float]
         if let converter {
@@ -202,10 +218,38 @@ final class AudioIO {
             samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
         }
 
-        pending += samples
-        while pending.count >= Opus.frameSize {
-            onFrame?(Array(pending.prefix(Opus.frameSize)))
-            pending.removeFirst(Opus.frameSize)
+        for frame in tapBuffer.push(samples, frameSize: Opus.frameSize) {
+            onFrame?(frame)
+        }
+    }
+}
+
+/// Per-tap PCM accumulator synchronized against `stop()`, preventing data races between Core Audio's tap thread
+/// and VoiceCall's control queue.
+private final class TapBuffer: @unchecked Sendable {
+    private struct State {
+        var active = true
+        var pending: [Float] = []
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func invalidate() {
+        state.withLock {
+            $0.active = false
+            $0.pending.removeAll()
+        }
+    }
+
+    func push(_ samples: [Float], frameSize: Int) -> [[Float]] {
+        state.withLock { s in
+            guard s.active else { return [] }
+            s.pending.append(contentsOf: samples)
+            var frames: [[Float]] = []
+            while s.pending.count >= frameSize {
+                frames.append(Array(s.pending.prefix(frameSize)))
+                s.pending.removeFirst(frameSize)
+            }
+            return frames
         }
     }
 }

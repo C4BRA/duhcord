@@ -563,6 +563,11 @@ private final class TrackingSlider: NSSlider {
 final class MediaView: NSView, Playable {
     /// Spoilers and click-to-load images the user already opened this session.
     private static var revealed: Set<URL> = []
+
+    /// Drops remembered spoiler / click-to-load reveals when logging out or switching accounts.
+    static func resetRevealed() {
+        revealed.removeAll()
+    }
     /// A joined film has no more than twelve pieces.
     private static let joinedFilmPieceLimit = 12
     /// A joined film uses no more than 256 MiB of file data.

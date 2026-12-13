@@ -121,9 +121,14 @@ async fn eventually(mut condition: impl FnMut() -> bool) {
 
 async fn paired_plugin(service: &Service, ui: &mut mpsc::UnboundedReceiver<UiEvent>) -> Plugin {
     let mut plugin = Plugin::connect(service.bridge_port()).await;
+    let client_nonce = "QUFBQUFBQUFBQUFBQUFBQQ"; // 16 bytes base64url
     plugin
-        .send(json!({"t":"hello","v":duhcord_companion_bridge::BRIDGE_VERSION,"host":"betterdiscord","plugin":"1.0.0","userId":ME.to_string(),"token":null}))
+        .send(json!({"t":"hello","v":duhcord_companion_bridge::BRIDGE_VERSION,"host":"betterdiscord","plugin":"1.0.0","userId":ME.to_string(),"clientNonce":client_nonce}))
         .await;
+    let challenge = plugin.recv_type("challenge").await;
+    assert!(challenge["companionKey"].as_str().unwrap().len() == 43);
+    assert!(challenge["sig"].as_str().unwrap().len() == 86);
+    plugin.send(json!({"t":"auth","token":null})).await;
     let pairing = plugin.recv_type("pairing").await;
     let UiEvent::PairingRequested(request) =
         next_ui(ui, |e| matches!(e, UiEvent::PairingRequested(_))).await
@@ -133,13 +138,9 @@ async fn paired_plugin(service: &Service, ui: &mut mpsc::UnboundedReceiver<UiEve
     assert_eq!(request.code, pairing["code"]);
     assert_eq!(service.pending_pairings().len(), 1);
     service.approve_pairing(request.conn).unwrap();
-    assert_eq!(
-        plugin.recv_type("paired").await["token"]
-            .as_str()
-            .unwrap()
-            .len(),
-        43
-    );
+    let paired = plugin.recv_type("paired").await;
+    assert_eq!(paired["token"].as_str().unwrap().len(), 43);
+    assert_eq!(paired["companionKey"], challenge["companionKey"]);
     plugin.recv_type("ready").await;
     next_ui(ui, |e| matches!(e, UiEvent::PairingResolved { .. })).await;
     assert!(service.pending_pairings().is_empty());
@@ -400,7 +401,7 @@ async fn an_outdated_plugin_is_turned_away_and_reported() {
     let dir = temp_dir();
     let (service, mut ui) = Service::start(&dir, BridgeConfig::default()).await.unwrap();
     let mut old = Plugin::connect(service.bridge_port()).await;
-    old.send(json!({"t":"hello","v":1,"host":"betterdiscord","plugin":"0.1.0","userId":ME.to_string(),"token":null}))
+    old.send(json!({"t":"hello","v":2,"host":"betterdiscord","plugin":"0.2.1","userId":ME.to_string(),"token":null}))
         .await;
     assert_eq!(old.recv().await["code"], "plugin-outdated");
     next_ui(&mut ui, |e| matches!(e, UiEvent::AccountsChanged)).await;
@@ -408,13 +409,89 @@ async fn an_outdated_plugin_is_turned_away_and_reported() {
         service.outdated_plugins(),
         vec![OutdatedPlugin {
             host: "betterdiscord".to_owned(),
-            plugin_version: Some("0.1.0".to_owned()),
+            plugin_version: Some("0.2.1".to_owned()),
             plugin_outdated: true,
         }]
     );
     // Once an up-to-date plugin of the same mod connects, the warning goes away.
     let _new = paired_plugin(&service, &mut ui).await;
     assert!(service.outdated_plugins().is_empty());
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn locked_session_blocks_decryption_chat_reads_and_device_mutations() {
+    let _guard = TEST_LOCK.lock().await;
+    keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    let dir = temp_dir();
+    let (service, mut ui) = Service::start(&dir, BridgeConfig::default()).await.unwrap();
+    let mut plugin = paired_plugin(&service, &mut ui).await;
+
+    plugin
+        .send(json!({"t":"dm","channelId":CHANNEL.to_string(),
+            "peer":{"id":PEER.to_string(),"username":"peer"},
+            "me":{"id":ME.to_string(),"username":"me"}}))
+        .await;
+    plugin.recv_type("status").await;
+    service.set_private(ME, CHANNEL, true).unwrap();
+    let send = plugin.recv_type("send").await;
+    let Kind::Handshake(ours) = protocol::kind(send["content"].as_str().unwrap()) else {
+        panic!("expected handshake");
+    };
+    let peer_key = PrivateKey::generate();
+    let peer_hs = protocol::handshake_content(&Handshake {
+        key: peer_key.public_key(),
+        wants_reply: false,
+        class: ClientClass::Duhcord,
+        host: Host::UNKNOWN,
+        features: Features::DUHCORD,
+        accepted_key_ids: vec![protocol::key_id(&ours.key)],
+    });
+    let id1 = plugin.snowflake();
+    plugin
+        .send(json!({"t":"messages","channelId":CHANNEL.to_string(),
+            "messages":[message(&id1, PEER, &peer_hs)],
+            "before":null,"exhausted":true}))
+        .await;
+    eventually(|| service.chat(ME, CHANNEL).unwrap().status.state == "ready").await;
+
+    // Lock the session: chat() returns no plaintext (locked state), set_own_device() fails closed,
+    // and new incoming encrypted messages must not be decrypted into memory.
+    service.lock_session();
+    let locked_chat = service.chat(ME, CHANNEL).unwrap();
+    assert_eq!(locked_chat.status.state, "locked");
+    assert!(locked_chat.messages.is_empty());
+    assert!(matches!(
+        service.set_own_device(ME, &hex::encode(peer_key.public_key()), true),
+        Err(ServiceError::SessionLocked)
+    ));
+    let secret_msg = protocol::seal(
+        "must-not-decrypt-while-locked",
+        &[],
+        CHANNEL,
+        &peer_key,
+        &[ours.key],
+        u32::try_from(now_ms() / 1000).unwrap(),
+    )
+    .unwrap();
+    let id2 = plugin.snowflake();
+    plugin
+        .send(json!({"t":"messages","channelId":CHANNEL.to_string(),
+            "messages":[message(&id2, PEER, &secret_msg)],
+            "before":null,"exhausted":true}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let inner = service.lock();
+        if let Some(Account::Open(engine)) = inner.accounts.get(&ME) {
+            assert!(
+                engine.view(CHANNEL).is_empty(),
+                "messages must not be decrypted into memory while locked"
+            );
+        }
+    }
+
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -107,6 +107,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             self?.profiles.showCard(userID: userID, guildID: guildID, relativeTo: rect, of: view)
         }
         profiles.isLocked = { [weak self] in self?.isLocked ?? false }
+        profiles.isDirectMessagePrivateOrLocked = { [weak self] userID in
+            guard let self else { return false }
+            if self.privateChat.keychainLocked { return true }
+            guard let dm = self.session.store.privateChannels.first(where: {
+                $0.kind == .dm && $0.recipients?.first?.id == userID
+            }) else { return false }
+            return self.privateChat.mode(for: dm.id) != .standard
+        }
         messages.privateChat = privateChat
         PrivateImageLoader.shared.refreshURL = { [rest = session.rest] url in
             try? await rest.refreshAttachmentURLs([url])[url]
@@ -197,7 +205,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         accountPopover?.close()
         channelList.closePopovers()
         voiceDetails?.close()
-        // Decrypted images don't stay on screen while the rest of the app is out of reach.
+        // Decrypted images and active videos don't stay on screen or play while the rest of the app is out of reach.
+        PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
         // Without the main connection Discord drops the call anyway; don't leave it half-running.
         voice.leave()
@@ -216,9 +225,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         voiceDetails?.close()
         voice.leave()
         connectionLock.hide()
-        // Decrypted private images stay with the account they belong to.
+        // Decrypted private images, active videos, and revealed markers stay with the account they belong to.
+        PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
         PrivateImageLoader.shared.reset()
+        MediaView.resetRevealed()
         close()
     }
 

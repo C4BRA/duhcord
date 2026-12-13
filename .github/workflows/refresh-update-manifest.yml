@@ -16,32 +16,42 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      DUHCORD_UPDATE_KEY: ${{ secrets.DUHCORD_UPDATE_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Download the latest release manifest
         run: |
+          set -euo pipefail
           mkdir -p build
           tag="$(gh release view --json tagName -q .tagName)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: latest release tag $tag is not a Duhcord release" >&2; exit 1; }
           echo "TAG=$tag" >> "$GITHUB_ENV"
           gh release download "$tag" --pattern update.json --pattern update.json.sig --dir build
-      - name: Verify the existing manifest
-        run: swift scripts/verify-update.swift build/update.json build/update.json.sig
+      - name: Verify the existing manifest against trusted public keys
+        run: swift scripts/verify-update.swift build/update.json build/update.json.sig Sources/DuhcordUpdateKit/UpdateKit.swift
       - name: Refresh the expiry
         run: |
-          python3 - build/update.json <<'PY'
+          python3 - build/update.json "$TAG" <<'PY'
           import json, sys, time
 
-          path = sys.argv[1]
+          path, tag = sys.argv[1], sys.argv[2]
+          expected_version = tag.removeprefix("v")
+          expected_prefix = f"https://github.com/C4BRA/duhcord/releases/download/{tag}/"
           with open(path, encoding="utf-8") as source:
               manifest = json.load(source)
+          if manifest.get("version") != expected_version:
+              raise SystemExit(f"error: manifest version {manifest.get('version')!r} does not match tag {tag!r}")
+          url = manifest.get("url", "")
+          if not isinstance(url, str) or not url.startswith(expected_prefix):
+              raise SystemExit(f"error: manifest url {url!r} does not match {expected_prefix!r}")
           manifest["expires"] = int(time.time()) + 60 * 24 * 60 * 60
           with open(path, "w", encoding="utf-8") as destination:
               json.dump(manifest, destination, sort_keys=True, ensure_ascii=False)
           PY
       - name: Sign and verify the trusted key
+        env:
+          DUHCORD_UPDATE_KEY: ${{ secrets.DUHCORD_UPDATE_KEY }}
         run: |
           public_key="$(swift scripts/sign-update.swift build/update.json)"
           grep -qF "\"$public_key\"" Sources/DuhcordUpdateKit/UpdateKit.swift || {

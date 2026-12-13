@@ -99,7 +99,9 @@ enum AccountStore {
     @discardableResult
     static func remember(_ user: User, token newToken: String) -> String? {
         let previous = token(for: user.id)
-        Keychain.setData(Data(newToken.utf8), service: tokenService, account: user.id)
+        guard Keychain.setData(Data(newToken.utf8), service: tokenService, account: user.id) else {
+            return nil
+        }
         // The old single-token item is now saved under its account.
         Keychain.delete(service: tokenService, account: legacyAccount)
         var list = saved

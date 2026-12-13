@@ -8,7 +8,7 @@ export interface PathEnv {
 }
 
 export function bridgeFilePath({ platform, env, home, join }: PathEnv): string {
-  if (platform === "win32") return join(env.APPDATA ?? join(home, "AppData", "Roaming"), "DuhcordCompanion", "bridge.json");
+  if (platform === "win32") return join(env.APPDATA || join(home, "AppData", "Roaming"), "DuhcordCompanion", "bridge.json");
   if (platform === "darwin") return join(home, "Library", "Application Support", "DuhcordCompanion", "bridge.json");
   return join(env.XDG_CONFIG_HOME || join(home, ".config"), "DuhcordCompanion", "bridge.json");
 }
@@ -16,7 +16,7 @@ export function bridgeFilePath({ platform, env, home, join }: PathEnv): string {
 export function parseBridgeFile(text: string): number | null {
   try {
     const value = JSON.parse(text);
-    return value && value.version === 1 && Number.isInteger(value.port) && value.port >= 47823 && value.port <= 47827
+    return value && value.version === 3 && Number.isInteger(value.port) && value.port >= 47823 && value.port <= 47827
       ? value.port
       : null;
   } catch {

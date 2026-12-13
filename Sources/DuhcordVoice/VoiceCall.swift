@@ -422,18 +422,23 @@ final class VoiceCall: @unchecked Sendable {
             stats.unknownSender += 1
             return
         }
-        // Drop duplicates and stragglers that arrive after newer packets.
+        // Drop duplicates and stragglers before decryption, but only advance lastPacketSequence after DAVE
+        // verifies the frame so a replayed/unauthenticated packet can't jump the sequence window forward.
+        let step: Int16?
         if let last = lastPacketSequence[packet.ssrc] {
-            let step = Int16(bitPattern: packet.sequence &- last)
-            if step <= 0 { return }
-            stats.lost += Int(step) - 1
+            let delta = Int16(bitPattern: packet.sequence &- last)
+            if delta <= 0 { return }
+            step = delta
+        } else {
+            step = nil
         }
-        lastPacketSequence[packet.ssrc] = packet.sequence
 
         guard let frame = dave?.decrypt(packet.payload, from: userID) else {
             stats.undecryptable += 1
             return
         }
+        if let step { stats.lost += Int(step) - 1 }
+        lastPacketSequence[packet.ssrc] = packet.sequence
         stats.played += 1
         if frame != Opus.silence { heard[userID] = DispatchTime.now().uptimeNanoseconds }
         let decoder: OpusDecoder
@@ -564,7 +569,7 @@ final class VoiceCall: @unchecked Sendable {
     private func sendAudio(_ opus: [UInt8]) {
         // No end-to-end key yet means nothing is sent, rather than sending without it.
         guard let cipher, let udp else { return }
-        guard let sealed = dave?.encrypt(opus, ssrc: ssrc) else {
+        guard encrypted, let sealed = dave?.encrypt(opus, ssrc: ssrc) else {
             stats.notEncrypted += 1
             return
         }

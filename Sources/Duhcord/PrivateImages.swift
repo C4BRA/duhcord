@@ -30,7 +30,8 @@ final class PrivateImageLoader {
         return cache
     }()
     private var waiters: [String: [Token: (Data?) -> Void]] = [:]
-    private var tasks: [String: Task<Void, Never>] = [:]
+    private var tasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    private var generation: UInt64 = 0
 
     /// The image decoded to fit `pointSize`, on the main thread (nil if it can't be shown). Returns a token for
     /// `cancel`.
@@ -44,16 +45,21 @@ final class PrivateImageLoader {
             return nil
         }
         let allowed: Set<String> = [image.file.kind == .png ? UTType.png.identifier : UTType.jpeg.identifier]
+        let expectedGeneration = generation
         return data(for: image) { [weak self] data in
-            guard let data else {
+            guard let self, self.generation == expectedGeneration, let data else {
                 completion(nil)
                 return
             }
             MediaDecoderClient.shared.decode(data, maxPixel: maxPixel, allowedTypes: Array(allowed),
-                                             maxSourcePixels: MediaLoader.maxSourcePixels, pointSize: pointSize) { decoded in
+                                             maxSourcePixels: MediaLoader.maxSourcePixels, pointSize: pointSize) { [weak self] decoded in
+                guard let self, self.generation == expectedGeneration else {
+                    completion(nil)
+                    return
+                }
                 if let decoded {
                     let pixels = decoded.representations.first.map { $0.pixelsWide * $0.pixelsHigh } ?? 0
-                    self?.images.setObject(decoded, forKey: key as NSString, cost: pixels * 4)
+                    self.images.setObject(decoded, forKey: key as NSString, cost: pixels * 4)
                 }
                 completion(decoded)
             }
@@ -78,10 +84,17 @@ final class PrivateImageLoader {
         guard isFirst else { return token }
         let owner = WeakReference(self)
         let refresh = Handoff(value: refreshURL)
-        tasks[key] = Task {
+        let taskID = UUID()
+        let expectedGeneration = generation
+        let task = Task {
             let data = Handoff(value: await Self.fetch(image, url: url, refresh: refresh.value))
-            await MainActor.run { owner.object?.finish(key, data: data.value) }
+            let cancelled = Task.isCancelled
+            await MainActor.run {
+                owner.object?.finish(key, taskID: taskID, expectedGeneration: expectedGeneration,
+                                     data: cancelled ? nil : data.value)
+            }
         }
+        tasks[key] = (taskID, task)
         return token
     }
 
@@ -95,21 +108,27 @@ final class PrivateImageLoader {
         waiters[key]?[token] = nil
         if waiters[key]?.isEmpty == true {
             waiters[key] = nil
-            tasks.removeValue(forKey: key)?.cancel()
+            tasks.removeValue(forKey: key)?.task.cancel()
         }
     }
 
     /// Forgets every decrypted image: the account logged out or switched.
     func reset() {
-        tasks.values.forEach { $0.cancel() }
+        generation &+= 1
+        tasks.values.forEach { $0.task.cancel() }
         tasks = [:]
+        let pending = waiters
         waiters = [:]
         images.removeAllObjects()
         decrypted.removeAllObjects()
         refreshURL = nil
+        for callbacks in pending.values {
+            callbacks.values.forEach { $0(nil) }
+        }
     }
 
-    private func finish(_ key: String, data: Data?) {
+    private func finish(_ key: String, taskID: UUID, expectedGeneration: UInt64, data: Data?) {
+        guard generation == expectedGeneration, tasks[key]?.id == taskID else { return }
         tasks[key] = nil
         if let data { decrypted.setObject(data as NSData, forKey: key as NSString, cost: data.count) }
         let callbacks = waiters.removeValue(forKey: key) ?? [:]
@@ -174,7 +193,9 @@ enum ImagePrep {
               let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width * height <= maxSourcePixels else { return nil }
+              width > 0, height > 0 else { return nil }
+        let pixels = width.multipliedReportingOverflow(by: height)
+        guard !pixels.overflow, pixels.partialValue <= maxSourcePixels else { return nil }
         let hasAlpha = properties[kCGImagePropertyHasAlpha] as? Bool ?? false
         var maxPixel = min(maxDimension, max(width, height))
         var quality = 0.85
@@ -280,6 +301,7 @@ enum ImagePrep {
 final class PrivateImagePreview: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     /// Open previews, so each stays alive until it's closed.
     private static var open: [PrivateImagePreview] = []
+    private static var generation: UInt64 = 0
 
     private let imageView = NSImageView()
     private var data: Data?
@@ -290,8 +312,9 @@ final class PrivateImagePreview: NSWindowController, NSWindowDelegate, NSMenuIte
     }
 
     static func show(_ image: PrivateImage, from parent: NSWindow?) {
+        let expectedGeneration = generation
         PrivateImageLoader.shared.data(for: image) { data in
-            guard let data else { return }
+            guard generation == expectedGeneration, let data else { return }
             let screen = (parent?.screen ?? NSScreen.main)?.visibleFrame.size ?? NSSize(width: 1200, height: 800)
             let box = NSSize(width: screen.width * 0.8, height: screen.height * 0.8)
             let fit = MediaRequest.fit(width: image.file.width, height: image.file.height,
@@ -302,7 +325,7 @@ final class PrivateImagePreview: NSWindowController, NSWindowDelegate, NSMenuIte
             MediaDecoderClient.shared.decode(data, maxPixel: Int(max(size.width, size.height) * scale),
                                              allowedTypes: Array(allowed), maxSourcePixels: MediaLoader.maxSourcePixels,
                                              pointSize: size) { decoded in
-                guard let decoded else { return }
+                guard generation == expectedGeneration, let decoded else { return }
                 let preview = PrivateImagePreview(image: decoded, data: data, kind: image.file.kind, size: size)
                 open.append(preview)
                 preview.showWindow(nil)
@@ -377,6 +400,7 @@ final class PrivateImagePreview: NSWindowController, NSWindowDelegate, NSMenuIte
 
     /// The account logged out or switched: its images close with it.
     static func closeAll() {
+        generation &+= 1
         open.forEach { $0.close() }
         open = []
     }

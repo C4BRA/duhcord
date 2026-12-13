@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -17,12 +18,14 @@ use duhcord_companion_engine::{AccountKeys, Directory};
 use keyring::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Private messaging v3 is a clean break (spec/PROTOCOL.md §10): a new key-store entry and directory file, so a
 /// v3 companion never reads a v2 key or the peer keys it knew under v2.
 const SERVICE: &str = "com.duhcord.companion-v3";
+const BRIDGE_IDENTITY_ACCOUNT: &str = "bridge-identity";
 const DIRECTORY_AAD_PREFIX: &str = "duhcord-companion-directory-v3/";
 const NONCE_LENGTH: usize = 24;
 
@@ -64,15 +67,79 @@ struct PairingsFile {
 pub struct Store {
     config_dir: PathBuf,
     entries: Mutex<std::collections::HashMap<String, Entry>>,
+    pairings_lock: Mutex<()>,
 }
 
 impl Store {
     pub fn open(config_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let config_dir = config_dir.as_ref().to_path_buf();
-        fs::create_dir_all(config_dir.join("accounts"))?;
+        create_private_dir(&config_dir)?;
+        create_private_dir(&config_dir.join("accounts"))?;
         Ok(Self {
             config_dir,
             entries: Mutex::new(std::collections::HashMap::new()),
+            pairings_lock: Mutex::new(()),
+        })
+    }
+
+    /// Installs the in-memory mock keyring for headless tests and bridge test servers.
+    pub fn use_mock_keyring() {
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    }
+
+    /// Writes `bytes` atomically to a private file (`0600` on Unix) via a fresh `O_EXCL` temp file + rename,
+    /// avoiding symlink following and crash corruption.
+    pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("path has no parent directory"))?;
+        create_private_dir(parent)?;
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let mut suffix = [0u8; 8];
+        let _ = getrandom::fill(&mut suffix);
+        let temp_path = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            hex(&suffix)
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let result = (|| -> Result<(), std::io::Error> {
+            let mut file = opts.open(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result
+    }
+
+    /// Loads or creates the persistent 32-byte Ed25519 bridge-identity seed in the OS key store.
+    pub fn load_or_create_bridge_key(&self) -> Result<Zeroizing<[u8; 32]>, StoreError> {
+        self.with_named_entry(BRIDGE_IDENTITY_ACCOUNT, |entry| {
+            match entry.get_password() {
+                Ok(encoded) => {
+                    let encoded = Zeroizing::new(encoded);
+                    Ok(Zeroizing::new(decode_key(&encoded)?))
+                }
+                Err(KeyringError::NoEntry) => {
+                    let mut seed = Zeroizing::new([0u8; 32]);
+                    getrandom::fill(&mut *seed).map_err(|_| StoreError::Crypto)?;
+                    let encoded = Zeroizing::new(STANDARD.encode(*seed));
+                    entry.set_password(&encoded).map_err(locked)?;
+                    Ok(seed)
+                }
+                Err(error) => Err(locked(error)),
+            }
         })
     }
 
@@ -109,26 +176,28 @@ impl Store {
     }
 
     pub fn create_account(&self, user_id: u64) -> Result<AccountKeys, StoreError> {
-        match self.with_entry(user_id, Entry::get_password) {
-            Ok(_) => return Err(StoreError::AlreadyExists),
-            Err(KeyringError::NoEntry) => {}
-            Err(error) => return Err(locked(error)),
-        }
-        let mut private_key = Zeroizing::new([0u8; 32]);
-        let mut directory_key = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *private_key).map_err(|_| StoreError::Crypto)?;
-        getrandom::fill(&mut *directory_key).map_err(|_| StoreError::Crypto)?;
-        let account = AccountKeys::new(user_id, *private_key, *directory_key);
-        let mut material = KeyringMaterial {
-            private_key: STANDARD.encode(account.private_key_bytes().as_ref()),
-            directory_key: STANDARD.encode(account.directory_key()),
-        };
-        let password = Zeroizing::new(serde_json::to_string(&material)?);
-        material.private_key.zeroize();
-        material.directory_key.zeroize();
-        self.with_entry(user_id, |entry| entry.set_password(&password))
-            .map_err(locked)?;
-        Ok(account)
+        let account_name = user_id.to_string();
+        self.with_named_entry(&account_name, |entry| {
+            match entry.get_password() {
+                Ok(_) => return Err(StoreError::AlreadyExists),
+                Err(KeyringError::NoEntry) => {}
+                Err(error) => return Err(locked(error)),
+            }
+            let mut private_key = Zeroizing::new([0u8; 32]);
+            let mut directory_key = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *private_key).map_err(|_| StoreError::Crypto)?;
+            getrandom::fill(&mut *directory_key).map_err(|_| StoreError::Crypto)?;
+            let account = AccountKeys::new(user_id, *private_key, *directory_key);
+            let mut material = KeyringMaterial {
+                private_key: STANDARD.encode(account.private_key_bytes().as_ref()),
+                directory_key: STANDARD.encode(account.directory_key()),
+            };
+            let password = Zeroizing::new(serde_json::to_string(&material)?);
+            material.private_key.zeroize();
+            material.directory_key.zeroize();
+            entry.set_password(&password).map_err(locked)?;
+            Ok(account)
+        })
     }
 
     pub fn save_directory(
@@ -157,8 +226,7 @@ impl Store {
         file.extend_from_slice(&nonce);
         file.extend_from_slice(&ciphertext);
         let path = self.directory_path(account.user_id());
-        fs::create_dir_all(path.parent().expect("account path has a parent"))?;
-        fs::write(path, file)?;
+        Self::write_private_file(&path, &file)?;
         Ok(())
     }
 
@@ -168,6 +236,10 @@ impl Store {
         host: &str,
         user_id: u64,
     ) -> Result<PairingRecord, StoreError> {
+        let _guard = self
+            .pairings_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = PairingRecord {
             token_hash: hex(&Sha256::digest(token)),
             host: host.to_owned(),
@@ -183,22 +255,43 @@ impl Store {
     }
 
     pub fn has_pairing(&self, token: &[u8], host: &str, user_id: u64) -> Result<bool, StoreError> {
-        let token_hash = hex(&Sha256::digest(token));
-        Ok(self.read_pairings()?.pairings.iter().any(|pairing| {
-            pairing.token_hash == token_hash && pairing.host == host && pairing.user_id == user_id
-        }))
+        let _guard = self
+            .pairings_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected: [u8; 32] = Sha256::digest(token).into();
+        let mut matched = false;
+        for pairing in &self.read_pairings()?.pairings {
+            if pairing.host == host && pairing.user_id == user_id {
+                if let Some(stored) = decode_hex_32(&pairing.token_hash) {
+                    if bool::from(stored.ct_eq(&expected)) {
+                        matched = true;
+                    }
+                }
+            }
+        }
+        Ok(matched)
     }
 
     pub fn pairings(&self) -> Result<Vec<PairingRecord>, StoreError> {
+        let _guard = self
+            .pairings_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(self.read_pairings()?.pairings)
     }
 
     pub fn revoke_pairing(&self, token_hash: &[u8; 32]) -> Result<bool, StoreError> {
-        let token_hash = hex(token_hash);
+        let _guard = self
+            .pairings_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.read_pairings()?;
         let initial = file.pairings.len();
-        file.pairings
-            .retain(|pairing| pairing.token_hash != token_hash);
+        file.pairings.retain(|pairing| {
+            decode_hex_32(&pairing.token_hash)
+                .is_none_or(|stored| !bool::from(stored.ct_eq(token_hash)))
+        });
         let changed = file.pairings.len() != initial;
         if changed {
             self.write_pairings(&file)?;
@@ -270,7 +363,7 @@ impl Store {
 
     fn write_pairings(&self, pairings: &PairingsFile) -> Result<(), StoreError> {
         let serialized = serde_json::to_vec_pretty(pairings)?;
-        fs::write(self.pairings_path(), serialized)?;
+        Self::write_private_file(&self.pairings_path(), &serialized)?;
         Ok(())
     }
 
@@ -290,6 +383,44 @@ impl Store {
         }
         operation(entries.get(&account).expect("entry was inserted"))
     }
+
+    fn with_named_entry<T>(
+        &self,
+        account: &str,
+        operation: impl FnOnce(&Entry) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !entries.contains_key(account) {
+            let entry = Entry::new(SERVICE, account).map_err(locked)?;
+            entries.insert(account.to_owned(), entry);
+        }
+        operation(entries.get(account).expect("entry was inserted"))
+    }
+}
+
+fn create_private_dir(path: &Path) -> Result<(), std::io::Error> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn decode_hex_32(input: &str) -> Option<[u8; 32]> {
+    if input.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, chunk) in input.as_bytes().chunks_exact(2).enumerate() {
+        let text = std::str::from_utf8(chunk).ok()?;
+        out[index] = u8::from_str_radix(text, 16).ok()?;
+    }
+    Some(out)
 }
 
 fn decode_key(encoded: &str) -> Result<[u8; 32], StoreError> {

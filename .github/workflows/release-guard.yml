@@ -37,14 +37,15 @@ jobs:
           fi
           echo "::error::The latest release is $latest, not a Duhcord release; Duhcord's updater reads the latest release."
           # The newest published, non-pre-release Duhcord release.
-          duhcord="$(gh api "repos/$REPO/releases" --paginate \
-            --jq '.[] | select(.draft == false and .prerelease == false) | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | "\(.id) \(.tag_name)"' | head -1)"
+          # Select the first match inside jq rather than piping to head -1 (which causes SIGPIPE under pipefail).
+          duhcord="$(gh api "repos/$REPO/releases" --paginate --slurp \
+            --jq 'add | map(select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))) | first | if . then "\(.id) \(.tag_name)" else empty end')"
           if [[ -n "$duhcord" ]]; then
             gh api -X PATCH "repos/$REPO/releases/${duhcord%% *}" -f make_latest=true >/dev/null
             echo "::error::Moved \"latest\" back to ${duhcord#* }."
           fi
-          # Companion releases belong among the pre-releases.
-          if [[ "$latest" == companion-v* ]]; then
+          # Companion releases (companion-v* and companion-manifest) belong among the pre-releases.
+          if [[ "$latest" == companion-* ]]; then
             id="$(gh api "repos/$REPO/releases/tags/$latest" --jq .id)"
             gh api -X PATCH "repos/$REPO/releases/$id" -F prerelease=true -f make_latest=false >/dev/null
             echo "::error::Marked $latest as a pre-release again."

@@ -83,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
 
     private func start(token: String, accountID: Snowflake?) {
         isOffline = false
+        session?.delegate = nil
         session?.disconnect()
         sessionToken = token
         sessionAccountID = accountID
@@ -324,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
     // MARK: - DiscordSessionDelegate
 
     func sessionDidBecomeReady(_ session: DiscordSession) {
+        guard session === self.session else { return }
         loginWindow?.close()
         loginWindow = nil
         // Now Discord has said whose token this is: save it under that account and make it the current one.
@@ -352,6 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
     }
 
     func session(_ session: DiscordSession, didChangeState state: GatewayClient.State) {
+        guard session === self.session else { return }
         switch state {
         case .authenticationFailed:
             endSession(session, message: "A session ended on Discord's side. Scan a new code to log back in to it.")
@@ -379,6 +382,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
 
     /// The account on screen can't be used any more: forget it and move on to the next one.
     private func endSession(_ session: DiscordSession, message: String) {
+        guard session === self.session else { return }
+        session.delegate = nil
         session.disconnect()
         self.session = nil
         if let id = sessionAccountID {
@@ -393,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
     }
 
     func session(_ session: DiscordSession, shouldNotifyAbout message: Message) {
+        guard session === self.session else { return }
         guard canNotify, !NSApp.isActive || session.store.focusedChannelID != message.channelId else { return }
         switch Settings.notifications {
         case .off:

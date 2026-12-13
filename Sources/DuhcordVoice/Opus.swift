@@ -31,7 +31,7 @@ final class OpusEncoder {
             mBytesPerPacket: 0, mFramesPerPacket: UInt32(Opus.frameSize), mBytesPerFrame: 0, mChannelsPerFrame: 1,
             mBitsPerChannel: 0, mReserved: 0)
         guard AudioConverterNew(&input, &opus, &converter) == noErr, let converter else {
-            pcm.deallocate()
+            // `deinit` runs when a failable initializer returns nil after stored properties are initialized.
             return nil
         }
         var bitRate: UInt32 = 64_000
@@ -59,7 +59,7 @@ final class OpusEncoder {
         }
         guard status == noErr || status == Opus.noMoreInput, packets == 1 else { return nil }
         let start = Int(description.mStartOffset), size = Int(description.mDataByteSize)
-        guard size > 0, start + size <= output.count else { return nil }
+        guard start >= 0, size > 0, start + size <= output.count else { return nil }
         return Array(output[start..<(start + size)])
     }
 
@@ -96,9 +96,7 @@ final class OpusDecoder {
             mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
             mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
         guard AudioConverterNew(&opus, &output, &converter) == noErr else {
-            packet.deallocate()
-            packetDescription.deallocate()
-            pcm.deallocate()
+            // `deinit` runs on nil return and deallocates packet, packetDescription, and pcm once.
             return nil
         }
     }

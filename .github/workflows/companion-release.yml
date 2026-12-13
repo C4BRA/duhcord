@@ -64,6 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.TAG }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -123,6 +124,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.TAG }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -202,6 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.TAG }}
           persist-credentials: false
           sparse-checkout: companion/release-notes.md
           sparse-checkout-cone-mode: false
@@ -218,8 +221,12 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Only ever touch a companion release.
-            [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" == companion-v* ]]
+            # Only ever overwrite an existing draft companion release — never a published one.
+            info="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft --jq '"\(.tagName) \(.isDraft)"')"
+            [[ "$info" == companion-v*" true" ]] || {
+              echo "error: refusing to overwrite non-draft or non-companion release $TAG ($info)" >&2
+              exit 1
+            }
             gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             # A pre-release, never "latest": Duhcord's updater reads this repository's latest release.
