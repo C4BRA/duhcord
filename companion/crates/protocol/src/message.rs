@@ -127,12 +127,13 @@ pub fn open(
         candidates.push(message_key(recipient, &salt, channel_id).ok()?);
     }
 
-    let matching_entry = (0..count).find(|index| {
+    // Try every recipient header entry matching our 4-byte key ID so a colliding 32-bit key ID placed earlier
+    // in the header cannot shadow our real entry.
+    for index in 0..count {
         let start = FIXED_HEADER + index * ENTRY_SIZE;
-        payload[start..start + 4] == recipient_id
-    });
-    if let Some(index) = matching_entry {
-        let start = FIXED_HEADER + index * ENTRY_SIZE;
+        if payload[start..start + 4] != recipient_id {
+            continue;
+        }
         if let Ok(encapped_key) =
             <Kem as HpkeKem>::EncappedKey::from_bytes(&payload[start + 4..start + 36])
         {

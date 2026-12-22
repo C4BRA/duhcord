@@ -129,7 +129,7 @@ impl Store {
             match entry.get_password() {
                 Ok(encoded) => {
                     let encoded = Zeroizing::new(encoded);
-                    Ok(Zeroizing::new(decode_key(&encoded)?))
+                    decode_key(&encoded)
                 }
                 Err(KeyringError::NoEntry) => {
                     let mut seed = Zeroizing::new([0u8; 32]);
@@ -168,8 +168,8 @@ impl Store {
         let directory_key = decode_key(&material.directory_key);
         material.private_key.zeroize();
         material.directory_key.zeroize();
-        let private_key = Zeroizing::new(private_key?);
-        let directory_key = Zeroizing::new(directory_key?);
+        let private_key = private_key?;
+        let directory_key = directory_key?;
         let account = AccountKeys::new(user_id, *private_key, *directory_key);
         let directory = self.load_directory(&account)?;
         Ok(Some((account, directory)))
@@ -423,7 +423,7 @@ fn decode_hex_32(input: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn decode_key(encoded: &str) -> Result<[u8; 32], StoreError> {
+fn decode_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>, StoreError> {
     let bytes = Zeroizing::new(
         STANDARD
             .decode(encoded)
@@ -432,7 +432,7 @@ fn decode_key(encoded: &str) -> Result<[u8; 32], StoreError> {
     if bytes.len() != 32 {
         return Err(StoreError::Locked("invalid keyring data".to_owned()));
     }
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&bytes);
     Ok(key)
 }

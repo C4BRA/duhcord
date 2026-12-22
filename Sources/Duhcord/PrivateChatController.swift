@@ -83,8 +83,8 @@ final class PrivateChatController {
     }
 
     /// Opened private messages by ID, with the content they were opened from (an edit replaces it), nil when it
-    /// couldn't be read. Cleared when keys change.
-    private var opened: [Snowflake: (content: String, value: Opened?)] = [:]
+    /// couldn't be read. Cleared when keys or engine generation change.
+    private var opened: [Snowflake: (content: String, engineGeneration: Int, value: Opened?)] = [:]
     private var openedGeneration: UInt64 = 0
     private struct FilmChainStamp: Equatable {
         let channelID: Snowflake
@@ -113,9 +113,15 @@ final class PrivateChatController {
         }
     }
 
+    deinit {
+        if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
+    }
+
     // MARK: - Keys
 
     /// Loads (or, with `create`, makes) our key and the engine for the logged-in account.
+    /// Fails closed (`keychainLocked = true`) if stored key or directory data is corrupt so Private chats never
+    /// silently downgrade to plaintext Standard mode.
     @discardableResult
     private func loadIfNeeded(create: Bool = false) -> PrivateTrustEngine? {
         guard Self.isSupported, let me = store.me?.id else { return nil }
@@ -128,7 +134,11 @@ final class PrivateChatController {
             var key: Curve25519.KeyAgreement.PrivateKey?
             switch Keychain.read(service: Self.keyService, account: me) {
             case .value(let data):
-                key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: data)
+                if let parsed = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: data) {
+                    key = parsed
+                } else {
+                    keychainLocked = true
+                }
             case .missing:
                 key = nil
             case .denied:
@@ -136,7 +146,11 @@ final class PrivateChatController {
             }
             switch Keychain.read(service: Self.directoryService, account: me) {
             case .value(let data):
-                savedDirectory = (try? JSONDecoder().decode(PrivateTrustEngine.Directory.self, from: data))
+                if let parsed = try? JSONDecoder().decode(PrivateTrustEngine.Directory.self, from: data) {
+                    savedDirectory = parsed
+                } else {
+                    keychainLocked = true
+                }
             case .missing:
                 savedDirectory = nil
             case .denied:
@@ -151,6 +165,8 @@ final class PrivateChatController {
                 // A new key: anything kept for an older one no longer applies.
                 savedDirectory = nil
                 makeEngine(key: key, me: me)
+            } else {
+                keychainLocked = true
             }
         }
         return engine
@@ -181,7 +197,7 @@ final class PrivateChatController {
         onChange?(nil)
     }
 
-    private func clearOpened() {
+    func clearOpened() {
         opened = [:]
         openedGeneration &+= 1
         filmChainCache = [:]
@@ -400,6 +416,23 @@ final class PrivateChatController {
         if changed { keysChanged(in: channelID) } else { saveIfNeeded() }
     }
 
+    /// Feeds a single live gateway message (even for uncached/evicted DMs) so handshakes/receipts are never lost.
+    func ingest(_ message: Message) {
+        guard Self.isSupported, PrivateMessaging.kind(of: message.content) != .plain else { return }
+        guard let engine = trust(in: message.channelId, create: true) else { return }
+        let (sends, changed) = engine.read(channelID: message.channelId, messages: [Self.engineMessage(message)])
+        post(sends)
+        if changed { keysChanged(in: message.channelId) } else { saveIfNeeded() }
+    }
+
+    /// Removes deleted messages from engine and view caches.
+    func handleDeleted(channelID: Snowflake, ids: [Snowflake]) {
+        guard !ids.isEmpty else { return }
+        engine?.onDeleted(channelID: channelID, ids: ids)
+        for id in ids { opened[id] = nil }
+        filmChainCache = [:]
+    }
+
     private static func engineMessage(_ message: Message) -> PrivateTrustEngine.Message {
         PrivateTrustEngine.Message(id: message.id, authorID: message.author.id, content: message.content,
                                    editedAt: message.editedTimestamp.flatMap(DiscordDate.parse))
@@ -428,17 +461,19 @@ final class PrivateChatController {
         guard let opened = open(message), opened.files.indices.contains(index) else {
             throw PrivateMessagingError.noRecipients
         }
-        // A split video's pieces are one film. Resealing without one of them would leave a hole that still played.
-        if opened.film != nil { return nil }
+        // A split video (film or reel) is one continuous asset. Resealing without a chunk would corrupt it.
+        if opened.film != nil || opened.reel != nil { return nil }
         var files = opened.files
         files.remove(at: index)
         if files.isEmpty, opened.original.isEmpty { return nil }
         return try seal(opened.original, files: files, in: message.channelId)
     }
 
-    /// Whether this private message is one part of a split video. Removing a single piece would break the film.
+    /// Whether this private message is one part of a split video (legacy film or reel). Removing a single piece
+    /// would break the video.
     func isFilm(_ message: Message) -> Bool {
-        open(message)?.film != nil
+        guard let opened = open(message) else { return false }
+        return opened.film != nil || opened.reel != nil
     }
 
     /// The text of a private message, or nil if it isn't one or can't be read with our key. A copy that Discord
@@ -448,10 +483,20 @@ final class PrivateChatController {
         open(message)?.text
     }
 
-    /// The text of a quoted private message, for a reply's preview line: as sent, without warnings (the message
-    /// itself shows those).
+    /// The text of a quoted private message, for a reply's preview line: does not mutate `opened` cache with a
+    /// synthetic `editedAt: nil` message, and refuses to show untrusted plaintext silently.
     func plaintext(content: String, id: Snowflake, authorID: Snowflake, channelID: Snowflake) -> String? {
-        open(PrivateTrustEngine.Message(id: id, authorID: authorID, content: content), in: channelID)?.original
+        if let existing = store.messages(in: channelID)?.first(where: { $0.id == id }),
+           existing.content == content,
+           let opened = open(existing) {
+            return opened.trusted ? opened.original : "⚠️ Unverified private message"
+        }
+        guard #available(macOS 14, *), case .encrypted = PrivateMessaging.kind(of: content),
+              let engine = trust(in: channelID),
+              let result = engine.open(PrivateTrustEngine.Message(id: id, authorID: authorID, content: content),
+                                       in: channelID) else { return nil }
+        let opened = openedResult(result.message, trusted: result.trusted, warnings: result.warnings.map(Self.warningText))
+        return opened.trusted ? opened.original : "⚠️ Unverified private message"
     }
 
     /// Whether `id` is the first message that carried this salt (so not a copy).
@@ -582,14 +627,21 @@ final class PrivateChatController {
     }
 
     private func open(_ message: PrivateTrustEngine.Message, in channelID: Snowflake) -> Opened? {
-        if let cached = opened[message.id], cached.content == message.content { return cached.value }
         guard #available(macOS 14, *), case .encrypted = PrivateMessaging.kind(of: message.content),
               let engine = trust(in: channelID) else { return nil }
+        let currentGen = engine.generation
+        if let cached = opened[message.id], cached.content == message.content, cached.engineGeneration == currentGen {
+            return cached.value
+        }
         let shown = engine.open(message, in: channelID).map {
             openedResult($0.message, trusted: $0.trusted, warnings: $0.warnings.map(Self.warningText))
         }
+        if engine.generation != currentGen {
+            clearOpened()
+        }
+        if engine.isDirty { saveIfNeeded() }
         if opened.count > 2000 { clearOpened() }
-        opened[message.id] = (message.content, shown)
+        opened[message.id] = (message.content, engine.generation, shown)
         return shown
     }
 

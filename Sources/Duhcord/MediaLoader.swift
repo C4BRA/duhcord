@@ -1,5 +1,6 @@
 import AppKit
 import DuhcordCore
+import os
 
 /// Fetches and decodes embed and attachment images, as cheaply as possible:
 /// - Only from Discord's image proxies, at exactly the pixel size that will be drawn (see MediaRequest).
@@ -81,26 +82,46 @@ final class MediaLoader {
 
 /// Downloads at most `limit` bytes: a response that says it's bigger is refused before any of it arrives,
 /// and one that runs past the limit anyway is cut off, so an oversized image is never buffered whole.
-// URLSession serializes this task's delegate callbacks.
+// URLSession serializes delegate callbacks; continuation/cancellation state is synchronized via `state`.
 final class CappedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct ContinuationState {
+        var continuation: CheckedContinuation<Data?, Never>?
+        var finished = false
+        var result: Data?
+    }
+
+    private static let maxInitialReserve = 1024 * 1024
+
     private let limit: Int
     private var data = Data()
     private var failed = false
-    private var continuation: CheckedContinuation<Data?, Never>?
+    private let state = OSAllocatedUnfairLock(initialState: ContinuationState())
 
     private init(limit: Int) {
         self.limit = limit
     }
 
     static func data(from url: URL, limit: Int) async -> Data? {
+        guard limit > 0 else { return nil }
         let loader = CappedDownload(limit: limit)
         let task = SecureSession.media.session.dataTask(with: url)
         // A per-task delegate gets the data; certificate and host checks still go to SecureSession.
         task.delegate = loader
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                loader.continuation = continuation
-                task.resume()
+                let earlyResult: (finished: Bool, result: Data?) = loader.state.withLock { state in
+                    if state.finished {
+                        return (true, state.result)
+                    }
+                    state.continuation = continuation
+                    return (false, nil)
+                }
+                if earlyResult.finished {
+                    continuation.resume(returning: earlyResult.result)
+                } else {
+                    task.resume()
+                    if Task.isCancelled { task.cancel() }
+                }
             }
         } onCancel: {
             task.cancel()
@@ -110,7 +131,9 @@ final class CappedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         let ok = (response as? HTTPURLResponse)?.statusCode == 200 && response.expectedContentLength <= Int64(limit)
-        if ok, response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
+        if ok, response.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(response.expectedContentLength), Self.maxInitialReserve))
+        }
         failed = !ok
         completionHandler(ok ? .allow : .cancel)
     }
@@ -126,8 +149,15 @@ final class CappedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let result = error == nil && !failed ? data : nil
         data = Data()
+        let continuation: CheckedContinuation<Data?, Never>? = state.withLock { state in
+            guard !state.finished else { return nil }
+            state.finished = true
+            state.result = result
+            let pending = state.continuation
+            state.continuation = nil
+            return pending
+        }
         continuation?.resume(returning: result)
-        continuation = nil
     }
 }
 

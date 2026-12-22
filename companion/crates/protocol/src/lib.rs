@@ -21,7 +21,8 @@ pub const PREFIX: &str = "dhc3:";
 pub const NOTICE: &str = "-# encrypted messaging by C4BRA/duhcord 🤫";
 pub const MAX_CONTENT_UTF16: usize = 2000;
 pub const MAX_RECIPIENTS: usize = 8;
-pub const MAX_PLAINTEXT: usize = 65_536;
+/// Capped at u16::MAX (65,535) so `pad()`'s 2-byte length prefix can never truncate 65,536 to 0.
+pub const MAX_PLAINTEXT: usize = 65_535;
 pub const MAX_FILES: usize = 4;
 pub const MAX_FILE_LENGTH: u32 = 50 * 1024 * 1024;
 

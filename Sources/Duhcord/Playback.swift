@@ -71,7 +71,8 @@ final class StreamingLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
     static let scheme = "duhcord-stream"
 
     private let sources: [URL]
-    private var sourceIndex = 0
+    private var preferredSourceIndex = 0
+    private var cancelled = false
     private let queue = DispatchQueue(label: "duhcord.stream")
     private var tasks: [AVAssetResourceLoadingRequest: (URLSessionDataTask, RangeTask)] = [:]
 
@@ -93,14 +94,24 @@ final class StreamingLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
 
     func cancelAll() {
         queue.async {
-            self.tasks.values.forEach { $0.0.cancel() }
+            self.cancelled = true
+            let active = self.tasks
             self.tasks.removeAll()
+            for (request, entry) in active {
+                entry.0.cancel()
+                if !request.isFinished {
+                    request.finishLoading(with: URLError(.cancelled))
+                }
+            }
         }
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
-        guard sourceIndex < sources.count else { return false }
-        start(loadingRequest)
+        guard !cancelled, preferredSourceIndex < sources.count else {
+            loadingRequest.finishLoading(with: URLError(.cancelled))
+            return true
+        }
+        start(loadingRequest, sourceIndex: preferredSourceIndex)
         return true
     }
 
@@ -108,21 +119,46 @@ final class StreamingLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
         tasks.removeValue(forKey: loadingRequest)?.0.cancel()
     }
 
-    private func start(_ loadingRequest: AVAssetResourceLoadingRequest) {
+    private func start(_ loadingRequest: AVAssetResourceLoadingRequest, sourceIndex: Int) {
+        guard !cancelled, sources.indices.contains(sourceIndex) else {
+            if !loadingRequest.isFinished { loadingRequest.finishLoading(with: URLError(.cancelled)) }
+            return
+        }
         var request = URLRequest(url: sources[sourceIndex])
         if let data = loadingRequest.dataRequest {
             let start = data.requestedOffset
-            let range = data.requestsAllDataToEndOfResource ? "bytes=\(start)-" : "bytes=\(start)-\(start + Int64(data.requestedLength) - 1)"
-            request.setValue(range, forHTTPHeaderField: "Range")
+            guard start >= 0 else {
+                loadingRequest.finishLoading(with: URLError(.badURL))
+                return
+            }
+            if data.requestsAllDataToEndOfResource {
+                request.setValue("bytes=\(start)-", forHTTPHeaderField: "Range")
+            } else {
+                guard data.requestedLength > 0 else {
+                    loadingRequest.finishLoading()
+                    return
+                }
+                let (endExclusive, overflow) = start.addingReportingOverflow(Int64(data.requestedLength))
+                guard !overflow, endExclusive > start else {
+                    loadingRequest.finishLoading(with: URLError(.badURL))
+                    return
+                }
+                request.setValue("bytes=\(start)-\(endExclusive - 1)", forHTTPHeaderField: "Range")
+            }
         }
         let handler = RangeTask(loadingRequest: loadingRequest) { [weak self] failed in
             guard let self else { return }
             self.queue.async {
                 self.tasks[loadingRequest] = nil
+                guard !self.cancelled else {
+                    if !loadingRequest.isFinished { loadingRequest.finishLoading(with: URLError(.cancelled)) }
+                    return
+                }
                 // The first source didn't work (and nothing was delivered yet): try the next one.
-                if failed, self.sourceIndex + 1 < self.sources.count, !loadingRequest.isFinished, !loadingRequest.isCancelled {
-                    self.sourceIndex += 1
-                    self.start(loadingRequest)
+                let nextIndex = sourceIndex + 1
+                if failed, nextIndex < self.sources.count, !loadingRequest.isFinished, !loadingRequest.isCancelled {
+                    self.preferredSourceIndex = max(self.preferredSourceIndex, nextIndex)
+                    self.start(loadingRequest, sourceIndex: nextIndex)
                 } else if failed, !loadingRequest.isFinished {
                     loadingRequest.finishLoading(with: URLError(.cannotLoadFromNetwork))
                 }
@@ -339,9 +375,23 @@ final class MemoryAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @uncheck
             info.isByteRangeAccessSupported = true
         }
         if let request = loadingRequest.dataRequest {
+            guard request.requestedOffset >= 0, request.requestedOffset <= Int64(data.count) else {
+                loadingRequest.finishLoading(with: URLError(.badURL))
+                return true
+            }
             let start = Int(request.requestedOffset)
-            let end = request.requestsAllDataToEndOfResource ? data.count : min(data.count, start + request.requestedLength)
-            guard start >= 0, start <= end else {
+            let end: Int
+            if request.requestsAllDataToEndOfResource {
+                end = data.count
+            } else {
+                guard request.requestedLength >= 0 else {
+                    loadingRequest.finishLoading(with: URLError(.badURL))
+                    return true
+                }
+                let (requestedEnd, overflow) = start.addingReportingOverflow(request.requestedLength)
+                end = overflow ? data.count : min(data.count, requestedEnd)
+            }
+            guard start <= end else {
                 loadingRequest.finishLoading(with: URLError(.badURL))
                 return true
             }

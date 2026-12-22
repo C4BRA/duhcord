@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
     func applicationDidFinishLaunching(_ notification: Notification) {
         Settings.registerDefaults()
         if #available(macOS 14, *) { ReelSpool.removeLeftovers() }
+        Multipart.removeLeftovers()
         updates = UpdateController()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
                                                           name: NSWorkspace.didWakeNotification, object: nil)
@@ -416,11 +417,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         }
         // Names instead of <@123> tokens, and no Markdown characters; spoilers stay hidden. Private messages
         // aren't decrypted into Notification Centre, which keeps a copy.
+        let supportsPrivate = channel?.kind == .dm && channel?.recipients?.count == 1
         let text: String
-        switch PrivateMessaging.kind(of: message.content) {
-        case .plain: text = Markdown.plainText(message.content, resolver: session.store.resolver(for: message))
-        case .handshake, .newerHandshake: text = "🔒 Wants to chat privately"
-        case .encrypted: text = "🔒 Private message"
+        if supportsPrivate {
+            switch PrivateMessaging.kind(of: message.content) {
+            case .plain:
+                text = Markdown.plainText(message.content, resolver: session.store.resolver(for: message))
+            case .handshake(let handshake):
+                // Automatic receipt/answer handshakes shouldn't pop a desktop notification.
+                guard handshake.wantsReply else { return }
+                text = "🔒 Wants to chat privately"
+            case .newerHandshake:
+                text = "🔒 Wants to chat privately"
+            case .encrypted:
+                text = "🔒 Private message"
+            }
+        } else {
+            text = Markdown.plainText(message.content, resolver: session.store.resolver(for: message))
         }
         content.body = text.isEmpty ? (message.attachments.isEmpty ? "Sent a message" : "Sent an attachment") : text
         content.sound = Settings.notificationSound ? .default : nil

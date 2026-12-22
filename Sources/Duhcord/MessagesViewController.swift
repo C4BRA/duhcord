@@ -212,7 +212,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         tray.spacing = Theme.Spacing.tight
         tray.setAccessibilityLabel("Attached images")
         input.onTextChange = { [weak self] text in
-            guard let self, Settings.sendTypingIndicator, let channelID = self.channelID,
+            guard let self, !self.isPrivate, Settings.sendTypingIndicator, let channelID = self.channelID,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.session.userIsTyping(in: channelID)
         }
@@ -322,12 +322,12 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     @objc func attachFiles(_ sender: Any?) {
-        guard canAttachImages, let window = view.window else { return }
+        guard canAttachImages, let window = view.window, let expectedDraftKey = draftKey else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image, .movie]
         panel.allowsMultipleSelection = true
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let self, self.canAttachImages else { return }
+            guard response == .OK, let self, self.draftKey == expectedDraftKey, self.canAttachImages else { return }
             let sources = ImagePrep.sources(from: panel.urls)
             if sources.isEmpty { NSSound.beep() }
             self.attach(sources)
@@ -477,26 +477,51 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         }
         refreshTray()
         // Return was pressed meanwhile: now everything's ready, send what's in the box.
-        if preparing == 0, sendWhenReady, !rejectedSplit {
+        if preparing == 0, sendWhenReady {
             sendWhenReady = false
-            send(input.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            if !rejectedSplit {
+                send(input.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
         }
     }
 
+    /// Active multi-chunk private video uploads keyed by draft key, kept alive across channel switches and only
+    /// cancelled explicitly by the user or on account switch/logout.
+    private var activeReelUploads: [UUID: (key: DraftKey, video: VideoPrep)] = [:]
+
     @objc private func cancelJob(_ sender: NSButton) {
-        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }), let job = jobs.removeValue(forKey: id) else { return }
-        job.video?.cancel()
-        jobOrder.removeAll { $0 == id }
+        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
+        if let job = jobs.removeValue(forKey: id) {
+            job.video?.cancel()
+            jobOrder.removeAll { $0 == id }
+        }
+        if let active = activeReelUploads.removeValue(forKey: id) {
+            active.video.cancel()
+        }
         refreshTray()
     }
 
     private func clearAttachments() {
-        cancelAllJobs()
+        cancelDraftJobs()
+    }
+
+    /// Cancels draft preparation jobs for the channel being left, without aborting background Reel uploads.
+    private func cancelDraftJobs() {
+        for (id, job) in jobs where activeReelUploads[id] == nil {
+            job.video?.cancel()
+            jobs.removeValue(forKey: id)
+            jobOrder.removeAll { $0 == id }
+        }
+        attached = []
+        sendWhenReady = false
+        refreshTray()
     }
 
     func cancelAllJobs() {
         jobs.values.forEach { $0.video?.cancel() }
+        activeReelUploads.values.forEach { $0.video.cancel() }
         jobs = [:]
+        activeReelUploads = [:]
         jobOrder = []
         attached = []
         sendWhenReady = false
@@ -671,10 +696,10 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 let sealed = try images.map { try PrivateCrypto.sealFile($0.data, width: $0.width, height: $0.height, kind: $0.kind) }
                 files = sealed.map { UploadFile(name: PrivateMessaging.fileName, data: $0.sealed, contentType: "application/octet-stream") }
                 content = try privateChat.seal(text, files: sealed.map(\.file), in: channelID)
-                // Each sealed file has to fit Discord's cap for one attachment. Together they stay in memory.
-                let perFile = UploadLimit.discordLimit(premiumType: store.premiumType)
-                guard files.allSatisfy({ $0.data.count <= perFile }),
-                      files.reduce(0, { $0 + $1.data.count }) <= UploadLimit.duhcordCap else {
+                // Each sealed file and the combined message batch must stay inside Discord's per-message limit.
+                let messageLimit = UploadLimit.bytes(premiumType: store.premiumType)
+                guard files.allSatisfy({ $0.data.count <= messageLimit }),
+                      files.reduce(0, { $0 + $1.data.count }) <= messageLimit else {
                     throw PrivateMessagingError.filesTooLarge
                 }
             } else {
@@ -712,11 +737,18 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     // swiftlint:disable:next cyclomatic_complexity function_body_length
     private func sendFilm(_ url: URL, caption: String, placeholder: PreparedAttachment,
                           in channelID: Snowflake, key: DraftKey) {
-        let pieceLimit = UploadLimit.privatePiecePlaintext(premiumType: store.premiumType)
+        if let privateChat, !privateChat.recipientsCanOpen(.openReels, in: channelID) {
+            rejectUnsupportedPrivateFeature(.openReels, in: channelID)
+            return
+        }
+        let premiumType = store.premiumType
+        let pieceLimit = UploadLimit.privatePiecePlaintext(premiumType: premiumType)
+        let batchCount = UploadLimit.privateBatchCount(premiumType: premiumType)
         let prep = VideoPrep()
         let jobID = UUID()
         jobOrder.append(jobID)
         jobs[jobID] = Job(progress: 0, video: prep)
+        activeReelUploads[jobID] = (key: key, video: prep)
         let held = Handoff(value: placeholder)
         input.text = ""
         attached = []
@@ -735,7 +767,9 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             func waitForSlot() async throws {
                 if prep.isCancelled { throw CancellationError() }
                 if sentAny {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    // Conservative jittered spacing (2.5–4.0s) avoids robotic 1s bursts and respects Discord buckets.
+                    let jitterMs = UInt64.random(in: 2_500...4_000)
+                    try await Task.sleep(nanoseconds: jitterMs * 1_000_000)
                     if prep.isCancelled { throw CancellationError() }
                     guard let rest = await MainActor.run(body: { owner.object?.session.rest }) else {
                         throw CancellationError()
@@ -765,11 +799,11 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             }
 
             func checkUploadLimits(_ uploads: [UploadFile]) async throws {
-                let perFile = await MainActor.run {
-                    UploadLimit.discordLimit(premiumType: owner.object?.store.premiumType)
+                let messageLimit = await MainActor.run {
+                    UploadLimit.bytes(premiumType: owner.object?.store.premiumType)
                 }
-                guard uploads.allSatisfy({ $0.data.count <= perFile }),
-                      uploads.reduce(0, { $0 + $1.data.count }) <= UploadLimit.duhcordCap else {
+                guard uploads.allSatisfy({ $0.data.count <= messageLimit }),
+                      uploads.reduce(0, { $0 + $1.data.count }) <= messageLimit else {
                     throw PrivateMessagingError.filesTooLarge
                 }
             }
@@ -798,6 +832,9 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             func ship(_ source: ReelSpool, reelID: Data, thumbnail: NSImage) async throws {
                 let files = source.files
                 guard !files.isEmpty else { throw VideoPrep.Failure.failed }
+                guard files.count <= PrivateMessaging.maxReelChunks else {
+                    throw PrivateMessagingError.filesTooLarge
+                }
                 totalChunks = files.count
                 if files.count == 1 {
                     guard let data = PrivateCrypto.openFile(try source.sealedChunk(0), file: files[0]) else {
@@ -808,9 +845,9 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                     try await ship(&items)
                     return
                 }
-                for start in stride(from: 0, to: files.count, by: PrivateMessaging.maxFiles) {
+                for start in stride(from: 0, to: files.count, by: batchCount) {
                     try await waitForSlot()
-                    let end = min(files.count, start + PrivateMessaging.maxFiles)
+                    let end = min(files.count, start + batchCount)
                     let batchFiles = Array(files[start..<end])
                     let uploads = try (start..<end).map { index in
                         UploadFile(name: PrivateMessaging.fileName, data: try source.sealedChunk(index),
@@ -851,19 +888,23 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                         unchanged = nil
                     }
                 }
-                if let unchanged {
-                    guard !unchanged.data.isEmpty else { throw VideoPrep.Failure.failed }
-                    if unchanged.data.count <= pieceLimit {
+                if var ready = unchanged {
+                    unchanged = nil
+                    guard !ready.data.isEmpty else { throw VideoPrep.Failure.failed }
+                    if ready.data.count <= pieceLimit {
                         totalChunks = 1
-                        var items = [unchanged]
+                        var items = [ready]
                         try await ship(&items)
                     } else {
                         let source = try ReelSpool(chunkBytes: pieceLimit)
                         spool = source
-                        source.size = (unchanged.width, unchanged.height)
-                        try source.append(unchanged.data)
+                        source.size = (ready.width, ready.height)
+                        let thumb = ready.thumbnail
+                        try source.append(ready.data)
+                        ready = PreparedAttachment(data: Data(), width: 1, height: 1, kind: .mp4,
+                                                   thumbnail: thumb, name: filmName)
                         try source.finish()
-                        try await ship(source, reelID: PrivateReelNote.newID(), thumbnail: unchanged.thumbnail)
+                        try await ship(source, reelID: PrivateReelNote.newID(), thumbnail: thumb)
                     }
                 } else {
                     let dimensions = try await prep.reelDimensions(url)
@@ -884,6 +925,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 }
                 await MainActor.run {
                     guard let self = owner.object else { return }
+                    self.activeReelUploads.removeValue(forKey: jobID)
                     self.jobs.removeValue(forKey: jobID)
                     self.jobOrder.removeAll { $0 == jobID }
                     self.uploading.remove(key)
@@ -894,6 +936,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 let sent = sentAny
                 await MainActor.run {
                     guard let self = owner.object else { return }
+                    self.activeReelUploads.removeValue(forKey: jobID)
                     self.jobs.removeValue(forKey: jobID)
                     self.jobOrder.removeAll { $0 == jobID }
                     prep.cancel()
@@ -959,6 +1002,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     /// A message as shown: private messages decrypted in the Private view and folded to one line elsewhere,
     /// handshakes as a short note. Everything else unchanged.
     private func displayed(_ message: Message) -> Message {
+        guard privateChat?.peer(in: message.channelId) != nil else { return message }
         var shown = message
         // A reply quoting a private message shows it like the message itself, not as the encrypted block.
         if let reply = message.referencedMessage {

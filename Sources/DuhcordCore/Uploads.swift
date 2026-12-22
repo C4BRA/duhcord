@@ -13,7 +13,7 @@ public enum UploadLimit {
         switch premiumType ?? 0 {
         case 2: return 500 * 1024 * 1024
         case 1, 3: return 50 * 1024 * 1024
-        default: return 20 * 1024 * 1024
+        default: return 10 * 1024 * 1024
         }
     }
 
@@ -22,10 +22,17 @@ public enum UploadLimit {
         min(discordLimit(premiumType: premiumType), duhcordCap) - overhead
     }
 
-    /// How large one private video piece may be before it is sealed. One message holds up to four, and together
-    /// they stay inside what Duhcord will keep in memory. Each sealed attachment stays inside Discord's file cap.
+    /// How many private video chunks one message carries for this Nitro tier so total batch bytes always stay
+    /// inside Discord's per-message limit.
+    public static func privateBatchCount(premiumType: Int?) -> Int {
+        discordLimit(premiumType: premiumType) <= 10 * 1024 * 1024 ? 1 : PrivateMessaging.maxFiles
+    }
+
+    /// How large one private video piece may be before it is sealed. A batch of `privateBatchCount` chunks stays
+    /// strictly inside both Discord's per-message cap and Duhcord's memory cap.
     public static func privatePiecePlaintext(premiumType: Int?) -> Int {
-        let perFile = min(discordLimit(premiumType: premiumType), duhcordCap / PrivateMessaging.maxFiles)
+        let batch = max(1, privateBatchCount(premiumType: premiumType))
+        let perFile = bytes(premiumType: premiumType) / batch
         return PrivateMessaging.largestPlaintext(sealingWithin: perFile)
     }
 

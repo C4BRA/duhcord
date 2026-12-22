@@ -477,6 +477,11 @@ public struct MessageDelete: Decodable, Sendable {
     public let channelId: Snowflake
 }
 
+public struct MessageDeleteBulk: Decodable, Sendable {
+    public let ids: [Snowflake]
+    public let channelId: Snowflake
+}
+
 public struct MessageAck: Decodable, Sendable {
     public let channelId: Snowflake
     public let messageId: Snowflake

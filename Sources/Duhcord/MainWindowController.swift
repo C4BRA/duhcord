@@ -149,6 +149,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         voice.onProblem = { [weak self] title, detail in self?.showVoiceProblem(title: title, detail: detail) }
         session.store.onChange = { [weak self] change in self?.handle(change) }
+        session.store.onRawMessage = { [weak self] message in self?.privateChat.ingest(message) }
+        session.store.onMessagesDeleted = { [weak self] channelID, ids in
+            self?.privateChat.handleDeleted(channelID: channelID, ids: ids)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(updateDockBadge), name: Settings.didChange, object: nil)
         refreshAccount()
         ownStatus.refresh()
@@ -205,9 +209,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         accountPopover?.close()
         channelList.closePopovers()
         voiceDetails?.close()
-        // Decrypted images and active videos don't stay on screen or play while the rest of the app is out of reach.
+        // Decrypted images and active videos don't stay on screen or in memory while the rest of the app is locked.
         PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
+        PrivateImageLoader.shared.reset()
+        privateChat.clearOpened()
         // Without the main connection Discord drops the call anyway; don't leave it half-running.
         voice.leave()
         connectionLock.show(over: window, title: title, detail: detail, onRetry: retry)
@@ -229,6 +235,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
         PrivateImageLoader.shared.reset()
+        privateChat.clearOpened()
         MediaView.resetRevealed()
         close()
     }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum RESTError: Error, LocalizedError {
@@ -30,27 +31,49 @@ public actor RESTClient {
         self.session = session
     }
 
-    /// Up to `limit` messages, newest first, optionally older than `before`.
-    public func messages(in channelID: Snowflake, before: Snowflake? = nil, limit: Int = 50) async throws -> [Message] {
-        var query = [URLQueryItem(name: "limit", value: String(limit))]
+    /// Up to `limit` messages, newest first, optionally older than `before` or newer than `after`.
+    public func messages(in channelID: Snowflake, before: Snowflake? = nil, after: Snowflake? = nil,
+                         limit: Int = 50) async throws -> [Message] {
+        var query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
         if let before { query.append(URLQueryItem(name: "before", value: before)) }
+        if let after { query.append(URLQueryItem(name: "after", value: after)) }
         let data = try await request("GET", "/channels/\(channelID)/messages", query: query)
         return try decoder.decode(LossyArray<Message>.self, from: data).elements
     }
 
-    /// The sent message comes back over the gateway, so the response isn't decoded. `files` are uploaded with it
-    /// as attachments, in order.
-    public func sendMessage(_ content: String, to channelID: Snowflake, nonce: String, files: [UploadFile] = []) async throws {
+    /// Pinned messages in `channelID` (up to 50).
+    public func pins(in channelID: Snowflake) async throws -> [Message] {
+        let data = try await request("GET", "/channels/\(channelID)/pins")
+        return try decoder.decode(LossyArray<Message>.self, from: data).elements
+    }
+
+    public func pinMessage(_ messageID: Snowflake, in channelID: Snowflake) async throws {
+        _ = try await request("PUT", "/channels/\(channelID)/pins/\(messageID)")
+    }
+
+    public func unpinMessage(_ messageID: Snowflake, in channelID: Snowflake) async throws {
+        _ = try await request("DELETE", "/channels/\(channelID)/pins/\(messageID)")
+    }
+
+    /// Sends a message with optional attachments and returns the created message ID when present.
+    @discardableResult
+    public func sendMessage(_ content: String, to channelID: Snowflake, nonce: String,
+                            files: [UploadFile] = []) async throws -> Snowflake? {
+        struct Created: Decodable { let id: Snowflake }
         var body: [String: Any] = ["content": content, "nonce": nonce, "tts": false, "flags": 0]
-        guard !files.isEmpty else {
-            _ = try await request("POST", "/channels/\(channelID)/messages", body: body)
-            return
+        let response: Data
+        if files.isEmpty {
+            response = try await request("POST", "/channels/\(channelID)/messages", body: body)
+        } else {
+            body["attachments"] = files.enumerated().map {
+                ["id": $0.offset, "filename": Multipart.sanitizeFilename($0.element.name)] as [String: Any]
+            }
+            let multipart = try Multipart(json: try JSONSerialization.data(withJSONObject: body), files: files)
+            defer { try? FileManager.default.removeItem(at: multipart.fileURL) }
+            response = try await request("POST", "/channels/\(channelID)/messages",
+                                         uploadFile: (url: multipart.fileURL, contentType: multipart.contentType))
         }
-        body["attachments"] = files.enumerated().map { ["id": $0.offset, "filename": $0.element.name] as [String: Any] }
-        let multipart = try Multipart(json: try JSONSerialization.data(withJSONObject: body), files: files)
-        defer { try? FileManager.default.removeItem(at: multipart.fileURL) }
-        _ = try await request("POST", "/channels/\(channelID)/messages",
-                              uploadFile: (url: multipart.fileURL, contentType: multipart.contentType))
+        return (try? decoder.decode(Created.self, from: response))?.id
     }
 
     /// Edits one of our messages: new text (nil leaves it), keeping only the attachments listed (the rest are
@@ -186,25 +209,61 @@ public actor RESTClient {
         let retryAfter: Double
         let global: Bool?
     }
-    /// How many message sends this channel may still make, and when that count resets.
-    private struct MessageSlot {
+    /// How many sends a bucket may still make, and when that count resets.
+    private struct BucketSlot {
         var remaining: Int
         var resetAt: Date
     }
-    private var messageSlots: [Snowflake: MessageSlot] = [:]
+    private var routeToBucket: [String: String] = [:]
+    private var bucketSlots: [String: BucketSlot] = [:]
+    private var messageSlots: [Snowflake: BucketSlot] = [:]
     private var globalResetAt: Date?
+    /// Circuit-breaker set when Discord asks for a captcha; blocks automated/batched sends until cleared or expired.
+    private var captchaCooldownUntil: Date?
     private struct ErrorBody: Decodable {
         let message: String?
         let captchaKey: [String]?
     }
 
+    /// Whether the captcha circuit-breaker is currently active.
+    public var isCaptchaCoolingDown: Bool {
+        guard let until = captchaCooldownUntil else { return false }
+        return until.timeIntervalSinceNow > 0
+    }
+
+    public func clearCaptchaCooldown() {
+        captchaCooldownUntil = nil
+    }
+
+    private func routeKey(method: String, path: String) -> String {
+        let parts = path.split(separator: "/").map(String.init)
+        if parts.count >= 2, (parts[0] == "channels" || parts[0] == "guilds") {
+            let suffix = parts.dropFirst(2).map { $0.allSatisfy(\.isNumber) ? ":id" : $0 }.joined(separator: "/")
+            return "\(method):\(parts[0])/\(parts[1])/\(suffix)"
+        }
+        return "\(method):\(path)"
+    }
+
+    private func waitForRouteBucket(_ route: String) async throws {
+        var wait: TimeInterval = globalResetAt?.timeIntervalSinceNow ?? 0
+        if let bucket = routeToBucket[route], let slot = bucketSlots[bucket], slot.remaining <= 0 {
+            wait = max(wait, slot.resetAt.timeIntervalSinceNow)
+        }
+        let clamped = min(max(wait, 0), 60)
+        guard clamped > 0 else { return }
+        try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+    }
+
     private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil,
                          uploadFile: (url: URL, contentType: String)? = nil, attempt: Int = 0) async throws -> Data {
+        let route = routeKey(method: method, path: path)
+        try await waitForRouteBucket(route)
         var components = URLComponents(url: ClientIdentity.apiBase.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
 
         var req = URLRequest(url: components.url!)
         req.httpMethod = method
+        if uploadFile != nil { req.timeoutInterval = 300 }
         if let token { req.setValue(token, forHTTPHeaderField: "Authorization") }
         req.setValue(ClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(ClientIdentity.superPropertiesHeader, forHTTPHeaderField: "X-Super-Properties")
@@ -218,7 +277,7 @@ public actor RESTClient {
 
         let (data, response) = try await transfer(req, from: uploadFile?.url)
         guard let http = response as? HTTPURLResponse else { throw RESTError.invalidResponse }
-        if method == "POST" { rememberMessageSlot(http, path: path, body: data) }
+        rememberRateLimit(http, method: method, path: path, route: route, body: data)
 
         switch http.statusCode {
         case 200..<300:
@@ -228,15 +287,20 @@ public actor RESTClient {
         case 403:
             throw RESTError.forbidden
         case 429 where attempt < 3:
-            // Wait exactly as long as Discord asks, then try again.
-            let wait = (try? decoder.decode(RateLimited.self, from: data).retryAfter) ?? 1
+            // Honor Discord JSON retry_after, then HTTP Retry-After header (Cloudflare non-JSON 429s).
+            let jsonRetry = try? decoder.decode(RateLimited.self, from: data).retryAfter
+            let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+            let wait = jsonRetry ?? headerRetry ?? Double(2 << attempt)
             // Clamped so a bogus value can't overflow the sleep or stall a request for hours.
-            try await Task.sleep(nanoseconds: UInt64(min(max(wait, 0.1), 60) * 1_000_000_000))
+            try await Task.sleep(nanoseconds: UInt64(min(max(wait, 0.2), 60) * 1_000_000_000))
             return try await request(
                 method, path, query: query, body: body, uploadFile: uploadFile, attempt: attempt + 1)
         default:
             let body = try? decoder.decode(ErrorBody.self, from: data)
-            if body?.captchaKey != nil { throw RESTError.captchaRequired }
+            if body?.captchaKey != nil {
+                captchaCooldownUntil = Date().addingTimeInterval(120)
+                throw RESTError.captchaRequired
+            }
             throw RESTError.http(status: http.statusCode, message: body?.message)
         }
     }
@@ -247,7 +311,9 @@ public actor RESTClient {
     }
 
     /// Waits out a message bucket that is already empty, and a global limit, before another send.
+    /// Immediately fails closed with `captchaRequired` if the circuit-breaker tripped.
     public func waitForMessageSlot(in channelID: Snowflake) async throws {
+        if isCaptchaCoolingDown { throw RESTError.captchaRequired }
         let channelWait = messageSlots[channelID].map { slot -> TimeInterval in
             guard slot.remaining <= 0 else { return 0 }
             return slot.resetAt.timeIntervalSinceNow
@@ -258,14 +324,20 @@ public actor RESTClient {
         try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
     }
 
-    /// Discord's remaining-budget headers for POST /channels/{id}/messages. Other routes are left alone.
-    private func rememberMessageSlot(_ http: HTTPURLResponse, path: String, body: Data) {
-        let parts = path.split(separator: "/").map(String.init)
+    /// Tracks Discord's rate-limit buckets (`X-RateLimit-Bucket`, per-channel message slot, and global backoff).
+    private func rememberRateLimit(_ http: HTTPURLResponse, method: String, path: String, route: String, body: Data) {
         let now = Date()
-        if parts.count == 3, parts[0] == "channels", parts[2] == "messages",
-           let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(Int.init),
+        if let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(Int.init),
            let resetAfter = http.value(forHTTPHeaderField: "X-RateLimit-Reset-After").flatMap(Double.init) {
-            messageSlots[parts[1]] = MessageSlot(remaining: remaining, resetAt: now.addingTimeInterval(resetAfter))
+            let slot = BucketSlot(remaining: remaining, resetAt: now.addingTimeInterval(resetAfter))
+            if let bucket = http.value(forHTTPHeaderField: "X-RateLimit-Bucket"), !bucket.isEmpty {
+                routeToBucket[route] = bucket
+                bucketSlots[bucket] = slot
+            }
+            let parts = path.split(separator: "/").map(String.init)
+            if method == "POST", parts.count == 3, parts[0] == "channels", parts[2] == "messages" {
+                messageSlots[parts[1]] = slot
+            }
         }
         let limited = try? decoder.decode(RateLimited.self, from: body)
         if limited?.global == true, let retry = limited?.retryAfter {
@@ -288,18 +360,42 @@ public struct UploadFile: Sendable {
 }
 
 /// A multipart/form-data body: the message as `payload_json`, then the files as `files[0]`, `files[1]`…
-struct Multipart {
-    let fileURL: URL
-    let contentType: String
+public struct Multipart {
+    public let fileURL: URL
+    public let contentType: String
+
+    static func sanitizeFilename(_ name: String) -> String {
+        let cleaned = name.unicodeScalars.filter { scalar in
+            scalar.value >= 0x20 && scalar != "\"" && scalar != "\\" && scalar != "/" && scalar != "\u{7F}"
+        }
+        let result = String(String.UnicodeScalarView(cleaned))
+        return result.isEmpty ? "file.bin" : result
+    }
+
+    public static func removeLeftovers(in directory: URL = FileManager.default.temporaryDirectory) {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil
+        ) else { return }
+        for url in urls {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("duhcord-upload-"), name.hasSuffix(".multipart"),
+                  name.count > "duhcord-upload-.multipart".count,
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular else { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
 
     init(json: Data, files: [UploadFile], boundary: String = "duhcord-" + UUID().uuidString) throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("duhcord-upload-\(UUID().uuidString).multipart")
-        guard FileManager.default.createFile(atPath: fileURL.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown)
+        let directory = FileManager.default.temporaryDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fileURL = directory.appendingPathComponent("duhcord-upload-\(UUID().uuidString).multipart")
+        let fd = open(fileURL.path, O_CREAT | O_EXCL | O_RDWR, mode_t(S_IRUSR | S_IWUSR))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         do {
-            let handle = try FileHandle(forWritingTo: fileURL)
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? handle.close() }
             func line(_ text: String) throws {
                 try handle.write(contentsOf: Data((text + "\r\n").utf8))
@@ -311,9 +407,10 @@ struct Multipart {
             try handle.write(contentsOf: json)
             try line("")
             for (index, file) in files.enumerated() {
+                let safeName = Self.sanitizeFilename(file.name)
                 try line("--" + boundary)
                 try line("Content-Disposition: form-data; name=\"files[\(index)]\"; "
-                         + "filename=\"\(file.name)\"")
+                         + "filename=\"\(safeName)\"")
                 try line("Content-Type: " + file.contentType)
                 try line("")
                 try handle.write(contentsOf: file.data)

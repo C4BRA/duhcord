@@ -50,6 +50,8 @@ final class VideoPrep: @unchecked Sendable {
 
     /// Leaves room for the container and for the encoder landing a little over its target.
     private static let headroom = 0.92
+    /// Upper bound on encoded video bitrate so very short clips never ask VideoToolbox for hundreds of Mbps.
+    private static let maxVideoBitrate: Double = 12_000_000
 
     // The lock protects these active references while cancellation may arrive from another thread.
     private struct ActiveMedia: @unchecked Sendable {
@@ -57,11 +59,44 @@ final class VideoPrep: @unchecked Sendable {
         let writer: AVAssetWriter?
         /// A clip reads its sound with a second reader. One reader drops it.
         var audioReader: AVAssetReader? = nil
+        var abortPumps: (@Sendable () -> Void)? = nil
     }
 
     private struct State: Sendable {
         var isCancelled = false
         var activeMedia: ActiveMedia?
+    }
+
+    /// Balances `DispatchGroup` leaves across one or more `AVAssetWriterInput` pumps even when `cancelWriting()`
+    /// prevents AVFoundation from invoking `requestMediaDataWhenReady` again.
+    private final class PumpGroup: @unchecked Sendable {
+        private let group = DispatchGroup()
+        private let lock = OSAllocatedUnfairLock(initialState: [UUID: @Sendable () -> Void]())
+
+        func register(_ finish: @escaping @Sendable () -> Void) -> @Sendable () -> Void {
+            let id = UUID()
+            group.enter()
+            let complete: @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                let removed = self.lock.withLock { $0.removeValue(forKey: id) != nil }
+                guard removed else { return }
+                finish()
+                self.group.leave()
+            }
+            lock.withLock { $0[id] = complete }
+            return complete
+        }
+
+        func abortAll() {
+            let pending = lock.withLock { Array($0.values) }
+            for complete in pending { complete() }
+        }
+
+        func wait() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                group.notify(queue: .global()) { continuation.resume() }
+            }
+        }
     }
 
     private struct StreamingPlan: @unchecked Sendable {
@@ -94,6 +129,7 @@ final class VideoPrep: @unchecked Sendable {
         activeMedia?.reader.cancelReading()
         activeMedia?.audioReader?.cancelReading()
         activeMedia?.writer?.cancelWriting()
+        activeMedia?.abortPumps?()
     }
 
     private var cancelled: Bool { state.withLock { $0.isCancelled } }
@@ -145,10 +181,10 @@ final class VideoPrep: @unchecked Sendable {
             throw playable ? Failure.tooLarge(limit: options.limit) : Failure.unreadable
         }
 
-        // Bits per second the file can afford, less the sound.
+        // Bits per second the file can afford, less the sound (capped so short clips don't request hundreds of Mbps).
         let budget = Double(options.limit) * Self.headroom * 8 / duration
         let audioBitrate = VideoEncode.audioBitrate(budget: budget, hasAudio: !audio.isEmpty)
-        var videoBitrate = budget - audioBitrate
+        var videoBitrate = min(Self.maxVideoBitrate, budget - audioBitrate)
         guard videoBitrate >= VideoEncode.minVideoBitrate else {
             let floor = VideoEncode.minVideoBitrate + (audio.isEmpty ? 0 : VideoEncode.minAudioBitrate)
             let maxSeconds = Double(options.limit) * Self.headroom * 8 / floor
@@ -224,8 +260,8 @@ final class VideoPrep: @unchecked Sendable {
         reader.add(videoOutput)
 
         var audioOutput: AVAssetReaderAudioMixOutput?
-        if !plan.audio.isEmpty {
-            let output = Self.audioReader(plan.audio)
+        if let primaryAudio = plan.audio.first {
+            let output = Self.audioReader([primaryAudio])
             guard reader.canAdd(output) else { throw Failure.failed }
             reader.add(output)
             audioOutput = output
@@ -237,7 +273,10 @@ final class VideoPrep: @unchecked Sendable {
         writer.initialSegmentStartTime = .zero
         writer.shouldOptimizeForNetworkUse = true
         let failed = OSAllocatedUnfairLock(initialState: false)
-        let segmentOutput = SegmentOutput(output: output, reader: reader, writer: writer, failed: failed)
+        let pumpGroup = PumpGroup()
+        let segmentOutput = SegmentOutput(output: output, reader: reader, writer: writer, failed: failed) {
+            pumpGroup.abortAll()
+        }
         writer.delegate = segmentOutput
 
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -269,7 +308,7 @@ final class VideoPrep: @unchecked Sendable {
             audioInput = input
         }
 
-        let activeMedia = ActiveMedia(reader: reader, writer: writer)
+        let activeMedia = ActiveMedia(reader: reader, writer: writer) { pumpGroup.abortAll() }
         guard state.withLock({ state in
             guard !state.isCancelled else { return false }
             state.activeMedia = activeMedia
@@ -284,19 +323,19 @@ final class VideoPrep: @unchecked Sendable {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let group = DispatchGroup()
         func feed(_ input: AVAssetWriterInput, _ output: AVAssetReaderOutput, reportsProgress: Bool) {
             let queue = DispatchQueue(label: reportsProgress ? "duhcord.video.reel" : "duhcord.video.reel-audio",
                                       qos: .userInitiated)
-            group.enter()
+            let wrappedInput = Handoff(value: input)
+            let done = pumpGroup.register { wrappedInput.value.markAsFinished() }
             let pump = StreamingInputPump(input: input, output: output, duration: plan.duration,
                                           reportsProgress: reportsProgress, progress: progress, state: state,
                                           failed: failed)
-            input.requestMediaDataWhenReady(on: queue) { pump.step { group.leave() } }
+            input.requestMediaDataWhenReady(on: queue) { pump.step(finish: done) }
         }
         feed(videoInput, videoOutput, reportsProgress: true)
         if let audioInput, let audioOutput { feed(audioInput, audioOutput, reportsProgress: false) }
-        await Self.wait(group)
+        await pumpGroup.wait()
 
         if cancelled {
             reader.cancelReading()
@@ -350,14 +389,14 @@ final class VideoPrep: @unchecked Sendable {
         return fileSize
     }
 
-    /// Which way a track's transform turns it, for the quarter turns phones record with.
+    /// Which way a track's transform turns it, tolerating floating-point drift from non-Apple encoders.
     private static func orientation(of transform: CGAffineTransform) -> CGImagePropertyOrientation {
-        switch (transform.a, transform.b, transform.c, transform.d) {
-        case (0, 1, -1, 0): return .right
-        case (0, -1, 1, 0): return .left
-        case (-1, 0, 0, -1): return .down
-        default: return .up
-        }
+        let angle = atan2(transform.b, transform.a)
+        let tolerance = 0.05
+        if abs(angle - .pi / 2) < tolerance { return .right }
+        if abs(angle + .pi / 2) < tolerance { return .left }
+        if abs(abs(angle) - .pi) < tolerance { return .down }
+        return .up
     }
 
     private static func thumbnail(_ asset: AVAsset) async -> NSImage {
@@ -507,8 +546,7 @@ final class VideoPrep: @unchecked Sendable {
                         finished = true
                         return true
                     }
-                    if finished { 
-                        input.markAsFinished()
+                    if finished {
                         finish()
                     }
                 }
@@ -522,14 +560,16 @@ final class VideoPrep: @unchecked Sendable {
         private weak var reader: AVAssetReader?
         private weak var writer: AVAssetWriter?
         private let failed: OSAllocatedUnfairLock<Bool>
+        private let onAbort: @Sendable () -> Void
         private var storedError: Error?
 
         init(output: @escaping @Sendable (Data) throws -> Void, reader: AVAssetReader, writer: AVAssetWriter,
-             failed: OSAllocatedUnfairLock<Bool>) {
+             failed: OSAllocatedUnfairLock<Bool>, onAbort: @escaping @Sendable () -> Void) {
             self.output = output
             self.reader = reader
             self.writer = writer
             self.failed = failed
+            self.onAbort = onAbort
         }
 
         func assetWriter(_ writer: AVAssetWriter, didOutputSegmentData segmentData: Data,
@@ -544,6 +584,7 @@ final class VideoPrep: @unchecked Sendable {
                 failed.withLock { $0 = true }
                 reader?.cancelReading()
                 self.writer?.cancelWriting()
+                onAbort()
             }
         }
 
@@ -598,7 +639,6 @@ final class VideoPrep: @unchecked Sendable {
                         return true
                     }
                     if finished {
-                        input.markAsFinished()
                         finish()
                     }
                 }
@@ -698,7 +738,7 @@ final class VideoPrep: @unchecked Sendable {
                         progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
         // Finished before the picture reader exists. The two readers together left a split piece with no sound.
         let origin = CMTime(seconds: clip?.lowerBound ?? 0, preferredTimescale: 600)
-        let sound = try readSound(asset, tracks: audio, bitrate: audioBitrate, origin: origin, clip: clip)
+        let sound = try readSound(asset, tracks: Array(audio.prefix(1)), bitrate: audioBitrate, origin: origin, clip: clip)
         let reader = try AVAssetReader(asset: asset)
         // Turned upright, scaled down and brought to standard (SDR) colour by the composition, at most 30 fps.
         let turn = Self.orientation(of: transform)
@@ -745,26 +785,30 @@ final class VideoPrep: @unchecked Sendable {
         let frameDuration = CMTime(value: 1, timescale: fps)
         var encodeFailed = false
         while !cancelled {
-            guard let sample = videoOutput.copyNextSampleBuffer() else { break }
-            guard let image = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let raw = CMSampleBufferGetPresentationTimeStamp(sample)
-            let pts = Self.shiftedTime(raw, from: origin)
-            if duration > 0 { progress(min(0.9, max(0, pts.seconds / duration))) }
-            var sampleDuration = CMSampleBufferGetDuration(sample)
-            if !sampleDuration.isValid || sampleDuration.isIndefinite { sampleDuration = frameDuration }
-            let status = VTCompressionSessionEncodeFrame(
-                session, imageBuffer: image, presentationTimeStamp: pts, duration: sampleDuration,
-                frameProperties: nil, infoFlagsOut: nil, outputHandler: { status, _, compressed in
-                    if status != noErr {
-                        frames.fail(status)
-                        return
-                    }
-                    if let compressed { frames.add(compressed) }
-                })
-            if status != noErr {
-                encodeFailed = true
-                break
+            let keepGoing = autoreleasepool { () -> Bool in
+                guard let sample = videoOutput.copyNextSampleBuffer() else { return false }
+                guard let image = CMSampleBufferGetImageBuffer(sample) else { return true }
+                let raw = CMSampleBufferGetPresentationTimeStamp(sample)
+                let pts = Self.shiftedTime(raw, from: origin)
+                if duration > 0 { progress(min(0.9, max(0, pts.seconds / duration))) }
+                var sampleDuration = CMSampleBufferGetDuration(sample)
+                if !sampleDuration.isValid || sampleDuration.isIndefinite { sampleDuration = frameDuration }
+                let status = VTCompressionSessionEncodeFrame(
+                    session, imageBuffer: image, presentationTimeStamp: pts, duration: sampleDuration,
+                    frameProperties: nil, infoFlagsOut: nil, outputHandler: { status, _, compressed in
+                        if status != noErr {
+                            frames.fail(status)
+                            return
+                        }
+                        if let compressed { frames.add(compressed) }
+                    })
+                if status != noErr {
+                    encodeFailed = true
+                    return false
+                }
+                return true
             }
+            if !keepGoing { break }
         }
         if cancelled || encodeFailed { reader.cancelReading() }
         let complete = cancelled || encodeFailed
@@ -806,6 +850,8 @@ final class VideoPrep: @unchecked Sendable {
                 reader.cancelReading()
                 throw CancellationError()
             }
+            // An empty/silent audio track shouldn't abort encoding the video.
+            if reader.status == .completed { return [] }
             throw Failure.failed
         }
         let packets: [CMSampleBuffer]
@@ -850,7 +896,8 @@ final class VideoPrep: @unchecked Sendable {
             writer.add(input)
             audioInput = input
         }
-        let writing = ActiveMedia(reader: reader, writer: writer)
+        let pumpGroup = PumpGroup()
+        let writing = ActiveMedia(reader: reader, writer: writer) { pumpGroup.abortAll() }
         guard state.withLock({ state -> Bool in
             guard !state.isCancelled else { return false }
             state.activeMedia = writing
@@ -859,18 +906,18 @@ final class VideoPrep: @unchecked Sendable {
         guard writer.startWriting() else { throw Failure.failed }
         writer.startSession(atSourceTime: .zero)
 
-        let group = DispatchGroup()
         let failed = OSAllocatedUnfairLock(initialState: false)
         let state = self.state
         func feed(_ input: AVAssetWriterInput, _ samples: [CMSampleBuffer], report: Bool) {
             let queue = DispatchQueue(label: report ? "duhcord.video.mux" : "duhcord.video.mux-audio", qos: .userInitiated)
-            group.enter()
+            let wrappedInput = Handoff(value: input)
+            let done = pumpGroup.register { wrappedInput.value.markAsFinished() }
             let pump = InputPump(input: input, samples: samples, report: report, progress: progress, state: state, failed: failed)
-            input.requestMediaDataWhenReady(on: queue) { pump.step { group.leave() } }
+            input.requestMediaDataWhenReady(on: queue) { pump.step(finish: done) }
         }
         feed(videoInput, video, report: true)
         if includeAudio, let audioInput { feed(audioInput, sound, report: false) }
-        await Self.wait(group)
+        await pumpGroup.wait()
         if cancelled {
             writer.cancelWriting()
             throw CancellationError()
@@ -1056,7 +1103,8 @@ final class VideoPrep: @unchecked Sendable {
     private func run(reader: AVAssetReader, writer: AVAssetWriter, output: MemoryOutput,
                      pairs: [TrackPair], duration: Double,
                      progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
-        let activeMedia = ActiveMedia(reader: reader, writer: writer)
+        let pumpGroup = PumpGroup()
+        let activeMedia = ActiveMedia(reader: reader, writer: writer) { pumpGroup.abortAll() }
         guard state.withLock({ state in
             guard !state.isCancelled else { return false }
             state.activeMedia = activeMedia
@@ -1068,13 +1116,12 @@ final class VideoPrep: @unchecked Sendable {
 
         guard reader.startReading(), writer.startWriting() else { throw Failure.failed }
         writer.startSession(atSourceTime: .zero)
-        let group = DispatchGroup()
         let state = self.state
         for (index, track) in pairs.enumerated() {
             let queue = DispatchQueue(label: "duhcord.video.\(index)", qos: .userInitiated)
-            group.enter()
+            let complete = pumpGroup.register { track.input.markAsFinished() }
             let done = OSAllocatedUnfairLock(initialState: false)
-            track.input.requestMediaDataWhenReady(on: queue) { [track, state, done] in
+            track.input.requestMediaDataWhenReady(on: queue) { [track, state, done, complete] in
                 while track.input.isReadyForMoreMediaData, !done.withLock({ $0 }) {
                     let shouldFinish: Bool
                     if state.withLock({ $0.isCancelled }) {
@@ -1094,16 +1141,13 @@ final class VideoPrep: @unchecked Sendable {
                             return true
                         }
                         if finished {
-                            track.input.markAsFinished()
-                            group.leave()
+                            complete()
                         }
                     }
                 }
             }
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            group.notify(queue: .global()) { continuation.resume() }
-        }
+        await pumpGroup.wait()
         if cancelled {
             reader.cancelReading()
             writer.cancelWriting()

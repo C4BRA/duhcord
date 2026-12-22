@@ -2,6 +2,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
 };
+use zeroize::Zeroize;
 
 use crate::{SealError, MAX_FILE_LENGTH};
 
@@ -40,6 +41,12 @@ pub struct PrivateFile {
     pub width: u16,
     pub height: u16,
     pub kind: FileKind,
+}
+
+impl Drop for PrivateFile {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl PrivateFile {

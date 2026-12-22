@@ -47,6 +47,7 @@ const DM_CHANNEL = 1;
 const HISTORY_PAGE = 100;
 const STYLE_ID = "duhcord-private-style";
 const PILL_ID = "duhcord-private-pill";
+const GUARD_ID = "duhcord-private-composer-guard";
 const FOLDED = "duhcord-private-folded";
 
 const CSS = `
@@ -68,6 +69,20 @@ const CSS = `
 #${PILL_ID}[data-tone="muted"] { background: var(--background-modifier-accent, #4e5058); }
 #${PILL_ID}[data-tone="warn"] { background: var(--status-warning, #f0b232); color: #000; }
 #${PILL_ID}[data-tone="ok"] { background: var(--status-positive, #23a55a); }
+#${GUARD_ID} {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: 16px; z-index: 999;
+  display: none; align-items: center; gap: 10px;
+  padding: 8px 14px; border-radius: 10px;
+  font: 500 12px/1.3 var(--font-primary, system-ui, sans-serif);
+  color: #fff; background: rgb(32 34 37 / .94);
+  border: 1px solid var(--status-warning, #f0b232);
+  box-shadow: 0 4px 14px rgb(0 0 0 / .4);
+}
+#${GUARD_ID} button {
+  padding: 4px 10px; border-radius: 6px; border: 0; cursor: pointer;
+  font: 600 12px/1.2 var(--font-primary, system-ui, sans-serif);
+  color: #fff; background: var(--brand-500, #5865f2);
+}
 `;
 
 export function findDiscord(findByProps: FindByProps | undefined): Discord {
@@ -179,6 +194,8 @@ export class DuhcordPrivatePlugin {
   private bridge: DuhcordBridge | null = null;
   private observer: MutationObserver | null = null;
   private pill: HTMLButtonElement | null = null;
+  private guard: HTMLDivElement | null = null;
+  private refoldVisible: (() => void) | null = null;
   private pairingCode: string | null = null;
   private connected = false;
   private outdated: "plugin" | "companion" | null = null;
@@ -242,11 +259,16 @@ export class DuhcordPrivatePlugin {
     };
     this.bridge = new DuhcordBridge(adapter);
 
-    this.subscribe("CONNECTION_OPEN", () => this.startBridge());
+    this.subscribe("CONNECTION_OPEN", () => {
+      this.outdated = null;
+      this.reported.clear();
+      this.startBridge();
+    });
     this.subscribe("CHANNEL_SELECT", () => {
       if (this.selectTimer) clearTimeout(this.selectTimer);
       this.selectTimer = setTimeout(() => {
         this.selectTimer = null;
+        this.refoldVisible?.();
         this.reportSelected();
       }, 0);
     });
@@ -278,6 +300,9 @@ export class DuhcordPrivatePlugin {
     this.observer = null;
     this.pill?.remove();
     this.pill = null;
+    this.guard?.remove();
+    this.guard = null;
+    this.refoldVisible = null;
     document.getElementById(STYLE_ID)?.remove();
     document.querySelectorAll(`.${FOLDED}`).forEach((el) => el.classList.remove(FOLDED));
     document.removeEventListener("click", this.onDocumentClick, true);
@@ -457,6 +482,21 @@ export class DuhcordPrivatePlugin {
     document.body.append(pill);
     this.pill = pill;
 
+    const guard = document.createElement("div");
+    guard.id = GUARD_ID;
+    const guardText = document.createElement("span");
+    guardText.textContent = "🔒 Private chat active — typing in Discord sends unencrypted plaintext.";
+    const guardBtn = document.createElement("button");
+    guardBtn.type = "button";
+    guardBtn.textContent = "Open Companion";
+    guardBtn.addEventListener("click", () => {
+      const channelId = this.selectedChannel();
+      if (channelId && this.bridge?.isReady) this.bridge.open(channelId);
+    });
+    guard.append(guardText, guardBtn);
+    document.body.append(guard);
+    this.guard = guard;
+
     const syncFold = (el: Element) => {
       const inDm = this.dmInfo(this.selectedChannel()) !== null;
       const shouldFold = inDm && isPrivateContent(lastLineText(el));
@@ -465,6 +505,7 @@ export class DuhcordPrivatePlugin {
     const fold = (root: ParentNode) => {
       root.querySelectorAll?.('[id^="message-content-"]').forEach(syncFold);
     };
+    this.refoldVisible = () => fold(document);
     fold(document);
     this.observer = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
@@ -553,11 +594,36 @@ export class DuhcordPrivatePlugin {
     pill.title = title;
     pill.dataset.tone = tone;
     pill.style.display = text ? "inline-flex" : "none";
+    if (this.guard) {
+      const status: Status | undefined = isDm && this.connected && channelId ? this.bridge?.status(channelId) : undefined;
+      const showGuard = isDm && !this.outdated && !this.pairingCode && (
+        status?.state === "ready" || status?.state === "waiting" || status?.state === "unconfirmed" || status?.state === "locked"
+      );
+      this.guard.style.display = showGuard ? "inline-flex" : "none";
+    }
   }
 }
 
+const BLOCK_TAGS = new Set(["DIV", "P", "BR", "SMALL", "LI", "BLOCKQUOTE", "PRE"]);
+
 function lastLineText(el: Element): string {
-  const text = el.textContent ?? "";
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      parts.push(node.nodeValue ?? "");
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const elem = node as Element;
+    const isBlock = elem !== el && BLOCK_TAGS.has(elem.tagName);
+    if (isBlock && parts.length > 0) parts.push("\n");
+    for (let child = elem.firstChild; child; child = child.nextSibling) {
+      walk(child);
+    }
+    if (isBlock) parts.push("\n");
+  };
+  walk(el);
+  const text = parts.join("").trimEnd();
   return text.slice(text.lastIndexOf("\n") + 1);
 }
 

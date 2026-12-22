@@ -170,17 +170,25 @@ public final class PrivateTrustEngine {
 
     public static let maxPendingKeys = 4
     public static let maxApprovedDevices = 3
+    public static let maxSaltEntries = 4096
     static let replayTolerance: TimeInterval = 10 * 60
+    static let handshakeInFlightTimeout: TimeInterval = 30
+
+    private struct SeenRecord: Equatable {
+        let content: String
+        let editedAt: Date?
+    }
 
     private struct ChannelState {
         var lastOwnHandshake: Snowflake?
         var inFlight = false
+        var inFlightAt: Date?
         /// A handshake to send once the in-flight one is echoed (its `wantsReply`).
         var followup: Bool?
         var unansweredRequest: Snowflake?
         /// Their newest handshake, and whether it was from a newer protocol version.
         var newestPeerHandshake: (id: Snowflake, outdated: Bool)?
-        var seen: Set<Snowflake> = []
+        var seen: [Snowflake: SeenRecord] = [:]
     }
 
     public let userID: Snowflake
@@ -199,7 +207,7 @@ public final class PrivateTrustEngine {
     private var channels: [Snowflake: ChannelState] = [:]
     /// Opened messages (`Opened?`, stored untyped because `Opened` needs macOS 14).
     private var openedCache: [Snowflake: (generation: Int, content: String, value: Any?)] = [:]
-    private var generation = 0
+    public private(set) var generation = 0
 
     public init(privateKey: Curve25519.KeyAgreement.PrivateKey, userID: Snowflake, directory: Directory = Directory(),
                 config: Config) {
@@ -324,7 +332,7 @@ public final class PrivateTrustEngine {
     /// Reads a DM's loaded messages (any order, any overlap with earlier calls). Returns the handshakes to send and
     /// whether anything the UI shows changed.
     public func read(channelID: Snowflake, messages incoming: [Message]) -> (sends: [Outgoing], changed: Bool) {
-        guard let peerID = peers[channelID] else { return ([], false) }
+        guard !locked, let peerID = peers[channelID] else { return ([], false) }
         var sends: [Outgoing] = []
         var changed = false
         let countedBefore = countedKeySet(of: peerID)
@@ -332,7 +340,9 @@ public final class PrivateTrustEngine {
         var state = channels[channelID] ?? ChannelState()
 
         for message in incoming.sorted(by: { $0.id.snowflakeValue < $1.id.snowflakeValue }) {
-            guard state.seen.insert(message.id).inserted else { continue }
+            let record = SeenRecord(content: message.content, editedAt: message.editedAt)
+            if state.seen[message.id] == record { continue }
+            state.seen[message.id] = record
             let fromMe = message.authorID == userID
             let fromPeer = message.authorID == peerID
             switch PrivateMessaging.kind(of: message.content) {
@@ -345,6 +355,7 @@ public final class PrivateTrustEngine {
                         }
                     }
                     state.inFlight = false
+                    state.inFlightAt = nil
                     if directory.handshakeSent.insert(channelID).inserted { isDirty = true }
                     if let wantsReply = state.followup {
                         state.followup = nil
@@ -356,7 +367,11 @@ public final class PrivateTrustEngine {
                     changed = true
                 }
             case .handshake(let handshake) where fromPeer:
+                guard Self.isValid(handshake.key), !isOwnOrOtherPeerKey(handshake.key, peerID: peerID) else { continue }
                 if learnPeerKey(handshake, peerID: peerID) { changed = true }
+                let peerEntry = directory.people[peerID]?.first(where: { $0.key == handshake.key })
+                // Rejected keys cannot trigger reply requests, mark outdated state, or clobber receipts.
+                if peerEntry?.trust == .rejected { continue }
                 if state.newestPeerHandshake.map({ $0.id.snowflakeValue < message.id.snowflakeValue }) ?? true {
                     state.newestPeerHandshake = (message.id, false)
                 }
@@ -364,8 +379,13 @@ public final class PrivateTrustEngine {
                    state.lastOwnHandshake.map({ $0.snowflakeValue < message.id.snowflakeValue }) ?? true {
                     state.unansweredRequest = message.id
                 }
-                if recordReceipt(peerID: peerID, messageID: message.id, hasOurKey: handshake.acceptedKeyIDs.contains(ownID)) {
-                    changed = true
+                let hasOurKey = handshake.acceptedKeyIDs.contains(ownID)
+                let isPending = peerEntry?.trust == .pending
+                // Don't let an unapproved pending device with an empty receipt list clear an existing ready receipt.
+                if !(isPending && !hasOurKey && directory.receipts[peerID]?.hasOurKey == true) {
+                    if recordReceipt(peerID: peerID, messageID: message.id, hasOurKey: hasOurKey) {
+                        changed = true
+                    }
                 }
             case .newerHandshake where fromPeer:
                 if state.newestPeerHandshake.map({ $0.id.snowflakeValue < message.id.snowflakeValue }) ?? true {
@@ -375,7 +395,7 @@ public final class PrivateTrustEngine {
             case .encrypted where fromMe || fromPeer:
                 messages[channelID, default: [:]][message.id] = message
             default:
-                break
+                messages[channelID]?[message.id] = nil
             }
         }
         channels[channelID] = state
@@ -402,9 +422,19 @@ public final class PrivateTrustEngine {
         return (sends, changed || countedChanged || !sends.isEmpty)
     }
 
+    /// Drops deleted messages from engine memory.
+    public func onDeleted(channelID: Snowflake, ids: [Snowflake]) {
+        guard !ids.isEmpty else { return }
+        for id in ids {
+            messages[channelID]?[id] = nil
+            openedCache[id] = nil
+        }
+    }
+
     /// Our handshake couldn't be posted: it's no longer in flight.
     public func handshakeSendFailed(in channelID: Snowflake) {
         channels[channelID]?.inFlight = false
+        channels[channelID]?.inFlightAt = nil
     }
 
     // MARK: - User actions
@@ -463,6 +493,19 @@ public final class PrivateTrustEngine {
             changed = true
         }
         guard changed else { return [] }
+        directory.people[peerID] = list
+        directory.verified[peerID] = nil
+        isDirty = true
+        generation += 1
+        return acceptanceChanged(in: channelID)
+    }
+
+    /// Revokes an already-accepted peer key so users can remove stale/compromised peer installs and never remain
+    /// permanently locked out by `tooManyRecipients`.
+    public func revokePeerKey(_ key: Data, in channelID: Snowflake) -> [Outgoing] {
+        guard let peerID = peers[channelID], var list = directory.people[peerID],
+              let index = list.firstIndex(where: { $0.key == key && $0.trust == .accepted }) else { return [] }
+        list[index].trust = .rejected
         directory.people[peerID] = list
         directory.verified[peerID] = nil
         isDirty = true
@@ -537,7 +580,7 @@ public final class PrivateTrustEngine {
     @available(macOS 14, *)
     public func seal(_ text: String, files: [PrivateFile] = [], in channelID: Snowflake) throws -> String {
         let keys = try recipients(in: channelID)
-        let recipients = keys.compactMap { try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: $0) }
+        let recipients = try keys.map { try Curve25519.KeyAgreement.PublicKey(rawRepresentation: $0) }
         return try PrivateCrypto.seal(text, files: files, channelID: channelID, sender: privateKey,
                                       recipients: recipients + [privateKey.publicKey], now: now)
     }
@@ -592,8 +635,12 @@ public final class PrivateTrustEngine {
         if let first = directory.firstWithSalt[saltKey], first.snowflakeValue < message.id.snowflakeValue {
             copy = true
         } else if directory.firstWithSalt[saltKey] != message.id {
-            if let later = directory.firstWithSalt[saltKey] { openedCache[later] = nil }
+            if let later = directory.firstWithSalt[saltKey] {
+                openedCache[later] = nil
+                generation += 1
+            }
             directory.firstWithSalt[saltKey] = message.id
+            pruneSaltHistoryIfNeeded()
             isDirty = true
         }
         if copy {
@@ -637,9 +684,15 @@ public final class PrivateTrustEngine {
         return queueHandshake(in: channelID, wantsReply: false)
     }
 
-    /// Sends a handshake now, or once the in-flight one is echoed (one in flight per DM).
+    /// Sends a handshake now, or once the in-flight one is echoed (one in flight per DM, with timeout recovery).
     private func queueHandshake(in channelID: Snowflake, wantsReply: Bool) -> [Outgoing] {
         var state = channels[channelID] ?? ChannelState()
+        if state.inFlight,
+           let sentAt = state.inFlightAt,
+           now.timeIntervalSince(sentAt) >= Self.handshakeInFlightTimeout {
+            state.inFlight = false
+            state.inFlightAt = nil
+        }
         if state.inFlight {
             state.followup = (state.followup ?? false) || wantsReply
             channels[channelID] = state
@@ -658,6 +711,7 @@ public final class PrivateTrustEngine {
             features: config.features, acceptedKeyIDs: ids))
         var state = channels[channelID] ?? ChannelState()
         state.inFlight = true
+        state.inFlightAt = now
         state.followup = nil
         channels[channelID] = state
         return [Outgoing(channelID: channelID, content: content)]
@@ -691,9 +745,27 @@ public final class PrivateTrustEngine {
         return changed
     }
 
+    private func isOwnOrOtherPeerKey(_ key: Data, peerID: Snowflake) -> Bool {
+        if key == publicKey || directory.devices.contains(where: { $0.key == key }) { return true }
+        return directory.people.contains { owner, list in
+            owner != peerID && list.contains(where: { $0.key == key })
+        }
+    }
+
+    private func pruneSaltHistoryIfNeeded() {
+        guard directory.firstWithSalt.count > Self.maxSaltEntries else { return }
+        let excess = directory.firstWithSalt.count - Self.maxSaltEntries
+        let oldest = directory.firstWithSalt
+            .sorted { $0.value.snowflakeValue < $1.value.snowflakeValue }
+            .prefix(excess)
+        for (saltKey, _) in oldest {
+            directory.firstWithSalt.removeValue(forKey: saltKey)
+        }
+    }
+
     /// A key from the other person's handshake (spec §6 "Learning a key").
     private func learnPeerKey(_ handshake: PrivateHandshake, peerID: Snowflake) -> Bool {
-        guard Self.isValid(handshake.key) else { return false }
+        guard Self.isValid(handshake.key), !isOwnOrOtherPeerKey(handshake.key, peerID: peerID) else { return false }
         var list = directory.people[peerID] ?? []
         if let index = list.firstIndex(where: { $0.key == handshake.key }) {
             var changed = false
@@ -729,7 +801,10 @@ public final class PrivateTrustEngine {
 
     /// Our own handshake with another key: a candidate device (spec §7).
     private func learnDevice(_ handshake: PrivateHandshake) -> Bool {
-        guard Self.isValid(handshake.key), !directory.devices.contains(where: { $0.key == handshake.key }),
+        guard Self.isValid(handshake.key),
+              handshake.key != publicKey,
+              !directory.people.values.contains(where: { $0.contains(where: { $0.key == handshake.key }) }),
+              !directory.devices.contains(where: { $0.key == handshake.key }),
               directory.devices.filter({ $0.trust == .pending }).count < Self.maxPendingKeys else { return false }
         directory.devices.append(Device(key: handshake.key, added: now, trust: .pending, client: handshake.client))
         isDirty = true
@@ -745,8 +820,18 @@ public final class PrivateTrustEngine {
         Date(timeIntervalSince1970: TimeInterval((id.snowflakeValue >> 22) + 1_420_070_400_000) / 1000)
     }
 
-    /// A usable X25519 public key: 32 bytes and contributory (not a low-order point).
+    /// A usable canonical X25519 public key: 32 bytes, strictly < 2^255 - 19, high bit clear, and contributory.
     static func isValid(_ key: Data) -> Bool {
+        guard key.count == 32, (key[key.startIndex + 31] & 0x80) == 0 else { return false }
+        // Curve25519 field prime p = 2^255 - 19 in little-endian: [0xed, 0xff, ..., 0xff, 0x7f].
+        if key[key.startIndex + 31] == 0x7F {
+            var allHighFF = true
+            for offset in 1..<31 where key[key.startIndex + offset] != 0xFF {
+                allHighFF = false
+                break
+            }
+            if allHighFF && key[key.startIndex] >= 0xED { return false }
+        }
         guard let publicKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: key),
               let probe = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: 0x42, count: 32)),
               let shared = try? probe.sharedSecretFromKeyAgreement(with: publicKey) else { return false }

@@ -22,6 +22,11 @@ public final class Store {
     }
 
     public var onChange: ((Change) -> Void)?
+    /// Fires on every incoming gateway message even when its channel isn't in the 8-channel UI cache,
+    /// so private-chat handshakes/commits/receipts in background DMs/channels are never dropped.
+    public var onRawMessage: ((Message) -> Void)?
+    /// Fires on gateway message deletions (single or bulk), even for uncached channels.
+    public var onMessagesDeleted: ((Snowflake, [Snowflake]) -> Void)?
 
     public private(set) var me: User?
     /// The account's Nitro tier (0 or nil: none) and what one message's files may add up to (see UploadLimit).
@@ -345,8 +350,16 @@ public final class Store {
             onChange?(.messages(channelID: update.channelId))
 
         case .messageDelete(let deleted):
+            onMessagesDeleted?(deleted.channelId, [deleted.id])
             guard messageCache[deleted.channelId] != nil else { return }
             messageCache[deleted.channelId]?.removeAll { $0.id == deleted.id }
+            onChange?(.messages(channelID: deleted.channelId))
+
+        case .messageDeleteBulk(let deleted):
+            onMessagesDeleted?(deleted.channelId, deleted.ids)
+            guard messageCache[deleted.channelId] != nil else { return }
+            let removed = Set(deleted.ids)
+            messageCache[deleted.channelId]?.removeAll { removed.contains($0.id) }
             onChange?(.messages(channelID: deleted.channelId))
 
         case .channelUnreadUpdate(let update):
@@ -460,6 +473,8 @@ public final class Store {
             if channel.isPrivate { privateChannelCache = nil }
         }
 
+        onRawMessage?(message)
+
         if messageCache[id]?.contains(where: { $0.id == message.id }) == false {
             messageCache[id]?.append(message)
             if let count = messageCache[id]?.count, count > maxMessagesPerChannel {
@@ -474,12 +489,21 @@ public final class Store {
             readStates[id] = ReadState(id: id, lastMessageId: message.id, mentionCount: 0)
             mentionTotals = nil
         } else if id != focusedChannelID {
-            var state = readStates[id] ?? ReadState(id: id, lastMessageId: nil, mentionCount: 0)
-            if mentionsMe(message) || channels[id]?.isPrivate == true {
-                state.mentionCount = (state.mentionCount ?? 0) + 1
+            let isAutomaticHandshake: Bool
+            if channels[id]?.kind == .dm, channels[id]?.recipients?.count == 1,
+               case .handshake(let hs) = PrivateMessaging.kind(of: message.content), !hs.wantsReply {
+                isAutomaticHandshake = true
+            } else {
+                isAutomaticHandshake = false
             }
-            readStates[id] = state
-            mentionTotals = nil
+            if !isAutomaticHandshake {
+                var state = readStates[id] ?? ReadState(id: id, lastMessageId: nil, mentionCount: 0)
+                if mentionsMe(message) || channels[id]?.isPrivate == true {
+                    state.mentionCount = (state.mentionCount ?? 0) + 1
+                }
+                readStates[id] = state
+                mentionTotals = nil
+            }
         }
         onChange?(.unread(channelID: id))
     }

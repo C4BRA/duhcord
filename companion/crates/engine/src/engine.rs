@@ -27,7 +27,10 @@ pub type KeyId = [u8; 4];
 
 const MAX_PENDING_KEYS: usize = 4;
 const MAX_ACCEPTED_DEVICES: usize = 3;
-const REPLAY_TOLERANCE_SECONDS: i64 = 10 * 60;
+const MAX_SALT_ENTRIES: usize = 4096;
+const MAX_HISTORY_PAGES: usize = 6;
+const HANDSHAKE_IN_FLIGHT_TIMEOUT_SECONDS: u64 = 30;
+const REPLAY_TOLERANCE_SECONDS: u64 = 10 * 60;
 const DISCORD_EPOCH_SECONDS: i64 = 1_420_070_400;
 
 pub struct AccountKeys {
@@ -387,13 +390,15 @@ struct ChannelState {
     last_own_handshake: Option<MessageId>,
     /// One of ours is waiting for Discord's echo.
     in_flight: bool,
+    /// When the current in-flight handshake was queued (Unix seconds), for timeout recovery.
+    in_flight_at: Option<u64>,
     /// A handshake to send once the in-flight one is echoed (its `wantsReply`).
     followup: Option<bool>,
     /// Their newest handshake with `wantsReply` that's newer than our last handshake.
     unanswered_request: Option<MessageId>,
     /// Their newest handshake, and whether it came from a newer protocol version.
     newest_peer_handshake: Option<(MessageId, bool)>,
-    seen: HashSet<MessageId>,
+    seen: HashMap<MessageId, (String, Option<i64>)>,
     requested_history: HashSet<MessageId>,
 }
 
@@ -700,15 +705,12 @@ impl Engine {
         let mut ordered = messages;
         ordered.sort_by_key(|message| message.id);
         for message in &ordered {
-            let fresh = self
-                .channels
-                .entry(channel)
-                .or_default()
-                .seen
-                .insert(message.id);
-            if !fresh {
+            let record = (message.content.clone(), message.edited_at);
+            let seen = &mut self.channels.entry(channel).or_default().seen;
+            if seen.get(&message.id) == Some(&record) {
                 continue;
             }
+            seen.insert(message.id, record);
             let from_me = message.author_id == self.account.user_id;
             let from_peer = message.author_id == dm.peer.id;
             match protocol::kind(&message.content) {
@@ -728,6 +730,7 @@ impl Engine {
                             }
                         }
                         state.in_flight = false;
+                        state.in_flight_at = None;
                         if self.directory.handshake_sent.insert(channel) {
                             self.dirty = true;
                         }
@@ -743,8 +746,22 @@ impl Engine {
                     }
                 }
                 Kind::Handshake(handshake) if from_peer => {
+                    if !valid_public_key(handshake.key)
+                        || self.is_own_or_other_peer_key(handshake.key, dm.peer.id)
+                    {
+                        continue;
+                    }
                     if self.learn_peer_key(dm.peer.id, &handshake, now) {
                         changed = true;
+                    }
+                    let peer_trust = self
+                        .directory
+                        .people
+                        .get(&dm.peer.id)
+                        .and_then(|keys| keys.iter().find(|entry| entry.key == handshake.key))
+                        .map(|entry| entry.trust);
+                    if peer_trust == Some(Trust::Rejected) {
+                        continue;
                     }
                     let state = self.channels.entry(channel).or_default();
                     if state
@@ -761,7 +778,15 @@ impl Engine {
                         state.unanswered_request = Some(message.id);
                     }
                     let has = handshake.accepted_key_ids.contains(&key_id(&own_key));
-                    if self.record_receipt(dm.peer.id, message.id, has) {
+                    let is_pending = peer_trust == Some(Trust::Pending);
+                    let already_has_our_key = self
+                        .directory
+                        .receipts
+                        .get(&dm.peer.id)
+                        .is_some_and(|receipt| receipt.has_our_key);
+                    if !(is_pending && !has && already_has_our_key)
+                        && self.record_receipt(dm.peer.id, message.id, has)
+                    {
                         changed = true;
                     }
                 }
@@ -781,7 +806,11 @@ impl Engine {
                         .or_default()
                         .insert(message.id, message.clone());
                 }
-                _ => {}
+                _ => {
+                    if let Some(channel_messages) = self.messages.get_mut(&channel) {
+                        channel_messages.remove(&message.id);
+                    }
+                }
             }
         }
 
@@ -821,7 +850,10 @@ impl Engine {
             if let Some(before) = before {
                 let none_counted = self.counted_peer_keys(dm.peer.id).is_empty();
                 let state = self.channels.entry(channel).or_default();
-                if none_counted && state.requested_history.insert(before) {
+                if none_counted
+                    && state.requested_history.len() < MAX_HISTORY_PAGES
+                    && state.requested_history.insert(before)
+                {
                     actions.push(Action::NeedHistory { channel, before });
                 }
             }
@@ -848,6 +880,7 @@ impl Engine {
     pub fn handshake_send_failed(&mut self, channel: ChannelId) {
         if let Some(state) = self.channels.get_mut(&channel) {
             state.in_flight = false;
+            state.in_flight_at = None;
         }
     }
 
@@ -1108,9 +1141,18 @@ impl Engine {
         actions
     }
 
-    /// Sends a handshake now, or once the in-flight one is echoed (spec §3: one in flight per DM).
+    /// Sends a handshake now, or once the in-flight one is echoed (spec §3: one in flight per DM, with timeout).
     fn queue_handshake(&mut self, channel: ChannelId, wants_reply: bool) -> Vec<Action> {
+        let now = self.now();
         let state = self.channels.entry(channel).or_default();
+        if state.in_flight
+            && state
+                .in_flight_at
+                .is_some_and(|sent| now.saturating_sub(sent) >= HANDSHAKE_IN_FLIGHT_TIMEOUT_SECONDS)
+        {
+            state.in_flight = false;
+            state.in_flight_at = None;
+        }
         if state.in_flight {
             state.followup = Some(state.followup.unwrap_or(false) || wants_reply);
             return Vec::new();
@@ -1138,8 +1180,10 @@ impl Engine {
             features: self.config.features,
             accepted_key_ids,
         });
+        let now = self.now();
         let state = self.channels.entry(channel).or_default();
         state.in_flight = true;
+        state.in_flight_at = Some(now);
         state.followup = None;
         vec![Action::Send { channel, content }]
     }
@@ -1166,9 +1210,64 @@ impl Engine {
         entry.is_none_or(|receipt| receipt.has_our_key != has_our_key)
     }
 
+    fn is_own_or_other_peer_key(&self, key: PublicKey, peer_id: UserId) -> bool {
+        if key == self.account.public_key()
+            || self
+                .directory
+                .devices
+                .iter()
+                .any(|device| device.key == key)
+        {
+            return true;
+        }
+        self.directory
+            .people
+            .iter()
+            .any(|(&owner, keys)| owner != peer_id && keys.iter().any(|entry| entry.key == key))
+    }
+
+    fn prune_salt_history_if_needed(&mut self) {
+        if self.directory.first_with_salt.len() <= MAX_SALT_ENTRIES {
+            return;
+        }
+        let excess = self.directory.first_with_salt.len() - MAX_SALT_ENTRIES;
+        let mut entries: Vec<(String, MessageId)> = self
+            .directory
+            .first_with_salt
+            .iter()
+            .map(|(salt, record)| (salt.clone(), record.message_id))
+            .collect();
+        entries.sort_by_key(|(_, id)| *id);
+        for (salt, _) in entries.into_iter().take(excess) {
+            self.directory.first_with_salt.remove(&salt);
+        }
+    }
+
+    /// Revokes an already-accepted peer key so users can recover from `tooManyRecipients`.
+    pub fn revoke_peer_key(&mut self, channel: ChannelId, key: PublicKey) -> Vec<Action> {
+        let Some(peer_id) = self.dms.get(&channel).map(|dm| dm.peer.id) else {
+            return Vec::new();
+        };
+        let Some(list) = self.directory.people.get_mut(&peer_id) else {
+            return Vec::new();
+        };
+        let Some(entry) = list
+            .iter_mut()
+            .find(|entry| entry.key == key && entry.trust == Trust::Accepted)
+        else {
+            return Vec::new();
+        };
+        entry.trust = Trust::Rejected;
+        self.directory.verified.remove(&peer_id);
+        self.dirty = true;
+        self.rebuild_views(channel);
+        self.acceptance_changed(channel)
+    }
+
     /// A key from the other person's handshake (spec §6 "Learning a key").
     fn learn_peer_key(&mut self, peer_id: UserId, handshake: &Handshake, now: u64) -> bool {
-        if !valid_public_key(handshake.key) {
+        if !valid_public_key(handshake.key) || self.is_own_or_other_peer_key(handshake.key, peer_id)
+        {
             return false;
         }
         let keys = self.directory.people.entry(peer_id).or_default();
@@ -1221,6 +1320,12 @@ impl Engine {
     /// Our own handshake with another key: a candidate device (spec §7).
     fn learn_device(&mut self, handshake: &Handshake, now: u64) -> bool {
         if !valid_public_key(handshake.key)
+            || handshake.key == self.account.public_key()
+            || self
+                .directory
+                .people
+                .values()
+                .any(|keys| keys.iter().any(|entry| entry.key == handshake.key))
             || self
                 .directory
                 .devices
@@ -1348,6 +1453,7 @@ impl Engine {
                             message_id: message.id,
                         },
                     );
+                    self.prune_salt_history_if_needed();
                     self.dirty = true;
                 }
             }
@@ -1357,12 +1463,18 @@ impl Engine {
                 let posted_at = message
                     .edited_at
                     .unwrap_or_else(|| snowflake_time(message.id));
-                if (posted_at - i64::from(opened.sent_at)).abs() > REPLAY_TOLERANCE_SECONDS {
+                if posted_at.abs_diff(i64::from(opened.sent_at)) > REPLAY_TOLERANCE_SECONDS {
                     warnings.push(Warning::WrittenEarlier(opened.sent_at));
                 }
             }
-            let unsupported_video =
-                opened.text.starts_with("\u{1e}film/") || opened.text.starts_with("\u{1e}reel/");
+            let unsupported_video = opened.text.starts_with("\u{1e}film/")
+                || opened.text.starts_with("\u{1e}reel/")
+                || opened.files.iter().any(|file| {
+                    matches!(
+                        file.kind,
+                        protocol::FileKind::Mp4 | protocol::FileKind::ReelChunk
+                    )
+                });
             let text = if unsupported_video {
                 "A private video — open it in Duhcord".to_owned()
             } else {
@@ -1431,6 +1543,13 @@ fn open_with(
 }
 
 fn valid_public_key(key: PublicKey) -> bool {
+    // Canonical Curve25519 encoding: high bit clear and strictly < p = 2^255 - 19.
+    if (key[31] & 0x80) != 0 {
+        return false;
+    }
+    if key[31] == 0x7F && key[1..31].iter().all(|&b| b == 0xFF) && key[0] >= 0xED {
+        return false;
+    }
     let private = x25519_dalek::StaticSecret::from([0x42; 32]);
     let public = x25519_dalek::PublicKey::from(key);
     private.diffie_hellman(&public).was_contributory()
@@ -1438,13 +1557,20 @@ fn valid_public_key(key: PublicKey) -> bool {
 
 fn allowed_attachment_url(value: &str) -> bool {
     Url::parse(value).ok().is_some_and(|url| {
+        let path = url.path();
+        let lower_raw = value.to_ascii_lowercase();
         url.scheme() == "https"
             && url.username().is_empty()
             && url.password().is_none()
+            && url.port().is_none()
             && matches!(
                 url.host_str(),
                 Some("cdn.discordapp.com" | "media.discordapp.net")
             )
+            && path.starts_with("/attachments/")
+            && !path.split('/').any(|part| part == "." || part == "..")
+            && !lower_raw.contains("%2e")
+            && !lower_raw.contains("%5c")
     })
 }
 

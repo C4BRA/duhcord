@@ -404,17 +404,39 @@ impl Service {
                 }
             }
             BridgeEvent::Disconnected { conn, .. } => {
-                let (had_pairing, had_ready) = {
+                let (had_pairing, removed, orphaned) = {
                     let mut inner = self.lock();
-                    (
-                        inner.pairings.remove(&conn).is_some(),
-                        inner.connections.remove(&conn).is_some(),
-                    )
+                    let had_pairing = inner.pairings.remove(&conn).is_some();
+                    let removed = inner.connections.remove(&conn);
+                    let mut orphaned = Vec::new();
+                    if let Some(ref dropped) = removed {
+                        let still_connected = inner
+                            .connections
+                            .values()
+                            .any(|other| other.user_id == dropped.user_id);
+                        if !still_connected {
+                            let keys: Vec<String> = inner
+                                .outgoing
+                                .iter()
+                                .filter(|(_, out)| out.user_id == dropped.user_id)
+                                .map(|(nonce, _)| nonce.clone())
+                                .collect();
+                            for key in keys {
+                                if let Some(out) = inner.outgoing.remove(&key) {
+                                    orphaned.push(out);
+                                }
+                            }
+                        }
+                    }
+                    (had_pairing, removed.is_some(), orphaned)
                 };
+                for outgoing in orphaned {
+                    self.send_failed(outgoing, "plugin disconnected".to_owned());
+                }
                 if had_pairing {
                     self.emit(UiEvent::PairingResolved { conn });
                 }
-                if had_ready {
+                if removed {
                     self.emit(UiEvent::AccountsChanged);
                 }
             }
@@ -1272,6 +1294,8 @@ fn decrypt_image(sealed: &[u8], file: &protocol::PrivateFile) -> Result<ImageDat
 }
 
 fn allowed_media_url(url: &url::Url) -> bool {
+    let path = url.path();
+    let raw = url.as_str().to_ascii_lowercase();
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
@@ -1279,6 +1303,10 @@ fn allowed_media_url(url: &url::Url) -> bool {
         && url
             .host_str()
             .is_some_and(|host| ALLOWED_MEDIA_HOSTS.contains(&host))
+        && path.starts_with("/attachments/")
+        && !path.split('/').any(|part| part == "." || part == "..")
+        && !raw.contains("%2e")
+        && !raw.contains("%5c")
 }
 
 fn random_nonce() -> String {

@@ -31,14 +31,14 @@ public enum PrivateMessaging {
     /// Recipient devices per message, besides the sender's own.
     public static let maxRecipients = 8
     /// The most a private message may decompress to, so a crafted one can't balloon in memory.
-    static let maxPlaintext = 64 * 1024
+    /// Capped at UInt16.max (65,535) so `pad()`'s 2-byte length prefix can never truncate 65,536 to 0.
+    static let maxPlaintext = 65_535
     /// Images and videos per message.
     public static let maxFiles = 4
     /// Chunks accepted in a private reel note.
     public static let maxReelChunks = 1024
-    /// Discord's upload limit without Nitro, less room for the rest of the request: what images are sized for, so
-    /// four of them fit whatever the account.
-    public static let maxUploadBytes = 20 * 1024 * 1024 - 64 * 1024
+    /// Discord's upload limit without Nitro (10 MiB), less room for the rest of the request.
+    public static let maxUploadBytes = 10 * 1024 * 1024 - 64 * 1024
     /// One encrypted file at most. It's decrypted in memory, so it's capped whatever the account could upload.
     public static let maxFileBytes = 50 * 1024 * 1024
     /// What an encrypted image is called on Discord. It says nothing about what's inside.
@@ -552,7 +552,8 @@ public enum PrivateCrypto {
         for key in recipients where key.rawRepresentation != own { unique[key.rawRepresentation] = key }
         // Never leave a key out quietly: whoever it belongs to would get messages they can't read.
         guard unique.count <= PrivateMessaging.maxRecipients else { throw PrivateMessagingError.tooManyRecipients }
-        let keys = Array(unique.values)
+        // Deterministic recipient ordering by raw key bytes.
+        let keys = unique.keys.sorted(by: { $0.lexicographicallyPrecedes($1) }).compactMap { unique[$0] }
         guard !keys.isEmpty else { throw PrivateMessagingError.noRecipients }
 
         guard files.count <= PrivateMessaging.maxFiles else { throw PrivateMessagingError.tooManyFiles }
@@ -605,11 +606,13 @@ public enum PrivateCrypto {
         guard (1...PrivateMessaging.maxRecipients).contains(count), data.count >= headerEnd + 16 else { return nil }
 
         let myID = PrivateMessaging.keyID(recipient.publicKey.rawRepresentation)
-        // Possible message keys: re-derived for our own message, else one per sender key with this ID (an ID
-        // shared by a planted key can't hide the real sender's key).
+        // Possible message keys: re-derived for our own message, else try every recipient entry matching our key ID
+        // (so a colliding 32-bit keyID placed earlier in the header can't shadow our real entry) and every sender key
+        // with the claimed sender ID.
         var keys: [SymmetricKey] = []
         if fromSelf && senderID == myID { keys.append(messageKey(recipient, salt: salt, channelID: channelID)) }
-        if let start = (0..<count).map({ fixedHeader + $0 * entrySize }).first(where: { data[$0..<($0 + 4)] == myID }) {
+        let matchingStarts = (0..<count).map { fixedHeader + $0 * entrySize }.filter { data[$0..<($0 + 4)] == myID }
+        for start in matchingStarts {
             for sender in senders where PrivateMessaging.keyID(sender.rawRepresentation) == senderID {
                 guard let hpke = try? HPKE.Recipient(privateKey: recipient, ciphersuite: suite, info: info(channelID: channelID),
                                                      encapsulatedKey: data[(start + 4)..<(start + 36)], authenticatedBy: sender),
@@ -651,7 +654,7 @@ public enum PrivateCrypto {
     /// Encrypts an image with a new key of its own. The returned file goes in the message (`seal(_:files:…)`);
     /// the data is uploaded as its attachment.
     public static func sealFile(_ image: Data, width: Int, height: Int, kind: PrivateFile.Kind) throws -> (file: PrivateFile, sealed: Data) {
-        guard image.count <= PrivateMessaging.maxFileBytes else { throw PrivateMessagingError.filesTooLarge }
+        guard width > 0, height > 0, image.count <= PrivateMessaging.maxFileBytes else { throw PrivateMessagingError.filesTooLarge }
         let key = SymmetricKey(size: .bits256)
         var padded = image
         padded.append(Data(count: PrivateMessaging.padme(image.count) - image.count))
@@ -663,10 +666,11 @@ public enum PrivateCrypto {
 
     /// The image from its attachment's bytes, or nil if they aren't the image this file describes.
     public static func openFile(_ sealed: Data, file: PrivateFile) -> Data? {
-        guard sealed.count == file.sealedLength, file.key.count == 32,
+        guard file.sealedLength >= 16, file.length >= 0, sealed.count == file.sealedLength, file.key.count == 32,
               let box = try? ChaChaPoly.SealedBox(nonce: zeroNonce, ciphertext: sealed.prefix(sealed.count - 16),
                                                   tag: sealed.suffix(16)),
-              let padded = try? ChaChaPoly.open(box, using: SymmetricKey(data: file.key), authenticating: fileContext)
+              let padded = try? ChaChaPoly.open(box, using: SymmetricKey(data: file.key), authenticating: fileContext),
+              file.length <= padded.count
         else { return nil }
         return padded.prefix(file.length)
     }

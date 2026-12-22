@@ -8,8 +8,25 @@ public enum MediaRequest {
         guard let host = host?.lowercased() else { return false }
         if host == "media.discordapp.net" { return true }
         // images-ext-1.discordapp.net, images-ext-2…: Discord's proxy for images from other sites.
-        return host.hasPrefix("images-ext-") && host.hasSuffix(".discordapp.net")
-            && host.dropFirst("images-ext-".count).dropLast(".discordapp.net".count).allSatisfy(\.isNumber)
+        guard host.hasPrefix("images-ext-"), host.hasSuffix(".discordapp.net") else { return false }
+        let digits = host.dropFirst("images-ext-".count).dropLast(".discordapp.net".count)
+        return !digits.isEmpty && digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Rejects path traversal (`..`, `.`, `%2e`, `%2f`, `%5c`, backslashes) in both raw and decoded paths.
+    private static func hasSafePath(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        let rawPath = components.percentEncodedPath
+        if rawPath.isEmpty || rawPath.contains("\\") { return false }
+        let lowerRaw = rawPath.lowercased()
+        if lowerRaw.contains("%2e") || lowerRaw.contains("%2f") || lowerRaw.contains("%5c") { return false }
+        for part in rawPath.split(separator: "/") where part == "." || part == ".." {
+            return false
+        }
+        for part in url.path.split(separator: "/") where part == "." || part == ".." {
+            return false
+        }
+        return true
     }
 
     /// Hosts still images may come from: the proxies, plus Discord's CDN for avatars and server icons.
@@ -21,7 +38,8 @@ public enum MediaRequest {
     /// Profile pictures, banners, server icons, badges and game icons on Discord's CDN are Discord's own
     /// resized, re-encoded copies. Nothing else from the CDN is fetched as a still image.
     public static func isAllowedImageURL(_ url: URL) -> Bool {
-        guard url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        guard url.scheme == "https", url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host?.lowercased(), hasSafePath(url) else { return false }
         if isAllowedHost(host) { return true }
         guard host == "cdn.discordapp.com" else { return false }
         let path = url.path
@@ -63,14 +81,18 @@ public enum MediaRequest {
     /// An encrypted image in a private message: an attachment on Discord's file CDN, over https. The only CDN
     /// files Duhcord downloads to decode itself, and only after decrypting them (see PrivateCrypto.openFile).
     public static func isAllowedAttachmentURL(_ url: URL) -> Bool {
-        url.scheme == "https" && url.host?.lowercased() == "cdn.discordapp.com" && url.path.hasPrefix("/attachments/")
-            && url.user == nil && url.port == nil
+        guard url.scheme == "https", url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host?.lowercased(),
+              host == "cdn.discordapp.com" || host == "media.discordapp.net",
+              hasSafePath(url), url.path.hasPrefix("/attachments/") else { return false }
+        return true
     }
 
     /// Video streams: the image proxies plus Discord's file CDN (some uploads are only served from there),
     /// over https only. Never a third-party host, and never with the token.
     public static func isAllowedVideoURL(_ url: URL) -> Bool {
-        url.scheme == "https" && isAllowedImageHost(url.host)
+        url.scheme == "https" && url.user == nil && url.password == nil && url.port == nil
+            && hasSafePath(url) && isAllowedImageHost(url.host)
     }
 
     /// The largest size that fits in the box without enlarging, keeping the aspect ratio.

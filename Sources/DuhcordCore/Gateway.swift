@@ -12,6 +12,7 @@ public enum GatewayEvent: Sendable {
     case messageCreate(Message)
     case messageUpdate(MessageUpdate)
     case messageDelete(MessageDelete)
+    case messageDeleteBulk(MessageDeleteBulk)
     case messageAck(MessageAck)
     case channelUnreadUpdate(ChannelUnreadUpdate)
     case typingStart(TypingStart)
@@ -346,6 +347,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "MESSAGE_CREATE": event = d(Message.self).map { .messageCreate($0) }
             case "MESSAGE_UPDATE": event = d(MessageUpdate.self).map { .messageUpdate($0) }
             case "MESSAGE_DELETE": event = d(MessageDelete.self).map { .messageDelete($0) }
+            case "MESSAGE_DELETE_BULK": event = d(MessageDeleteBulk.self).map { .messageDeleteBulk($0) }
             case "MESSAGE_ACK": event = d(MessageAck.self).map { .messageAck($0) }
             case "TYPING_START": event = d(TypingStart.self).map { .typingStart($0) }
             case "CHANNEL_UNREAD_UPDATE": event = d(ChannelUnreadUpdate.self).map { .channelUnreadUpdate($0) }

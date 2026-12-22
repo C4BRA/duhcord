@@ -1302,13 +1302,20 @@ final class PrivateMessagingTests: XCTestCase {
     }
 
     func testUploadLimits() {
-        XCTAssertEqual(UploadLimit.discordLimit(premiumType: nil), 20 * 1024 * 1024)
+        XCTAssertEqual(UploadLimit.discordLimit(premiumType: nil), 10 * 1024 * 1024)
         XCTAssertEqual(UploadLimit.discordLimit(premiumType: 3), 50 * 1024 * 1024)
         XCTAssertEqual(UploadLimit.discordLimit(premiumType: 2), 500 * 1024 * 1024)
-        XCTAssertLessThan(UploadLimit.bytes(premiumType: 0), 20 * 1024 * 1024)
-        XCTAssertEqual(PrivateMessaging.maxUploadBytes, 20 * 1024 * 1024 - 64 * 1024)
+        XCTAssertLessThan(UploadLimit.bytes(premiumType: 0), 10 * 1024 * 1024)
+        XCTAssertEqual(PrivateMessaging.maxUploadBytes, 10 * 1024 * 1024 - 64 * 1024)
         // Never more than Duhcord holds in memory for one message.
         XCTAssertLessThanOrEqual(UploadLimit.bytes(premiumType: 2), UploadLimit.duhcordCap)
+        // Per-message batch size stays strictly inside Discord's per-message limit on every tier.
+        for tier: Int? in [nil, 0, 1, 3, 2] {
+            let piece = UploadLimit.privatePiecePlaintext(premiumType: tier)
+            let batch = UploadLimit.privateBatchCount(premiumType: tier)
+            XCTAssertLessThanOrEqual(PrivateMessaging.sealedLength(forFileOf: piece) * batch,
+                                     UploadLimit.bytes(premiumType: tier))
+        }
     }
 
     func testFilmNote() {
@@ -1331,14 +1338,16 @@ final class PrivateMessagingTests: XCTestCase {
     }
 
     func testLargestPlaintextSealsInsideTheFileCap() {
-        let budget = 20 * 1024 * 1024
+        let budget = 10 * 1024 * 1024
         let plain = PrivateMessaging.largestPlaintext(sealingWithin: budget)
         XCTAssertGreaterThan(plain, 0)
         XCTAssertLessThanOrEqual(PrivateMessaging.sealedLength(forFileOf: plain), budget)
         XCTAssertGreaterThan(PrivateMessaging.sealedLength(forFileOf: plain + 1), budget)
         let piece = UploadLimit.privatePiecePlaintext(premiumType: nil)
-        XCTAssertLessThanOrEqual(PrivateMessaging.sealedLength(forFileOf: piece), UploadLimit.discordLimit(premiumType: nil))
-        XCTAssertLessThanOrEqual(PrivateMessaging.sealedLength(forFileOf: piece) * PrivateMessaging.maxFiles, UploadLimit.duhcordCap)
+        let batch = UploadLimit.privateBatchCount(premiumType: nil)
+        XCTAssertEqual(batch, 1)
+        XCTAssertLessThanOrEqual(PrivateMessaging.sealedLength(forFileOf: piece) * batch,
+                                 UploadLimit.bytes(premiumType: nil))
     }
 
     func testFilmNoteSurvivesSealing() throws {
@@ -1424,10 +1433,18 @@ final class PrivateMessagingTests: XCTestCase {
 
     func testAttachmentURLs() {
         XCTAssertTrue(MediaRequest.isAllowedAttachmentURL(URL(string: "https://cdn.discordapp.com/attachments/1/2/encrypted.bin?ex=1")!))
+        XCTAssertTrue(MediaRequest.isAllowedAttachmentURL(URL(string: "https://media.discordapp.net/attachments/1/2/encrypted.bin?ex=1")!))
         XCTAssertFalse(MediaRequest.isAllowedAttachmentURL(URL(string: "http://cdn.discordapp.com/attachments/1/2/a")!))
         XCTAssertFalse(MediaRequest.isAllowedAttachmentURL(URL(string: "https://cdn.discordapp.com/avatars/1/2.png")!))
         XCTAssertFalse(MediaRequest.isAllowedAttachmentURL(URL(string: "https://evil.example/attachments/1/2/a")!))
         XCTAssertFalse(MediaRequest.isAllowedAttachmentURL(URL(string: "https://cdn.discordapp.com:444/attachments/1/2/a")!))
+        XCTAssertFalse(MediaRequest.isAllowedAttachmentURL(URL(string: "https://cdn.discordapp.com/attachments/%2e%2e/avatars/1/2.png")!))
+        XCTAssertFalse(MediaRequest.isAllowedImageURL(URL(string: "https://cdn.discordapp.com/avatars/%2e%2e/attachments/1/2/raw.png")!))
+        XCTAssertFalse(MediaRequest.isAllowedImageURL(URL(string: "https://user@cdn.discordapp.com/avatars/1/a.webp")!))
+        XCTAssertFalse(MediaRequest.isAllowedImageURL(URL(string: "https://cdn.discordapp.com:8443/avatars/1/a.webp")!))
+        XCTAssertFalse(MediaRequest.isAllowedVideoURL(URL(string: "https://user@cdn.discordapp.com/attachments/1/2/a.mp4")!))
+        XCTAssertFalse(MediaRequest.isAllowedVideoURL(URL(string: "https://cdn.discordapp.com:8443/attachments/1/2/a.mp4")!))
+        XCTAssertFalse(MediaRequest.isAllowedHost("images-ext-.discordapp.net"))
     }
 
     func testMultipartBody() throws {
