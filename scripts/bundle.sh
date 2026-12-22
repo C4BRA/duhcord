@@ -13,6 +13,7 @@ BUILD="${DUHCORD_BUILD:-1}"
 XPC="$APP/Contents/XPCServices/com.duhcord.app.Updater.xpc"
 VOICE="$APP/Contents/XPCServices/com.duhcord.app.Voice.xpc"
 MEDIA_DECODER="$APP/Contents/XPCServices/com.duhcord.app.MediaDecoder.xpc"
+CRYPTO="$APP/Contents/XPCServices/com.duhcord.app.Crypto.xpc"
 MIC_REASON="Duhcord uses the microphone only while you're in a voice channel and unmuted."
 
 # Discord's current build number and desktop version, so Duhcord identifies like the official app (see
@@ -29,6 +30,8 @@ fi
 
 # The voice helper links libdave; build it first (skipped when the pinned version is already built).
 scripts/build-libdave.sh
+# The sandboxed v4 crypto helper links our pure-Rust MLS + Hybrid PQ core.
+scripts/build-crypto-core.sh release
 
 # Apple silicon only: no Intel slice to download, store or page in.
 # Optimise for size: this is a UI app that mostly waits on the network, so a smaller
@@ -38,12 +41,13 @@ swift build "${FLAGS[@]}"
 BIN_DIR="$(swift build "${FLAGS[@]}" --show-bin-path)"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$XPC/Contents/MacOS" "$VOICE/Contents/MacOS" "$MEDIA_DECODER/Contents/MacOS" "$APP/Contents/Resources/Licenses"
+mkdir -p "$APP/Contents/MacOS" "$XPC/Contents/MacOS" "$VOICE/Contents/MacOS" "$MEDIA_DECODER/Contents/MacOS" "$CRYPTO/Contents/MacOS" "$APP/Contents/Resources/Licenses"
 cp "$BIN_DIR/Duhcord" "$APP/Contents/MacOS/Duhcord"
 cp "$BIN_DIR/DuhcordUpdater" "$XPC/Contents/MacOS/DuhcordUpdater"
 cp "$BIN_DIR/DuhcordVoice" "$VOICE/Contents/MacOS/DuhcordVoice"
 cp "$BIN_DIR/DuhcordMediaDecoder" "$MEDIA_DECODER/Contents/MacOS/DuhcordMediaDecoder"
-strip -x "$APP/Contents/MacOS/Duhcord" "$XPC/Contents/MacOS/DuhcordUpdater" "$VOICE/Contents/MacOS/DuhcordVoice" "$MEDIA_DECODER/Contents/MacOS/DuhcordMediaDecoder"
+cp "$BIN_DIR/DuhcordCrypto" "$CRYPTO/Contents/MacOS/DuhcordCrypto"
+strip -x "$APP/Contents/MacOS/Duhcord" "$XPC/Contents/MacOS/DuhcordUpdater" "$VOICE/Contents/MacOS/DuhcordVoice" "$MEDIA_DECODER/Contents/MacOS/DuhcordMediaDecoder" "$CRYPTO/Contents/MacOS/DuhcordCrypto"
 # Notices for the open-source code linked into the voice helper (libdave, mlspp, BoringSSL, nlohmann/json).
 cp Vendor/libdave/licenses/* "$APP/Contents/Resources/Licenses/"
 
@@ -78,6 +82,27 @@ cat > "$MEDIA_DECODER/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>DuhcordMediaDecoder</string>
     <key>CFBundleIdentifier</key><string>com.duhcord.app.MediaDecoder</string>
     <key>CFBundleExecutable</key><string>DuhcordMediaDecoder</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>XPCService</key>
+    <dict>
+        <key>ServiceType</key><string>Application</string>
+    </dict>
+</dict>
+</plist>
+PLIST
+
+# The v4 crypto helper: network-free sandboxed MLS + Hybrid PQ engine & encrypted vault.
+cat > "$CRYPTO/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>DuhcordCrypto</string>
+    <key>CFBundleIdentifier</key><string>com.duhcord.app.Crypto</string>
+    <key>CFBundleExecutable</key><string>DuhcordCrypto</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD</string>

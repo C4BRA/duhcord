@@ -143,6 +143,35 @@ impl Store {
         })
     }
 
+    /// Loads or creates the 32-byte Protocol v4 encrypted vault master key for `user_id` in the OS key store.
+    /// The keyring stores ONLY these 32 bytes; MLS group states and decrypted history live inside the
+    /// AEAD-encrypted `vault-v4-<user_id>.enc` file.
+    pub fn load_or_create_v4_master_key(
+        &self,
+        user_id: u64,
+    ) -> Result<Zeroizing<[u8; 32]>, StoreError> {
+        let name = format!("v4-master-{user_id}");
+        self.with_named_entry(&name, |entry| match entry.get_password() {
+            Ok(encoded) => {
+                let encoded = Zeroizing::new(encoded);
+                decode_key(&encoded)
+            }
+            Err(KeyringError::NoEntry) => {
+                let mut key = Zeroizing::new([0u8; 32]);
+                getrandom::fill(&mut *key).map_err(|_| StoreError::Crypto)?;
+                let encoded = Zeroizing::new(STANDARD.encode(*key));
+                entry.set_password(&encoded).map_err(locked)?;
+                Ok(key)
+            }
+            Err(error) => Err(locked(error)),
+        })
+    }
+
+    /// Path to the AEAD-encrypted Protocol v4 vault file for `user_id`.
+    pub fn v4_vault_path(&self, user_id: u64) -> PathBuf {
+        self.config_dir.join(format!("vault-v4-{user_id}.enc"))
+    }
+
     pub fn default_config_dir() -> Result<PathBuf, StoreError> {
         // `spec/BRIDGE.md`: %APPDATA%\DuhcordCompanion, ~/Library/Application Support/DuhcordCompanion,
         // $XDG_CONFIG_HOME/DuhcordCompanion or ~/.config/DuhcordCompanion. (`ProjectDirs` would

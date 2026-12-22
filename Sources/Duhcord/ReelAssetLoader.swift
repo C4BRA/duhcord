@@ -33,6 +33,7 @@ final class ReelAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
     private let lengths: [Int]
     private let offsets: [Int]
     private let totalLength: Int
+    private let seekTable: [(ptsMS: UInt32, byteOffset: UInt64)]
     private let fetch: Fetch
     private let queue = DispatchQueue(label: "duhcord.reel-resource-loader")
     private var requests: [ObjectIdentifier: AVAssetResourceLoadingRequest] = [:]
@@ -42,7 +43,7 @@ final class ReelAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
     private var leastRecent: [Int] = []
     private var cancelled = false
 
-    init(lengths: [Int], fetch: @escaping Fetch) {
+    init(lengths: [Int], seekTable: [(ptsMS: UInt32, byteOffset: UInt64)] = [], fetch: @escaping Fetch) {
         var offsets: [Int] = []
         var total = 0
         var valid = !lengths.isEmpty && lengths.allSatisfy { $0 > 0 }
@@ -55,8 +56,34 @@ final class ReelAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
         self.lengths = valid ? lengths : []
         self.offsets = valid ? offsets : []
         totalLength = valid ? total : 0
+        self.seekTable = seekTable.sorted { $0.ptsMS < $1.ptsMS }
         self.fetch = fetch
         super.init()
+    }
+
+    /// Maps a scrub timestamp to the nearest fMP4 fragment byte offset using the Reel v2 seek table,
+    /// allowing instant prefetch of the exact target chunk alongside chunk 0.
+    func prefetchForSeek(seconds: Double) {
+        guard !seekTable.isEmpty, seconds.isFinite, seconds >= 0 else { return }
+        let targetMS = UInt32(min(Double(UInt32.max), (seconds * 1000).rounded()))
+        var low = 0
+        var high = seekTable.count - 1
+        var best = 0
+        while low <= high {
+            let mid = (low + high) / 2
+            if seekTable[mid].ptsMS <= targetMS {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        let targetOffset = Int64(seekTable[best].byteOffset)
+        queue.async {
+            if let idx = self.chunkIndex(forOffset: targetOffset) {
+                self.startFetch(idx, priority: true)
+            }
+        }
     }
 
     func makeAsset() -> AVURLAsset {
@@ -104,7 +131,11 @@ final class ReelAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
             self.requests = [:]
             self.waitingOnChunk = [:]
             for request in requests { request.finishLoading(with: URLError(.cancelled)) }
-            self.cache = [:]
+            for key in Array(self.cache.keys) {
+                if var buf = self.cache.removeValue(forKey: key), !buf.isEmpty {
+                    buf.resetBytes(in: 0..<buf.count)
+                }
+            }
             self.leastRecent = []
         }
     }
@@ -250,7 +281,10 @@ final class ReelAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked
         leastRecent.removeAll { $0 == index }
         leastRecent.append(index)
         while leastRecent.count > 3 {
-            cache[leastRecent.removeFirst()] = nil
+            let evictedKey = leastRecent.removeFirst()
+            if var buf = cache.removeValue(forKey: evictedKey), !buf.isEmpty {
+                buf.resetBytes(in: 0..<buf.count)
+            }
         }
         for request in Array(requests.values) { service(request) }
         for neededIndex in Set(waitingOnChunk.values).sorted() {

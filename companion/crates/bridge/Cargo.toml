@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 duhcord-companion-engine = { path = "../engine" }
 duhcord-companion-store = { path = "../store" }
+duhcord-crypto-v4 = { path = "../../../crypto-core/crates/engine" }
 duhcord-private-protocol = { path = "../protocol" }
 base64 = "=0.22.1"
 futures-util = "=0.3.31"

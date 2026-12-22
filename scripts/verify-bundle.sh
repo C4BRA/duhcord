@@ -13,9 +13,11 @@ trap 'rm -rf "$WORK"' EXIT
 HELPER="$APP/Contents/XPCServices/com.duhcord.app.Updater.xpc"
 VOICE="$APP/Contents/XPCServices/com.duhcord.app.Voice.xpc"
 MEDIA_DECODER="$APP/Contents/XPCServices/com.duhcord.app.MediaDecoder.xpc"
+CRYPTO="$APP/Contents/XPCServices/com.duhcord.app.Crypto.xpc"
 [ -d "$HELPER" ] && [ ! -L "$HELPER" ] || { echo "error: installer helper is missing" >&2; exit 1; }
 [ -d "$VOICE" ] && [ ! -L "$VOICE" ] || { echo "error: voice helper is missing" >&2; exit 1; }
 [ -d "$MEDIA_DECODER" ] && [ ! -L "$MEDIA_DECODER" ] || { echo "error: media decoder helper is missing" >&2; exit 1; }
+[ -d "$CRYPTO" ] && [ ! -L "$CRYPTO" ] || { echo "error: crypto helper is missing" >&2; exit 1; }
 
 # Reject any unexpected nested executables, XPC services, frameworks, helpers, or plug-ins.
 python3 - "$APP" <<'PY'
@@ -28,6 +30,7 @@ expected_xpc = {
     "com.duhcord.app.Updater.xpc",
     "com.duhcord.app.Voice.xpc",
     "com.duhcord.app.MediaDecoder.xpc",
+    "com.duhcord.app.Crypto.xpc",
 }
 forbidden_dirs = ("Frameworks", "Helpers", "PlugIns", "SharedSupport", "Library")
 
@@ -48,7 +51,8 @@ codesign --verify --strict --deep "$APP"
 
 # Apple silicon native: every binary must be arm64 and nothing else.
 for bin in "$APP/Contents/MacOS/Duhcord" "$HELPER/Contents/MacOS/DuhcordUpdater" \
-    "$VOICE/Contents/MacOS/DuhcordVoice" "$MEDIA_DECODER/Contents/MacOS/DuhcordMediaDecoder"; do
+    "$VOICE/Contents/MacOS/DuhcordVoice" "$MEDIA_DECODER/Contents/MacOS/DuhcordMediaDecoder" \
+    "$CRYPTO/Contents/MacOS/DuhcordCrypto"; do
     archs="$(lipo -archs "$bin")"
     if [ "$archs" != "arm64" ]; then
         echo "error: $bin is built for '$archs', expected arm64 only" >&2
@@ -56,7 +60,7 @@ for bin in "$APP/Contents/MacOS/Duhcord" "$HELPER/Contents/MacOS/DuhcordUpdater"
     fi
 done
 
-for code in "$APP" "$HELPER" "$VOICE" "$MEDIA_DECODER"; do
+for code in "$APP" "$HELPER" "$VOICE" "$MEDIA_DECODER" "$CRYPTO"; do
     info="$(codesign -d --verbose=2 "$code" 2>&1)"
     if ! grep -q "flags=.*runtime" <<<"$info"; then
         echo "error: hardened runtime is not enabled for $code" >&2
@@ -91,6 +95,7 @@ PY
 check_entitlements "$APP" Duhcord.entitlements
 check_entitlements "$VOICE" DuhcordVoice.entitlements
 check_entitlements "$MEDIA_DECODER" DuhcordMediaDecoder.entitlements
+check_entitlements "$CRYPTO" DuhcordCrypto.entitlements
 
 # Release builds must be signed by the published certificate, so a build signed by anyone else fails.
 if [ "${DUHCORD_REQUIRE_RELEASE_SIGNATURE:-0}" = 1 ]; then
@@ -98,7 +103,7 @@ if [ "${DUHCORD_REQUIRE_RELEASE_SIGNATURE:-0}" = 1 ]; then
     expected_fp="$(tr -d '[:space:]' < signing/certificate.sha256)"
     certs="$WORK/certs"
     mkdir -p "$certs"
-    for code in "$APP" "$HELPER" "$VOICE" "$MEDIA_DECODER"; do
+    for code in "$APP" "$HELPER" "$VOICE" "$MEDIA_DECODER" "$CRYPTO"; do
         rm -f "$certs"/codesign*
         (cd "$certs" && codesign -d --extract-certificates "$code" 2>/dev/null)
         actual_fp="$(shasum -a 256 "$certs/codesign0" | cut -d' ' -f1)"

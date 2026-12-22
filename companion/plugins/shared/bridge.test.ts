@@ -18,6 +18,7 @@ import {
   encodeBase64Url,
   isPrivateContent,
   isStrictPrivateFrame,
+  isV4Carrier,
   parseStoredPairing,
   PROTOCOL_VERSION,
   serializeStoredPairing,
@@ -449,4 +450,41 @@ test("interop with the real Rust bridge", { timeout: 600_000 }, async (t) => {
   await next("ready");
   while (!bridge.isReady) await tick();
   assert.equal(events.filter((event) => event.event === "pairing").length, 0);
+});
+
+test("Protocol v4 carriers (dhc4:, dhc4a:, dhc4f:) pass strict validation and reportChannel accepts server channels", async () => {
+  const v4Dense = "dhc4:" + "\u3400".repeat(30);
+  const v4Ascii = "dhc4a:0123456789ABCDE";
+  const v4Attach = "dhc4f:" + "A".repeat(43);
+
+  assert.equal(isV4Carrier(v4Dense), true);
+  assert.equal(isV4Carrier(v4Ascii), true);
+  assert.equal(isV4Carrier(v4Attach), true);
+  assert.equal(isPrivateContent(v4Dense), true);
+  assert.equal(isStrictPrivateFrame(v4Dense), true);
+  assert.equal(isStrictPrivateFrame(v4Ascii), true);
+  assert.equal(isStrictPrivateFrame(v4Attach), true);
+
+  // Reject multiline / banner-prepended / invalid-charset v4 frames
+  assert.equal(isV4Carrier("hello\n" + v4Dense), false);
+  assert.equal(isStrictPrivateFrame("hello\n" + v4Dense), false);
+  assert.equal(isV4Carrier("dhc4a:bad*markdown"), false);
+  assert.equal(isV4Carrier("dhc4f:short"), false);
+
+  const { socket, bridge } = await readyBridge();
+  const guildCh = "888888888888888888";
+  bridge.reportChannel({
+    channelId: guildCh,
+    kind: "guild_text",
+    guildId: "999999999999999999",
+    isAdmin: true,
+    rateLimitPerUser: 5,
+  });
+  bridge.reportMessages(guildCh, [message("2001", v4Dense, ME), message("2002", "plain", ME)], null, false);
+  assert.equal(socket.sent.length, 2);
+  assert.equal(socket.sent[0].t, "channel");
+  assert.equal(socket.sent[0].kind, "guild_text");
+  assert.equal(socket.sent[1].t, "messages");
+  assert.deepEqual(socket.sent[1].messages.map((m: WireMessage) => m.id), ["2001"]);
+  bridge.stop();
 });

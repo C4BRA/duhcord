@@ -156,6 +156,15 @@ public final class DiscordSession: GatewayClientDelegate {
         delegate?.session(self, didChangeState: .unreachable)
     }
 
+    /// Proactively subscribes to guilds that have active Tier 3/4 private channels so background
+    /// MLS Commits, Welcomes, and KeyPackages arrive even when another server is focused.
+    public func ensureSubscribed(toGuilds guildIDs: [Snowflake]) {
+        for guildID in guildIDs where !subscribedGuilds.contains(guildID) && store.guilds[guildID] != nil {
+            subscribedGuilds.insert(guildID)
+            gateway.subscribe(toGuild: guildID)
+        }
+    }
+
     /// Switches the focused channel, loading its latest messages if they aren't cached.
     public func open(channelID: Snowflake) {
         store.focusedChannelID = channelID

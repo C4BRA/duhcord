@@ -55,11 +55,45 @@ public actor RESTClient {
         _ = try await request("DELETE", "/channels/\(channelID)/pins/\(messageID)")
     }
 
+    public struct CloudAttachmentDescriptor: Sendable {
+        public let id: Int
+        public let filename: String
+        public let fileSize: Int
+
+        public init(id: Int, filename: String, fileSize: Int) {
+            self.id = id
+            self.filename = filename
+            self.fileSize = fileSize
+        }
+    }
+
+    public struct CloudAttachmentSlot: Decodable, Sendable {
+        public let id: Int
+        public let uploadUrl: String
+        public let uploadFilename: String
+    }
+
+    public struct SentAttachmentRef: Decodable, Sendable {
+        public let id: Snowflake
+        public let filename: String
+        public let url: String
+    }
+
+    public struct SentMessageInfo: Decodable, Sendable {
+        public let id: Snowflake
+        public let attachments: [SentAttachmentRef]
+    }
+
     /// Sends a message with optional attachments and returns the created message ID when present.
     @discardableResult
     public func sendMessage(_ content: String, to channelID: Snowflake, nonce: String,
                             files: [UploadFile] = []) async throws -> Snowflake? {
-        struct Created: Decodable { let id: Snowflake }
+        try await sendMessageReturningInfo(content, to: channelID, nonce: nonce, files: files)?.id
+    }
+
+    /// Sends a message (multipart when files are present) and returns the created message ID + attachment refs.
+    public func sendMessageReturningInfo(_ content: String, to channelID: Snowflake, nonce: String,
+                                         files: [UploadFile] = []) async throws -> SentMessageInfo? {
         var body: [String: Any] = ["content": content, "nonce": nonce, "tts": false, "flags": 0]
         let response: Data
         if files.isEmpty {
@@ -73,7 +107,67 @@ public actor RESTClient {
             response = try await request("POST", "/channels/\(channelID)/messages",
                                          uploadFile: (url: multipart.fileURL, contentType: multipart.contentType))
         }
-        return (try? decoder.decode(Created.self, from: response))?.id
+        return try? decoder.decode(SentMessageInfo.self, from: response)
+    }
+
+    /// Step 1 of Discord's official cloud attachment upload flow (`POST /channels/{id}/attachments`).
+    public func allocateAttachments(in channelID: Snowflake,
+                                    files: [CloudAttachmentDescriptor]) async throws -> [CloudAttachmentSlot] {
+        struct Response: Decodable { let attachments: [CloudAttachmentSlot] }
+        let payload: [[String: Any]] = files.map {
+            [
+                "id": $0.id,
+                "filename": Multipart.sanitizeFilename($0.filename),
+                "file_size": $0.fileSize,
+            ]
+        }
+        let data = try await request("POST", "/channels/\(channelID)/attachments", body: ["files": payload])
+        return try decoder.decode(Response.self, from: data).attachments
+    }
+
+    /// Step 2: stream-PUTs an encrypted chunk file directly to Discord's signed GCS URL using `SecureSession.upload`
+    /// (Apple System roots only, strict host allowlist, ZERO Discord Authorization token).
+    public func uploadToCloudSlot(_ slot: CloudAttachmentSlot, fileURL: URL,
+                                  contentType: String = "application/octet-stream") async throws {
+        guard let url = URL(string: slot.uploadUrl),
+              url.scheme == "https",
+              url.user == nil, url.password == nil, url.port == nil,
+              SecureSession.isUploadHost(url.host) else {
+            throw RESTError.invalidResponse
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.timeoutInterval = 300
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        let (_, response) = try await SecureSession.upload.session.upload(for: req, fromFile: fileURL)
+        guard let http = response as? HTTPURLResponse else { throw RESTError.invalidResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw RESTError.http(status: http.statusCode, message: "Cloud upload failed (HTTP \(http.statusCode)).")
+        }
+    }
+
+    /// Step 3: sends the tiny JSON message referencing previously uploaded GCS filenames.
+    public func sendMessageWithCloudAttachments(
+        _ content: String,
+        to channelID: Snowflake,
+        nonce: String,
+        uploaded: [(id: Int, filename: String, uploadedFilename: String)]
+    ) async throws -> SentMessageInfo {
+        let body: [String: Any] = [
+            "content": content,
+            "nonce": nonce,
+            "tts": false,
+            "flags": 0,
+            "attachments": uploaded.map {
+                [
+                    "id": String($0.id),
+                    "filename": Multipart.sanitizeFilename($0.filename),
+                    "uploaded_filename": $0.uploadedFilename,
+                ] as [String: Any]
+            },
+        ]
+        let response = try await request("POST", "/channels/\(channelID)/messages", body: body)
+        return try decoder.decode(SentMessageInfo.self, from: response)
     }
 
     /// Edits one of our messages: new text (nil leaves it), keeping only the attachments listed (the rest are
@@ -98,6 +192,35 @@ public actor RESTClient {
         let data = try await request("POST", "/attachments/refresh-urls", body: ["attachment_urls": urls])
         let pairs = try decoder.decode(Response.self, from: data).refreshedUrls
         return Dictionary(pairs.map { ($0.original, $0.refreshed) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Batched (50 URLs/call) + 12-hour in-memory cached attachment URL refresh to avoid redundant REST traffic.
+    public func refreshAttachmentURLsCached(_ urls: [String]) async throws -> [String: String] {
+        let now = Date()
+        var resolved: [String: String] = [:]
+        var missing: [String] = []
+        var seen = Set<String>()
+        for url in urls where seen.insert(url).inserted {
+            if let hit = refreshedURLCache[url], hit.expiresAt > now {
+                resolved[url] = hit.refreshed
+            } else {
+                missing.append(url)
+            }
+        }
+        guard !missing.isEmpty else { return resolved }
+        let expiry = now.addingTimeInterval(12 * 3600)
+        for start in stride(from: 0, to: missing.count, by: 50) {
+            let batch = Array(missing[start..<min(start + 50, missing.count)])
+            let refreshed = try await refreshAttachmentURLs(batch)
+            for (orig, fresh) in refreshed {
+                refreshedURLCache[orig] = (fresh, expiry)
+                resolved[orig] = fresh
+            }
+        }
+        if refreshedURLCache.count > 2048 {
+            refreshedURLCache = refreshedURLCache.filter { $0.value.expiresAt > now }
+        }
+        return resolved
     }
 
     /// Marks a channel as read up to `messageID`.
@@ -220,6 +343,7 @@ public actor RESTClient {
     private var globalResetAt: Date?
     /// Circuit-breaker set when Discord asks for a captcha; blocks automated/batched sends until cleared or expired.
     private var captchaCooldownUntil: Date?
+    private var refreshedURLCache: [String: (refreshed: String, expiresAt: Date)] = [:]
     private struct ErrorBody: Decodable {
         let message: String?
         let captchaKey: [String]?

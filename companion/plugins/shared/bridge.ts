@@ -38,6 +38,20 @@ export interface Dm {
   me: Person;
 }
 
+export type ChannelContextKind = "dm" | "group_dm" | "guild_text" | "thread";
+
+export interface ChannelContext {
+  channelId: string;
+  kind: ChannelContextKind;
+  guildId?: string | null;
+  ownerId?: string | null;
+  parentId?: string | null;
+  isAdmin?: boolean;
+  isServerOwner?: boolean;
+  isRoleRestricted?: boolean;
+  rateLimitPerUser?: number;
+}
+
 export interface Status {
   channelId: string;
   state: State;
@@ -95,7 +109,12 @@ export const PROTOCOL_VERSION = 3;
 export const DEFAULT_PORTS = [47823, 47824, 47825, 47826, 47827];
 const NOTICE = "-# encrypted messaging by C4BRA/duhcord 🤫";
 const PREFIX = "dhc3:";
+const V4_PREFIX_DENSE = "dhc4:";
+const V4_PREFIX_ASCII85 = "dhc4a:";
+const V4_PREFIX_ATTACH = "dhc4f:";
 const DENSE_TEXT = /^[\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uC03F]+[\uC040-\uC0BF]?$/;
+const ASCII85_SAFE = /^[0-9A-Za-z!"#$%&'()+,\-./;=?@\[\]^{}]+$/;
+const B64URL_SHA256 = /^[A-Za-z0-9_-]{43}$/;
 const MIN_DENSE_SCALARS = 22; // smallest valid v3 frame is a 40-byte handshake = 22 DenseText scalars
 const SNOWFLAKE = /^\d{1,20}$/;
 const OPEN = 1;
@@ -193,8 +212,28 @@ export function serializeStoredPairing(pairing: StoredPairing): string {
   return JSON.stringify({ token: pairing.token, companionKey: pairing.companionKey });
 }
 
-/** True when Duhcord would read this content as a private frame (spec/PROTOCOL.md §1). */
+/** True when content is a valid Protocol v4 carrier (`dhc4:`, `dhc4a:`, `dhc4f:`). */
+export function isV4Carrier(content: unknown): content is string {
+  if (typeof content !== "string" || content.length > 2000 || content.includes("\r") || content.includes("\n")) {
+    return false;
+  }
+  if (content.startsWith(V4_PREFIX_DENSE)) {
+    const body = content.slice(V4_PREFIX_DENSE.length);
+    return body.length > 0 && DENSE_TEXT.test(body);
+  }
+  if (content.startsWith(V4_PREFIX_ASCII85)) {
+    const body = content.slice(V4_PREFIX_ASCII85.length);
+    return body.length >= 2 && body.length % 5 !== 1 && ASCII85_SAFE.test(body);
+  }
+  if (content.startsWith(V4_PREFIX_ATTACH)) {
+    return B64URL_SHA256.test(content.slice(V4_PREFIX_ATTACH.length));
+  }
+  return false;
+}
+
+/** True when Duhcord would read this content as a private frame (v4 or v3). */
 export function isPrivateContent(content: unknown): content is string {
+  if (isV4Carrier(content)) return true;
   if (typeof content !== "string" || content.length > 2000 || content.includes("\r")) return false;
   const lastLine = content.slice(content.lastIndexOf("\n") + 1);
   if (!lastLine.startsWith(PREFIX)) return false;
@@ -202,8 +241,9 @@ export function isPrivateContent(content: unknown): content is string {
   return payload.length > 0 && DENSE_TEXT.test(payload);
 }
 
-/** Strict outbound guard for send/edit: allows only exact NOTICE+\ndhc3:<DenseText> or dhc3:<DenseText>. */
+/** Strict outbound guard for send/edit: allows canonical v4 frames or exact v3 NOTICE+\ndhc3: / dhc3: frames. */
 export function isStrictPrivateFrame(content: unknown): content is string {
+  if (isV4Carrier(content)) return true;
   if (typeof content !== "string" || content.length > 2000 || content.includes("\r")) return false;
   const withNotice = `${NOTICE}\n${PREFIX}`;
   let payload: string;
@@ -241,6 +281,7 @@ export class DuhcordBridge {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly statuses = new Map<string, Status>();
   private readonly dms = new Map<string, Dm>();
+  private readonly channels = new Map<string, ChannelContext>();
 
   private readonly adapter: Adapter;
 
@@ -281,6 +322,7 @@ export class DuhcordBridge {
     this.awaitingPairing = false;
     this.statuses.clear();
     this.dms.clear();
+    this.channels.clear();
     const socket = this.socket;
     this.socket = null;
     if (socket) {
@@ -314,21 +356,41 @@ export class DuhcordBridge {
     });
   }
 
+  /** Reports a generalized channel context (DM, Group DM, Server Channel, Thread) for Protocol v4 Tiers 1-4. */
+  reportChannel(ctx: ChannelContext): void {
+    if (!isSnowflake(ctx.channelId)) return;
+    this.channels.set(ctx.channelId, ctx);
+    this.send({
+      t: "channel",
+      channelId: ctx.channelId,
+      kind: ctx.kind,
+      guildId: ctx.guildId ?? null,
+      ownerId: ctx.ownerId ?? null,
+      parentId: ctx.parentId ?? null,
+      isAdmin: Boolean(ctx.isAdmin),
+      isServerOwner: Boolean(ctx.isServerOwner),
+      isRoleRestricted: Boolean(ctx.isRoleRestricted),
+      rateLimitPerUser: ctx.rateLimitPerUser ?? 0,
+    });
+  }
+
   reportMessages(channelId: string, messages: WireMessage[], before: string | null, exhausted: boolean): void {
-    if (!this.dms.has(channelId)) return;
+    if (!this.dms.has(channelId) && !this.channels.has(channelId)) return;
     const relevant = onlyPrivate(messages).sort((a, b) => compareSnowflakes(a.id, b.id));
     if (relevant.length === 0 && before === null && !exhausted) return;
     this.send({ t: "messages", channelId, messages: relevant, before, exhausted });
   }
 
   reportDeleted(channelId: string, ids: string[]): void {
-    if (!this.dms.has(channelId) || ids.length === 0) return;
+    if ((!this.dms.has(channelId) && !this.channels.has(channelId)) || ids.length === 0) return;
     this.send({ t: "deleted", channelId, ids: ids.filter(isSnowflake) });
   }
 
   /** The user clicked the plugin's Private button: the companion brings that chat forward. */
   open(channelId: string): void {
-    if (isSnowflake(channelId) && this.dms.has(channelId)) this.send({ t: "open", channelId });
+    if (isSnowflake(channelId) && (this.dms.has(channelId) || this.channels.has(channelId))) {
+      this.send({ t: "open", channelId });
+    }
   }
 
   private send(frame: Record<string, unknown>): boolean {

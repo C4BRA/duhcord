@@ -1,0 +1,22 @@
+[package]
+name = "duhcord-crypto-v4"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+duhcord-mls-pq = { path = "../mls-pq-provider" }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+mls-rs = { version = "0.58", default-features = false, features = ["std", "private_message", "out_of_order", "prior_epoch", "by_ref_proposal", "custom_proposal", "tree_index", "fast_serialize", "last_resort_key_package_ext", "self_remove_proposal"] }
+mls-rs-core = { version = "0.27", features = ["post-quantum", "last_resort_key_package_ext", "self_remove_proposal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+zeroize = { version = "1.8", features = ["zeroize_derive"] }

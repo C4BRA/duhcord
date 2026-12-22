@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 
+use base64::Engine as _;
 use duhcord_companion_bridge::BridgeConfig;
 use duhcord_companion_service::{
     AccountSummary, ChatDto, ChatSummary, OutdatedPlugin, OwnDeviceDto, PairingDto, PairingRequest,
@@ -275,6 +276,232 @@ fn open_chat(app: AppHandle, user_id: String, channel_id: String) -> CommandResu
     open_chat_window(&app, &user_id, &channel_id).map_err(err)
 }
 
+// ---- Protocol v4 (MLS + Hybrid PQ X-Wing, Tiers 1-4) commands ----------------------------------
+
+#[tauri::command]
+fn v4_identity(
+    state: State<'_, AppState>,
+    user_id: String,
+) -> CommandResult<duhcord_crypto_v4::IdentityInfo> {
+    state.service.v4().identity_info(id(&user_id)?)
+}
+
+#[tauri::command]
+fn v4_group_summary(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+) -> CommandResult<duhcord_crypto_v4::GroupSummary> {
+    state
+        .service
+        .v4()
+        .group_summary(id(&user_id)?, id(&channel_id)?)
+}
+
+#[tauri::command]
+fn v4_post_key_package(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+    carrier: u8,
+) -> CommandResult<()> {
+    let uid = id(&user_id)?;
+    let ch = id(&channel_id)?;
+    let kp = state.service.v4().create_key_package(uid, carrier)?;
+    state
+        .service
+        .v4_send_carrier(uid, ch, kp.content)
+        .map_err(err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn v4_enable_managed(
+    state: State<'_, AppState>,
+    user_id: String,
+    tier: u8,
+    channel_id: String,
+    guild_id: Option<String>,
+    is_role_restricted: bool,
+    private_mode: u8,
+    carrier: u8,
+) -> CommandResult<String> {
+    let uid = id(&user_id)?;
+    let ch = id(&channel_id)?;
+    let gid = match guild_id {
+        Some(g) => id(&g)?,
+        None => 0,
+    };
+    let (cp, sn) = state.service.v4().create_managed_group(
+        uid,
+        tier,
+        ch,
+        gid,
+        is_role_restricted,
+        private_mode,
+        carrier,
+    )?;
+    state
+        .service
+        .v4_send_carrier(uid, ch, cp.content)
+        .map_err(err)?;
+    Ok(sn)
+}
+
+#[tauri::command]
+fn v4_enable_guild_root(
+    state: State<'_, AppState>,
+    user_id: String,
+    guild_id: String,
+    anchor_channel_id: String,
+    guild_owner_id: String,
+    carrier: u8,
+) -> CommandResult<String> {
+    let uid = id(&user_id)?;
+    let gid = id(&guild_id)?;
+    let anchor = id(&anchor_channel_id)?;
+    let owner = id(&guild_owner_id)?;
+    let (cp, sn) = state
+        .service
+        .v4()
+        .create_guild_root(uid, gid, anchor, owner, carrier)?;
+    state
+        .service
+        .v4_send_carrier(uid, anchor, cp.content)
+        .map_err(err)?;
+    Ok(sn)
+}
+
+#[tauri::command]
+fn v4_admit_members(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+    key_packages_b64: Vec<String>,
+) -> CommandResult<String> {
+    let uid = id(&user_id)?;
+    let ch = id(&channel_id)?;
+    let mut_out = state
+        .service
+        .v4()
+        .admit_members(uid, ch, &key_packages_b64)?;
+    state
+        .service
+        .v4_send_carrier(uid, ch, mut_out.commit.content)
+        .map_err(err)?;
+    if let Some(welcome) = mut_out.welcome {
+        state
+            .service
+            .v4_send_carrier(uid, ch, welcome.content)
+            .map_err(err)?;
+    }
+    Ok(mut_out.safety_number)
+}
+
+#[tauri::command]
+fn v4_remove_member(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+    target_user_id: String,
+    target_device_id_hex: Option<String>,
+) -> CommandResult<String> {
+    let uid = id(&user_id)?;
+    let ch = id(&channel_id)?;
+    let target = id(&target_user_id)?;
+    let mut_out =
+        state
+            .service
+            .v4()
+            .remove_member(uid, ch, target, target_device_id_hex.as_deref())?;
+    state
+        .service
+        .v4_send_carrier(uid, ch, mut_out.commit.content)
+        .map_err(err)?;
+    Ok(mut_out.safety_number)
+}
+
+#[tauri::command]
+fn v4_update_policy(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+    private_mode: Option<u8>,
+    carrier: Option<u8>,
+    promote_admin_user_ids: Vec<String>,
+    demote_admin_user_ids: Vec<String>,
+) -> CommandResult<String> {
+    let uid = id(&user_id)?;
+    let ch = id(&channel_id)?;
+    let promote: Vec<u64> = promote_admin_user_ids
+        .iter()
+        .map(|s| id(s))
+        .collect::<CommandResult<_>>()?;
+    let demote: Vec<u64> = demote_admin_user_ids
+        .iter()
+        .map(|s| id(s))
+        .collect::<CommandResult<_>>()?;
+    let mut_out =
+        state
+            .service
+            .v4()
+            .update_policy(uid, ch, private_mode, carrier, &promote, &demote)?;
+    state
+        .service
+        .v4_send_carrier(uid, ch, mut_out.commit.content)
+        .map_err(err)?;
+    Ok(mut_out.safety_number)
+}
+
+#[tauri::command]
+fn v4_send_text(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+    text: String,
+) -> CommandResult<()> {
+    let uid = id(&user_id)?;
+    let ch = id(&channel_id)?;
+    let (carrier, pcs_commit) = state.service.v4().encrypt_text(uid, ch, &text)?;
+    state
+        .service
+        .v4_send_carrier(uid, ch, carrier.content)
+        .map_err(err)?;
+    if let Some(pcs) = pcs_commit {
+        let _ = state.service.v4_send_carrier(uid, ch, pcs.content);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn v4_cached_messages(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+) -> CommandResult<Vec<duhcord_crypto_v4::StoredMessage>> {
+    state
+        .service
+        .v4()
+        .cached_messages(id(&user_id)?, id(&channel_id)?)
+}
+
+#[tauri::command]
+fn v4_audit_admins(
+    state: State<'_, AppState>,
+    user_id: String,
+    channel_id: String,
+    discord_admin_user_ids: Vec<String>,
+) -> CommandResult<duhcord_crypto_v4::AdminAuditResult> {
+    let admins: Vec<u64> = discord_admin_user_ids
+        .iter()
+        .map(|s| id(s))
+        .collect::<CommandResult<_>>()?;
+    state
+        .service
+        .v4()
+        .audit_discord_admins(id(&user_id)?, id(&channel_id)?, &admins)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Installed {
@@ -436,6 +663,15 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 fn main() {
     let start_hidden = std::env::args().any(|arg| arg == "--hidden");
     let app = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("duhcord-reel", |ctx, request, responder| {
+            // Byte-range encrypted Reel v2 video stream (`duhcord-reel://chunk/<uid>/<ch>/<msg>/<idx>?url=<cdn>`).
+            let service = ctx.app_handle().state::<AppState>().service.clone();
+            let uri = request.uri().to_string();
+            tauri::async_runtime::spawn(async move {
+                let response = handle_reel_scheme_request(&service, &uri).await;
+                responder.respond(response);
+            });
+        })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app)
         }))
@@ -495,6 +731,17 @@ fn main() {
             fetch_image,
             open_chat,
             install_plugin,
+            v4_identity,
+            v4_group_summary,
+            v4_post_key_package,
+            v4_enable_managed,
+            v4_enable_guild_root,
+            v4_admit_members,
+            v4_remove_member,
+            v4_update_policy,
+            v4_send_text,
+            v4_cached_messages,
+            v4_audit_admins,
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Duhcord Companion");
@@ -507,6 +754,59 @@ fn main() {
             api.prevent_exit();
         }
     });
+}
+
+async fn handle_reel_scheme_request(
+    service: &Service,
+    uri: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    let bad = |code: u16, msg: &str| {
+        tauri::http::Response::builder()
+            .status(code)
+            .body(msg.as_bytes().to_vec())
+            .unwrap()
+    };
+    let Some(rest) = uri.strip_prefix("duhcord-reel://chunk/") else {
+        return bad(400, "bad reel URI");
+    };
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some(parts) => parts,
+        None => return bad(400, "missing chunk URL"),
+    };
+    let segs: Vec<&str> = path_part.split('/').collect();
+    if segs.len() != 4 {
+        return bad(400, "expected /<uid>/<ch>/<msg>/<idx>");
+    }
+    let (Ok(uid), Ok(ch), Ok(msg), Ok(idx)) = (
+        segs[0].parse::<u64>(),
+        segs[1].parse::<u64>(),
+        segs[2].parse::<u64>(),
+        segs[3].parse::<usize>(),
+    ) else {
+        return bad(400, "invalid reel numeric IDs");
+    };
+    let Some(encoded_url) = query_part.strip_prefix("url=") else {
+        return bad(400, "missing url query parameter");
+    };
+    let Ok(decoded_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_url)
+    else {
+        return bad(400, "invalid base64url chunk URL");
+    };
+    let Ok(chunk_url) = String::from_utf8(decoded_bytes) else {
+        return bad(400, "invalid UTF-8 chunk URL");
+    };
+    match service
+        .fetch_reel_v2_chunk(uid, ch, msg, idx, &chunk_url)
+        .await
+    {
+        Ok(plain) => tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", "video/mp4")
+            .header("Accept-Ranges", "bytes")
+            .body(plain.to_vec())
+            .unwrap(),
+        Err(_) => bad(403, "reel chunk verification failed"),
+    }
 }
 
 #[cfg(test)]

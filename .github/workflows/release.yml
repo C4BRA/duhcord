@@ -37,6 +37,10 @@ jobs:
       # repository (including the companion's, which run npm and cargo packages) can write cache entries.
       - name: Build libdave
         run: scripts/build-libdave.sh
+      - name: Test and build crypto-core (MLS + Hybrid PQ)
+        run: |
+          (cd crypto-core && (rustup show active-toolchain || rustup toolchain install) && cargo test --workspace --locked)
+          scripts/build-crypto-core.sh release
       - name: Test
         run: swift test
       - name: Build and verify unsigned app

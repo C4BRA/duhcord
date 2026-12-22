@@ -8,6 +8,7 @@ description = "Headless core of the Duhcord Private Companion: routes bridge tra
 duhcord-companion-bridge = { path = "../bridge" }
 duhcord-companion-engine = { path = "../engine" }
 duhcord-companion-store = { path = "../store" }
+duhcord-crypto-v4 = { path = "../../../crypto-core/crates/engine" }
 duhcord-private-protocol = { path = "../protocol" }
 base64 = "=0.22.1"
 getrandom = "=0.3.4"

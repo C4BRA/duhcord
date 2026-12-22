@@ -9,6 +9,17 @@ public enum GatewayEvent: Sendable {
     case channelCreate(Channel)
     case channelUpdate(Channel)
     case channelDelete(Channel)
+    case channelRecipientAdd(ChannelRecipientEvent)
+    case channelRecipientRemove(ChannelRecipientEvent)
+    case channelPinsUpdate(ChannelPinsUpdateEvent)
+    case threadCreate(Channel)
+    case threadUpdate(Channel)
+    case threadDelete(ThreadDeleteEvent)
+    case threadListSync(ThreadListSyncEvent)
+    case guildMemberUpdate(GuildMemberUpdateEvent)
+    case guildRoleCreate(GuildRoleEvent)
+    case guildRoleUpdate(GuildRoleEvent)
+    case guildRoleDelete(GuildRoleDeleteEvent)
     case messageCreate(Message)
     case messageUpdate(MessageUpdate)
     case messageDelete(MessageDelete)
@@ -351,6 +362,17 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "MESSAGE_ACK": event = d(MessageAck.self).map { .messageAck($0) }
             case "TYPING_START": event = d(TypingStart.self).map { .typingStart($0) }
             case "CHANNEL_UNREAD_UPDATE": event = d(ChannelUnreadUpdate.self).map { .channelUnreadUpdate($0) }
+            case "CHANNEL_RECIPIENT_ADD": event = d(ChannelRecipientEvent.self).map { .channelRecipientAdd($0) }
+            case "CHANNEL_RECIPIENT_REMOVE": event = d(ChannelRecipientEvent.self).map { .channelRecipientRemove($0) }
+            case "CHANNEL_PINS_UPDATE": event = d(ChannelPinsUpdateEvent.self).map { .channelPinsUpdate($0) }
+            case "THREAD_CREATE": event = d(Channel.self).map { .threadCreate($0) }
+            case "THREAD_UPDATE": event = d(Channel.self).map { .threadUpdate($0) }
+            case "THREAD_DELETE": event = d(ThreadDeleteEvent.self).map { .threadDelete($0) }
+            case "THREAD_LIST_SYNC": event = d(ThreadListSyncEvent.self).map { .threadListSync($0) }
+            case "GUILD_MEMBER_UPDATE": event = d(GuildMemberUpdateEvent.self).map { .guildMemberUpdate($0) }
+            case "GUILD_ROLE_CREATE": event = d(GuildRoleEvent.self).map { .guildRoleCreate($0) }
+            case "GUILD_ROLE_UPDATE": event = d(GuildRoleEvent.self).map { .guildRoleUpdate($0) }
+            case "GUILD_ROLE_DELETE": event = d(GuildRoleDeleteEvent.self).map { .guildRoleDelete($0) }
             case "VOICE_STATE_UPDATE": event = d(VoiceState.self).map { .voiceStateUpdate($0) }
             case "VOICE_SERVER_UPDATE": event = d(VoiceServerUpdate.self).map { .voiceServerUpdate($0) }
             case "GUILD_MEMBERS_CHUNK": event = d(GuildMembersChunk.self).map { .guildMembersChunk($0) }

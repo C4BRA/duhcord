@@ -20,21 +20,29 @@ public enum VideoEncode {
         public var longest: Double { max(width, height) }
     }
 
-    /// 128 kbps while the file can afford it, then 96, then the floor. Silent clips spend nothing here.
+    /// 128 kbps while the file can afford it, then 96, then 64 mono, then 32 mono floor. Silent clips spend nothing here.
     public static func audioBitrate(budget: Double, hasAudio: Bool) -> Double {
         guard hasAudio else { return 0 }
         if budget > 1_500_000 { return 128_000 }
         if budget > 600_000 { return 96_000 }
+        if budget > 300_000 { return 64_000 }
         return minAudioBitrate
     }
 
-    /// Never larger than the source, and never faster than it (unknown frame rate counts as 30).
+    /// True mono AAC at or below 64 kbps prevents stereo bit-starvation artifacts.
+    public static func audioChannels(for bitrate: Double) -> Int {
+        bitrate <= 64_000 ? 1 : 2
+    }
+
+    /// Never larger than the source, and preserves smooth VFR up to 60 fps when bitrate permits (unknown counts as 30).
     public static func picture(width: Double, height: Double, videoBitrate: Double, sourceFPS: Double, hevc: Bool) -> Picture {
-        // HEVC needs about 70% of H.264's bitrate for the same picture.
-        let effective = hevc ? videoBitrate / 0.7 : videoBitrate
-        let source = sourceFPS > 0 ? Int(min(30, max(1, sourceFPS.rounded()))) : 30
+        // HEVC needs about 65% of H.264's bitrate for equivalent visual quality.
+        let effective = hevc ? videoBitrate / 0.65 : videoBitrate
+        let maxFPS: Double = effective >= 4_000_000 ? 60 : 30
+        let source = sourceFPS > 0 ? Int(min(maxFPS, max(1, sourceFPS.rounded()))) : 30
         var rates: [Int] = []
-        for rate in [30, 24, 15] {
+        let candidates = source > 30 ? [60, 30, 24, 15] : [30, 24, 15]
+        for rate in candidates {
             let capped = min(source, rate)
             if capped >= 1, !rates.contains(capped) { rates.append(capped) }
         }

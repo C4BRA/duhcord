@@ -88,6 +88,14 @@ public enum MediaRequest {
         return true
     }
 
+    /// Validated HTTPS `URLRequest` for a Discord CDN encrypted attachment (`dhc4f:` or Reel v2 chunk).
+    public static func attachment(_ urlString: String) -> URLRequest? {
+        guard let url = URL(string: urlString), isAllowedAttachmentURL(url) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 120
+        return req
+    }
+
     /// Video streams: the image proxies plus Discord's file CDN (some uploads are only served from there),
     /// over https only. Never a third-party host, and never with the token.
     public static func isAllowedVideoURL(_ url: URL) -> Bool {

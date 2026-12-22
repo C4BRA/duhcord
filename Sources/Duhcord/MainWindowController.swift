@@ -23,8 +23,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let ownStatus: OwnStatus
     private var accountPopover: NSPopover?
     let privateChat: PrivateChatController
+    let privateV4: PrivateV4Controller
+    let uploadManager: UploadManager
+    private var governancePopover: NSPopover?
     /// Standard / Private, for the DM on screen.
     private var privateModeItem: NSToolbarItemGroup?
+    private var privateSecurityItem: NSToolbarItem?
     /// The toolbar's search field: finds messages in the conversation on screen (⌘F).
     private let searchItem = NSSearchToolbarItem(itemIdentifier: .search)
     private let connectionLock = ConnectionLock()
@@ -57,6 +61,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         profiles = ProfileController(session: session)
         ownStatus = OwnStatus(session: session)
         privateChat = PrivateChatController(session: session)
+        privateV4 = PrivateV4Controller(session: session)
+        uploadManager = UploadManager(rest: session.rest, premiumTypeProvider: { [weak session] in
+            session?.store.premiumType
+        })
 
         let split = NSSplitViewController()
         let sidebar = NSSplitViewItem(sidebarWithViewController: guildList)
@@ -116,13 +124,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             return self.privateChat.mode(for: dm.id) != .standard
         }
         messages.privateChat = privateChat
+        messages.privateV4 = privateV4
+        messages.uploadManager = uploadManager
         PrivateImageLoader.shared.refreshURL = { [rest = session.rest] url in
-            try? await rest.refreshAttachmentURLs([url])[url]
+            try? await rest.refreshAttachmentURLsCached([url])[url]
         }
         privateChat.onChange = { [weak self] channelID in
             guard let self else { return }
             if channelID == nil || channelID == self.session.store.focusedChannelID { self.messages.privateChanged() }
             self.refreshPrivateModeItem()
+        }
+        privateV4.onChange = { [weak self] channelID in
+            guard let self else { return }
+            if channelID == nil || channelID == self.session.store.focusedChannelID {
+                self.messages.privateChanged()
+                if let vc = self.governancePopover?.contentViewController as? PrivateGovernanceViewController {
+                    vc.rebuild()
+                }
+            }
+            self.refreshPrivateModeItem()
+        }
+        uploadManager.onUpdate = { [weak self] _, _ in
+            guard let self else { return }
+            if let vc = self.governancePopover?.contentViewController as? PrivateGovernanceViewController {
+                vc.rebuild()
+            }
         }
         profiles.onOpenGuild = { [weak self] guildID in
             self?.select(place: .guild(guildID))
@@ -149,9 +175,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         voice.onProblem = { [weak self] title, detail in self?.showVoiceProblem(title: title, detail: detail) }
         session.store.onChange = { [weak self] change in self?.handle(change) }
-        session.store.onRawMessage = { [weak self] message in self?.privateChat.ingest(message) }
+        session.store.onRawMessage = { [weak self] message in
+            self?.privateChat.ingest(message)
+            self?.privateV4.ingest(message)
+        }
         session.store.onMessagesDeleted = { [weak self] channelID, ids in
             self?.privateChat.handleDeleted(channelID: channelID, ids: ids)
+            self?.privateV4.handleDeleted(channelID: channelID, ids: ids)
+        }
+        session.store.onChannelRecipientsChanged = { [weak self] channelID, userID, added in
+            if !added { self?.privateV4.handleGroupDMRecipientRemoved(channelID: channelID, removedUserID: userID) }
+        }
+        session.store.onRolesOrMemberUpdated = { [weak self] guildID in
+            self?.privateV4.handleRolesUpdated(guildID: guildID)
+        }
+        session.store.onPinsUpdated = { [weak self] channelID in
+            self?.privateV4.bootstrapFromPins(in: channelID)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(updateDockBadge), name: Settings.didChange, object: nil)
         refreshAccount()
@@ -161,6 +200,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     required init?(coder: NSCoder) { fatalError("not used") }
 
     func reload() {
+        privateV4.unlockIfNeeded()
         guildList.reload()
         select(place: place)
         updateDockBadge()
@@ -214,6 +254,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         PrivateImagePreview.closeAll()
         PrivateImageLoader.shared.reset()
         privateChat.clearOpened()
+        privateV4.lock()
+        governancePopover?.close()
         // Without the main connection Discord drops the call anyway; don't leave it half-running.
         voice.leave()
         connectionLock.show(over: window, title: title, detail: detail, onRetry: retry)
@@ -236,6 +278,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         PrivateImagePreview.closeAll()
         PrivateImageLoader.shared.reset()
         privateChat.clearOpened()
+        privateV4.lock()
+        governancePopover?.close()
         MediaView.resetRevealed()
         close()
     }
@@ -418,6 +462,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         messages.show(channelID: channelID)
         session.open(channelID: channelID)
         privateChat.scan(channelID: channelID)
+        privateV4.scan(channelID: channelID)
         refreshPrivateModeItem()
         updateTitle()
     }
@@ -512,6 +557,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         messages.filterText = ""
     }
 
+    @objc func showPrivateGovernance(_ sender: Any?) {
+        guard let channelID = session.store.focusedChannelID, let contentView = window?.contentView else { return }
+        if governancePopover?.isShown == true {
+            governancePopover?.close()
+            return
+        }
+        privateV4.unlockIfNeeded()
+        privateV4.refreshSummary(for: channelID)
+        let vc = PrivateGovernanceViewController(
+            channelID: channelID,
+            store: session.store,
+            controller: privateV4,
+            uploadManager: uploadManager
+        )
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        governancePopover = pop
+        let anchor = NSRect(x: contentView.bounds.maxX - 180, y: contentView.bounds.maxY - 8, width: 1, height: 1)
+        pop.show(relativeTo: anchor, of: contentView, preferredEdge: .minY)
+    }
+
     @objc func selectPreviousChannel(_ sender: Any?) { step(by: -1) }
     @objc func selectNextChannel(_ sender: Any?) { step(by: 1) }
 
@@ -590,7 +657,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func leaveVoice(_ sender: Any?) { voice.leave() }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .privateMode, .jumpTo, .search]
+        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .privateSecurity, .privateMode, .jumpTo, .search]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -623,6 +690,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         item.target = self
         item.isBordered = true
         switch id {
+        case .privateSecurity:
+            item.label = "Private Security"
+            item.toolTip = "Private Mode (MLS + Post-Quantum X-Wing), Roster & Governance"
+            item.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "Private Security")
+            item.action = #selector(showPrivateGovernance(_:))
+            privateSecurityItem = item
         case .jumpTo:
             item.label = "Jump To"
             item.toolTip = "Jump to a channel or person (⌘K)"
@@ -653,6 +726,7 @@ extension NSToolbarItem.Identifier {
     static let jumpTo = Self("jumpTo")
     static let search = Self("search")
     static let privateMode = Self("privateMode")
+    static let privateSecurity = Self("privateSecurity")
     static let update = Self("update")
     static let voiceMute = Self("voiceMute")
     static let voiceDeafen = Self("voiceDeafen")

@@ -33,6 +33,10 @@ jobs:
           key: libdave-${{ runner.os }}-${{ hashFiles('scripts/build-libdave.sh', 'Sources/CDave/include/dave.h') }}
       - name: Build libdave
         run: scripts/build-libdave.sh
+      - name: Test and build crypto-core (MLS + Hybrid PQ)
+        run: |
+          (cd crypto-core && (rustup show active-toolchain || rustup toolchain install) && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked)
+          scripts/build-crypto-core.sh release
       - name: Build
         run: swift build
       - name: Test

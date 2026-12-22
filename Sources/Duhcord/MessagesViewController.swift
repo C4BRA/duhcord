@@ -62,19 +62,28 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     }
     /// Private messaging (encrypted DMs). Set by the window controller.
     var privateChat: PrivateChatController?
+    /// Protocol v4 MLS + Hybrid PQ controller across all 4 tiers (DM, Group DM, Channel/Thread, Private Server).
+    var privateV4: PrivateV4Controller?
+    /// Session-scoped Reel v2 encrypted video uploader (immune to channel switching).
+    var uploadManager: UploadManager?
     /// Under the toolbar in a DM: the private chat's state (waiting, not verified, a request) and what to do.
     private let privateBar = BannerView()
     private var scrollToTop: NSLayoutConstraint!
     private var scrollToBar: NSLayoutConstraint!
 
     private var isPrivate: Bool {
-        guard let channelID, let privateChat else { return false }
-        return privateChat.mode(for: channelID) == .private
+        guard let channelID else { return false }
+        if privateV4?.isChannelPrivate(channelID) == true { return true }
+        return privateChat?.mode(for: channelID) == .private
     }
 
-    /// Images can be attached in any channel; in Private, once the other person's key is here (they're encrypted).
+    /// Images can be attached in any channel; in Private, once the encryption group/key is active.
     var canAttachImages: Bool {
         guard let channelID, store.channel(channelID) != nil, !isUploading else { return false }
+        if privateV4?.vaultLocked == true { return false }
+        if privateV4?.isChannelPrivate(channelID) == true {
+            return privateV4?.canSendEncrypted(in: channelID) == true
+        }
         if privateChat?.mode(for: channelID) == .locked { return false }
         if isPrivate, case .ready = privateChat?.status(for: channelID) { return true }
         return !isPrivate
@@ -300,7 +309,18 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     /// In Private, it says so, and waits for the other person's key.
     private func refreshInput() {
         if let channelID, let channel = store.channel(channelID) {
-            if privateChat?.mode(for: channelID) == .locked {
+            let slowSuffix = (channel.rateLimitPerUser ?? 0) > 0 ? " · Slowmode \(channel.rateLimitPerUser!)s" : ""
+            if privateV4?.vaultLocked == true && privateV4?.mustBlockPlaintext(in: channelID) == true {
+                input.placeholder = "Encrypted vault locked — plaintext blocked"
+                input.isEnabled = false
+            } else if privateV4?.isChannelPrivate(channelID) == true {
+                let ready = privateV4?.canSendEncrypted(in: channelID) == true
+                let namePrefix = channel.isPrivate ? "@" : "#"
+                input.placeholder = ready
+                    ? "Private (PQ-MLS) \(namePrefix)\(channel.displayName)\(slowSuffix)"
+                    : "Private mode required — open Private Security to join\(slowSuffix)"
+                input.isEnabled = ready && !isUploading
+            } else if privateChat?.mode(for: channelID) == .locked {
                 input.placeholder = "Private messaging keys unavailable"
                 input.isEnabled = false
             } else if isPrivate {
@@ -309,7 +329,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 input.placeholder = ready ? "Private message to @\(channel.displayName)" : "Waiting for @\(channel.displayName)…"
                 input.isEnabled = ready && !isUploading
             } else {
-                var placeholder = channel.isPrivate ? "Message @\(channel.displayName)" : "Message #\(channel.displayName)"
+                var placeholder = (channel.isPrivate ? "Message @\(channel.displayName)" : "Message #\(channel.displayName)") + slowSuffix
                 if case .ready = privateChat?.status(for: channelID) { placeholder += " (not encrypted)" }
                 input.placeholder = placeholder
                 input.isEnabled = !isUploading
@@ -680,6 +700,57 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 return
             }
         }
+        // Protocol v4 (Tiers 1–4 MLS + Hybrid PQ + Reel v2) send path
+        if let privateV4, privateV4.isChannelPrivate(channelID) || privateV4.mustBlockPlaintext(in: channelID) {
+            guard privateV4.canSendEncrypted(in: channelID) else {
+                showSendError(
+                    "Private mode required",
+                    detail: "Open Private Security in the toolbar to join or initialize encryption before sending."
+                )
+                return
+            }
+            if let video = images.first(where: { $0.sourceURL != nil }), let url = video.sourceURL {
+                guard images.count == 1, let uploadManager else {
+                    showSendError("Private video not sent", detail: "Send one video at a time in Private mode.")
+                    return
+                }
+                let ch = store.channel(channelID)
+                let (groupCh, threadNum) = privateV4.effectiveGroupChannelID(for: channelID)
+                let summary = privateV4.summary(for: channelID)
+                _ = uploadManager.startReelUpload(
+                    sourceURL: url,
+                    caption: text,
+                    channelID: groupCh,
+                    guildID: ch?.guildId,
+                    threadID: threadNum == 0 ? nil : String(threadNum),
+                    isRoleRestricted: store.isRoleRestrictedChannel(channelID),
+                    slowmodeSeconds: ch?.rateLimitPerUser ?? 0,
+                    allRecipientsSupportHEVC: summary?.allSupportHEVC ?? false
+                )
+                input.text = ""
+                attached = []
+                refreshInput()
+                refreshTray()
+                return
+            }
+            guard !text.isEmpty else { return }
+            input.text = ""
+            uploading.insert(key)
+            refreshInput()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.uploading.remove(key)
+                    self.refreshInput()
+                }
+                do {
+                    try await privateV4.encryptAndSendText(text, in: channelID, hasQuotedReply: false)
+                } catch {
+                    self.reportUnsent(text, images: [], to: key, error: error)
+                }
+            }
+            return
+        }
         if key.isPrivate, images.contains(where: { $0.sourceURL != nil }) {
             guard images.count == 1, let url = images[0].sourceURL, #available(macOS 14, *) else {
                 showSendError("Private message not sent", detail: "A video that has to be split is sent on its own.")
@@ -999,9 +1070,29 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         return "No private messages in the last \(count) messages"
     }
 
-    /// A message as shown: private messages decrypted in the Private view and folded to one line elsewhere,
-    /// handshakes as a short note. Everything else unchanged.
+    /// A message as shown: private messages (v4 MLS + PQ across all 4 tiers, or legacy v3 DMs) decrypted
+    /// and handshakes/control frames summarized cleanly. Everything else unchanged.
     private func displayed(_ message: Message) -> Message {
+        if PrivateV4Controller.isV4Carrier(message.content) {
+            var shown = message
+            shown.attachments = []
+            if let stored = privateV4?.decryptedMessage(id: message.id, in: message.channelId) {
+                let warnPrefix = stored.warnings.isEmpty
+                    ? ""
+                    : stored.warnings.map { "⚠️ *\($0)*" }.joined(separator: "\n") + "\n"
+                if let reel = privateV4?.decodedReels[message.id] {
+                    let codecName = reel.isHEVC ? "HEVC" : "H.264"
+                    let secs = max(1, Int((Double(reel.durationMS) / 1000.0).rounded()))
+                    let caption = reel.caption.isEmpty ? "" : "\n\(reel.caption)"
+                    shown.content = "\(warnPrefix)🎬 **Encrypted Video (Reel v2 · \(codecName), \(reel.width)×\(reel.height), \(secs)s, \(reel.chunks.count) chunk\(reel.chunks.count == 1 ? "" : "s"))**\(caption)"
+                } else {
+                    shown.content = warnPrefix + (stored.textBody ?? "🔒 *Encrypted v4 payload*")
+                }
+            } else {
+                shown.content = "🔒 *Encrypted Private v4 frame (MLS + PQ)*"
+            }
+            return shown
+        }
         guard privateChat?.peer(in: message.channelId) != nil else { return message }
         var shown = message
         // A reply quoting a private message shows it like the message itself, not as the encrypted block.

@@ -8,6 +8,9 @@
 //! Plaintext only ever leaves this crate through that UI API, inside the companion's own process.
 //! Everything sent to the bridge is checked by the bridge to be a handshake or an encrypted frame.
 
+pub mod v4;
+pub use v4::V4Manager;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -155,6 +158,7 @@ pub struct KeyDto {
 pub struct MessageDto {
     pub id: String,
     pub from_me: bool,
+    pub author: Option<PersonDto>,
     pub text: String,
     pub warnings: Vec<String>,
     pub trusted: bool,
@@ -255,6 +259,7 @@ pub struct Service {
     inner: Arc<Mutex<Inner>>,
     bridge: BridgeHandle,
     store: Arc<Store>,
+    v4: V4Manager,
     ui: mpsc::UnboundedSender<UiEvent>,
     http: reqwest::Client,
     config_dir: PathBuf,
@@ -288,6 +293,7 @@ impl Service {
         let service = Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             bridge,
+            v4: V4Manager::new(Arc::clone(&store)),
             store,
             ui,
             http,
@@ -308,6 +314,74 @@ impl Service {
 
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    pub fn v4(&self) -> &V4Manager {
+        &self.v4
+    }
+
+    /// Sends a validated Protocol v4 carrier frame (`dhc4:` / `dhc4a:` / `dhc4f:`) via the paired Discord plugin.
+    pub fn v4_send_carrier(
+        &self,
+        user_id: UserId,
+        channel: ChannelId,
+        content: String,
+    ) -> Result<(), ServiceError> {
+        if self.is_locked() {
+            return Err(ServiceError::SessionLocked);
+        }
+        let nonce = random_nonce();
+        let sent = self.bridge.send_user(
+            user_id,
+            CompanionFrame::Send {
+                nonce,
+                channel_id: channel,
+                content,
+            },
+        )?;
+        if sent == 0 {
+            return Err(ServiceError::NotConnected);
+        }
+        Ok(())
+    }
+
+    /// Downloads & verifies a Reel v2 chunk from Discord's CDN (allowlisted hosts only) and decrypts it in memory.
+    pub async fn fetch_reel_v2_chunk(
+        &self,
+        user_id: UserId,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        chunk_index: usize,
+        chunk_url: &str,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, ServiceError> {
+        if self.is_locked() {
+            return Err(ServiceError::SessionLocked);
+        }
+        let manifest = self
+            .v4
+            .get_reel_manifest(user_id, message_id)
+            .ok_or(ServiceError::NoChat)?;
+        let parsed = url::Url::parse(chunk_url).map_err(|e| ServiceError::Image(e.to_string()))?;
+        if !allowed_media_url(&parsed) {
+            return Err(ServiceError::Image(
+                "blocked non-Discord media URL".to_owned(),
+            ));
+        }
+        let resp = self
+            .http
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| ServiceError::Image(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ServiceError::Image(format!("HTTP {}", resp.status())));
+        }
+        let sealed = resp
+            .bytes()
+            .await
+            .map_err(|e| ServiceError::Image(e.to_string()))?;
+        V4Manager::open_reel_chunk(&manifest, channel_id, chunk_index, &sealed)
+            .map_err(ServiceError::Image)
     }
 
     pub async fn shutdown(&self) {
@@ -358,16 +432,45 @@ impl Service {
                 host,
             } => self.on_ready(conn, user_id, host),
             BridgeEvent::Dm { conn, info } => self.on_dm(conn, info),
+            BridgeEvent::ChannelContext { conn, info } => {
+                if let Some(user_id) = self.lock().connections.get(&conn).map(|c| c.user_id) {
+                    self.v4.record_channel_context(user_id, info);
+                }
+            }
             BridgeEvent::Messages {
                 conn,
                 channel,
                 messages,
                 before,
                 exhausted,
-            } => self.with_connection_engine(conn, channel, |engine| {
-                engine.on_messages(channel, messages, before, exhausted)
-            }),
+            } => {
+                if let Some(user_id) = self.lock().connections.get(&conn).map(|c| c.user_id) {
+                    let mut v4_changed = false;
+                    for m in &messages {
+                        if duhcord_crypto_v4::is_v4_carrier(&m.content)
+                            && matches!(
+                                self.v4.ingest_message(user_id, channel, m, None),
+                                Ok(Some(_))
+                            )
+                        {
+                            v4_changed = true;
+                        }
+                    }
+                    if v4_changed {
+                        self.emit(UiEvent::ChatChanged {
+                            user_id: user_id.to_string(),
+                            channel_id: channel.to_string(),
+                        });
+                    }
+                }
+                self.with_connection_engine(conn, channel, |engine| {
+                    engine.on_messages(channel, messages, before, exhausted)
+                })
+            }
             BridgeEvent::Deleted { conn, channel, ids } => {
+                if let Some(user_id) = self.lock().connections.get(&conn).map(|c| c.user_id) {
+                    self.v4.delete_cached_messages(user_id, channel, &ids);
+                }
                 self.with_connection_engine(conn, channel, |engine| {
                     engine.on_deleted(channel, &ids)
                 })
@@ -789,6 +892,11 @@ impl Service {
                     .map(|view| MessageDto {
                         id: view.id.to_string(),
                         from_me: view.from_me,
+                        author: Some(if view.from_me {
+                            person(&dm.me)
+                        } else {
+                            person(&dm.peer)
+                        }),
                         text: view.text.clone(),
                         warnings: view.warnings.iter().map(|warning| warning.text()).collect(),
                         trusted: view.trusted,
@@ -1088,6 +1196,7 @@ impl Service {
     /// Locks every account: decrypted messages are dropped from memory and nothing can be sent
     /// until [`Service::unlock`].
     pub fn lock_session(&self) {
+        self.v4.lock_all();
         let targets = {
             let mut inner = self.lock();
             inner.session_locked = true;

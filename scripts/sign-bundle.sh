@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 XPC="$APP/Contents/XPCServices/com.duhcord.app.Updater.xpc"
 VOICE="$APP/Contents/XPCServices/com.duhcord.app.Voice.xpc"
 MEDIA_DECODER="$APP/Contents/XPCServices/com.duhcord.app.MediaDecoder.xpc"
+CRYPTO="$APP/Contents/XPCServices/com.duhcord.app.Crypto.xpc"
 
 IDENTITY="${DUHCORD_SIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
@@ -30,5 +31,7 @@ codesign "${HELPER_ARGS[@]}" "$XPC"
 codesign "${HELPER_ARGS[@]}" --entitlements DuhcordVoice.entitlements "$VOICE"
 # The media decoder runs ImageIO in a separate sandboxed process.
 codesign "${HELPER_ARGS[@]}" --entitlements DuhcordMediaDecoder.entitlements "$MEDIA_DECODER"
+# The v4 crypto helper runs MLS + Hybrid PQ in a network-free App Sandbox.
+codesign "${HELPER_ARGS[@]}" --entitlements DuhcordCrypto.entitlements "$CRYPTO"
 codesign "${SIGN_ARGS[@]}" "$APP"
 [ -n "$IDENTITY" ] && echo "Signed with Duhcord Release Signing ($IDENTITY)" || echo "Signed ad-hoc (no release certificate found)"

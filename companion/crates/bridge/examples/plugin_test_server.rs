@@ -70,6 +70,9 @@ async fn main() {
                     .expect("send");
                 json!({"event": "dm", "channelId": channel.to_string(), "peer": info.peer.username})
             }
+            BridgeEvent::ChannelContext { info, .. } => {
+                json!({"event": "channel", "channelId": info.channel_id.to_string(), "kind": info.kind})
+            }
             BridgeEvent::Messages {
                 conn,
                 channel,

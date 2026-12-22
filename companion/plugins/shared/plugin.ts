@@ -6,6 +6,8 @@
 
 import {
   type Adapter,
+  type ChannelContext,
+  type ChannelContextKind,
   DEFAULT_PORTS,
   type Dm,
   DuhcordBridge,
@@ -13,6 +15,7 @@ import {
   type Host,
   isPrivateContent,
   isSnowflake,
+  isV4Carrier,
   type SocketLike,
   type Status,
   type WireMessage,
@@ -44,6 +47,10 @@ interface Discord {
 }
 
 const DM_CHANNEL = 1;
+const GROUP_DM_CHANNEL = 3;
+const GUILD_TEXT_CHANNEL = 0;
+const GUILD_ANNOUNCEMENT_CHANNEL = 5;
+const THREAD_TYPES = new Set([10, 11, 12]);
 const HISTORY_PAGE = 100;
 const STYLE_ID = "duhcord-private-style";
 const PILL_ID = "duhcord-private-pill";
@@ -356,18 +363,45 @@ export class DuhcordPrivatePlugin {
     };
   }
 
+  private channelContextInfo(channelId: string | null | undefined): ChannelContext | null {
+    if (!this.discord || !isSnowflake(channelId)) return null;
+    const ch = this.discord.ChannelStore.getChannel(channelId);
+    if (!ch) return null;
+    let kind: ChannelContextKind;
+    if (ch.type === DM_CHANNEL) kind = "dm";
+    else if (ch.type === GROUP_DM_CHANNEL) kind = "group_dm";
+    else if (ch.type === GUILD_TEXT_CHANNEL || ch.type === GUILD_ANNOUNCEMENT_CHANNEL) kind = "guild_text";
+    else if (THREAD_TYPES.has(ch.type)) kind = "thread";
+    else return null;
+    return {
+      channelId,
+      kind,
+      guildId: isSnowflake(ch.guild_id) ? ch.guild_id : null,
+      ownerId: isSnowflake(ch.owner_id) ? ch.owner_id : null,
+      parentId: isSnowflake(ch.parent_id) ? ch.parent_id : null,
+      rateLimitPerUser: typeof ch.rateLimitPerUser === "number" ? ch.rateLimitPerUser : 0,
+    };
+  }
+
   private reportSelected(): void {
     this.renderPill();
     const channelId = this.selectedChannel();
+    if (!channelId || !this.bridge?.isReady) return;
     const dm = this.dmInfo(channelId);
-    if (!dm || !this.bridge?.isReady) return;
-    this.reportDm(dm);
-    const collection = this.discord!.MessageStore.getMessages(dm.channelId);
+    const ctx = this.channelContextInfo(channelId);
+    if (dm) {
+      this.reportDm(dm);
+    } else if (ctx) {
+      this.bridge.reportChannel(ctx);
+    } else {
+      return;
+    }
+    const collection = this.discord!.MessageStore.getMessages(channelId);
     const records: any[] = collection?.toArray?.() ?? collection?._array ?? [];
     const wire = records.map(toWire).filter((m): m is WireMessage => m !== null);
     const oldest = wire.length ? wire.reduce((a, b) => (a.id.length < b.id.length || (a.id.length === b.id.length && a.id < b.id) ? a : b)).id : null;
     const exhausted = collection?.hasMoreBefore === false;
-    this.bridge.reportMessages(dm.channelId, wire, oldest, exhausted);
+    this.bridge.reportMessages(channelId, wire, oldest, exhausted);
   }
 
   private reportDm(dm: Dm): void {
@@ -379,10 +413,20 @@ export class DuhcordPrivatePlugin {
   private onMessage(channelId: string | undefined, message: any): void {
     const wire = toWire(message);
     if (!wire || !isPrivateContent(wire.content)) return;
+    if (!this.bridge?.isReady) return;
     const dm = this.dmInfo(channelId);
-    if (!dm || !this.bridge?.isReady) return;
-    this.reportDm(dm);
-    this.bridge.reportMessages(dm.channelId, [wire], null, false);
+    if (dm) {
+      this.reportDm(dm);
+      this.bridge.reportMessages(dm.channelId, [wire], null, false);
+      return;
+    }
+    if (isV4Carrier(wire.content) && isSnowflake(channelId)) {
+      const ctx = this.channelContextInfo(channelId);
+      if (ctx) {
+        this.bridge.reportChannel(ctx);
+        this.bridge.reportMessages(channelId, [wire], null, false);
+      }
+    }
   }
 
   // ---- companion → Discord ---------------------------------------------------------------------

@@ -125,6 +125,19 @@ pub enum CompanionFrame {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelContext {
+    pub channel_id: ChannelId,
+    pub kind: String,
+    pub guild_id: Option<u64>,
+    pub owner_id: Option<UserId>,
+    pub parent_id: Option<ChannelId>,
+    pub is_admin: bool,
+    pub is_server_owner: bool,
+    pub is_role_restricted: bool,
+    pub rate_limit_per_user: u32,
+}
+
 pub enum BridgeEvent {
     /// A plugin spoke another bridge version and was turned away. `plugin_outdated`: the plugin is the older side.
     VersionMismatch {
@@ -147,6 +160,10 @@ pub enum BridgeEvent {
     Dm {
         conn: ConnectionId,
         info: DmInfo,
+    },
+    ChannelContext {
+        conn: ConnectionId,
+        info: ChannelContext,
     },
     Messages {
         conn: ConnectionId,
@@ -899,6 +916,9 @@ async fn dispatch_plugin_frame(
 ) -> bool {
     let event = match frame_type {
         "dm" => parse_dm(value).map(|info| BridgeEvent::Dm { conn, info }),
+        "channel" => {
+            parse_channel_context(value).map(|info| BridgeEvent::ChannelContext { conn, info })
+        }
         "messages" => parse_messages(value).map(|(channel, messages, before, exhausted)| {
             BridgeEvent::Messages {
                 conn,
@@ -1005,6 +1025,45 @@ fn parse_dm(value: &Value) -> Option<DmInfo> {
     })
 }
 
+fn parse_channel_context(value: &Value) -> Option<ChannelContext> {
+    let channel_id = parse_snowflake(value.get("channelId")?)?;
+    let kind = value.get("kind")?.as_str()?.to_owned();
+    if !matches!(kind.as_str(), "dm" | "group_dm" | "guild_text" | "thread") {
+        return None;
+    }
+    let guild_id = value.get("guildId").and_then(parse_snowflake);
+    let owner_id = value.get("ownerId").and_then(parse_snowflake);
+    let parent_id = value.get("parentId").and_then(parse_snowflake);
+    let is_admin = value
+        .get("isAdmin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_server_owner = value
+        .get("isServerOwner")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_role_restricted = value
+        .get("isRoleRestricted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rate_limit_per_user = value
+        .get("rateLimitPerUser")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(21_600) as u32;
+    Some(ChannelContext {
+        channel_id,
+        kind,
+        guild_id,
+        owner_id,
+        parent_id,
+        is_admin,
+        is_server_owner,
+        is_role_restricted,
+        rate_limit_per_user,
+    })
+}
+
 fn parse_messages(value: &Value) -> Option<(ChannelId, Vec<WireMessage>, Option<MessageId>, bool)> {
     let channel = parse_snowflake(value.get("channelId")?)?;
     let messages = value.get("messages")?.as_array()?;
@@ -1092,9 +1151,18 @@ fn validate_frame(frame: &CompanionFrame) -> Result<(), BridgeError> {
         | CompanionFrame::NeedHistory { .. }
         | CompanionFrame::Status { .. } => return Ok(()),
     };
-    // Enforce exact spec/PROTOCOL.md §1 framing so no plaintext prefix or oversized content can ever cross the bridge.
+    // Enforce exact spec/PROTOCOL-v4.md or spec/PROTOCOL.md framing so no plaintext or oversized content crosses the bridge.
     if content.encode_utf16().count() > protocol::MAX_CONTENT_UTF16 || content.contains('\r') {
         return Err(BridgeError::NotPrivate);
+    }
+    // Protocol v4 carriers (`dhc4:`, `dhc4a:`, `dhc4f:`): strictly single-line canonical frames with no banner.
+    if duhcord_crypto_v4::is_v4_carrier(content) {
+        if content.contains('\n') || content.trim() != content {
+            return Err(BridgeError::NotPrivate);
+        }
+        return duhcord_crypto_v4::decode_carrier(content, None)
+            .map(|_| ())
+            .ok_or(BridgeError::NotPrivate);
     }
     let expected_with_notice = format!("{}\n{}", protocol::NOTICE, protocol::PREFIX);
     let body = if let Some(rest) = content.strip_prefix(&expected_with_notice) {

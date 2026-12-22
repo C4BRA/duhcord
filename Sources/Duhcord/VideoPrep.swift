@@ -115,6 +115,9 @@ final class VideoPrep: @unchecked Sendable {
         let height: Int
         let duration: Double
         let thumbnail: NSImage
+        let posterJPEG: Data
+        let hevc: Bool
+        let seekTable: [(ptsMS: UInt32, byteOffset: UInt64)]
     }
 
     // AVFoundation cancellation state is read and changed only while holding this lock.
@@ -224,12 +227,14 @@ final class VideoPrep: @unchecked Sendable {
     }
 
     // swiftlint:disable:next function_body_length cyclomatic_complexity
-    func encodeReel(_ url: URL, progress: @escaping @Sendable (Double) -> Void,
+    func encodeReel(_ url: URL, preferHEVC: Bool = false, targetMaxBitrate: Double? = nil,
+                    progress: @escaping @Sendable (Double) -> Void,
                     output: @escaping @Sendable (Data) throws -> Void) async throws
         -> ReelResult {
-        let plan = try await streamingPlan(url)
+        let plan = try await streamingPlan(url, hevc: preferHEVC, targetMaxBitrate: targetMaxBitrate)
         let size = CGSize(width: plan.picture.width, height: plan.picture.height)
         let thumbnail = await Self.thumbnail(plan.asset)
+        let posterJPEG = Self.compressedPosterJPEG(from: thumbnail, maxBytes: 8192)
         let naturalSize = try await plan.video.load(.naturalSize)
         let uprightBounds = CGRect(origin: .zero, size: naturalSize).applying(plan.transform)
         let translation = CGAffineTransform(translationX: -uprightBounds.minX, y: -uprightBounds.minY)
@@ -269,7 +274,7 @@ final class VideoPrep: @unchecked Sendable {
 
         let writer = AVAssetWriter(contentType: UTType.mpeg4Movie)
         writer.outputFileTypeProfile = .mpeg4AppleHLS
-        writer.preferredOutputSegmentInterval = CMTime(seconds: 6, preferredTimescale: 600)
+        writer.preferredOutputSegmentInterval = CMTime(seconds: 4, preferredTimescale: 600)
         writer.initialSegmentStartTime = .zero
         writer.shouldOptimizeForNetworkUse = true
         let failed = OSAllocatedUnfairLock(initialState: false)
@@ -279,16 +284,20 @@ final class VideoPrep: @unchecked Sendable {
         }
         writer.delegate = segmentOutput
 
+        let videoCodec: AVVideoCodecType = preferHEVC ? .hevc : .h264
+        var compressionProps: [String: Any] = [
+            AVVideoAverageBitRateKey: Int(plan.bitrate.rounded()),
+            AVVideoExpectedSourceFrameRateKey: plan.picture.fps,
+            AVVideoMaxKeyFrameIntervalDurationKey: 2,
+        ]
+        if !preferHEVC {
+            compressionProps[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+        }
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: videoCodec,
             AVVideoWidthKey: Int(plan.picture.width),
             AVVideoHeightKey: Int(plan.picture.height),
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: Int(plan.bitrate.rounded()),
-                AVVideoExpectedSourceFrameRateKey: plan.picture.fps,
-                AVVideoMaxKeyFrameIntervalDurationKey: 2,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
-            ]
+            AVVideoCompressionPropertiesKey: compressionProps
         ])
         videoInput.expectsMediaDataInRealTime = false
         guard writer.canAdd(videoInput) else { throw Failure.failed }
@@ -296,11 +305,13 @@ final class VideoPrep: @unchecked Sendable {
 
         var audioInput: AVAssetWriterInput?
         if audioOutput != nil {
+            let audioRate = Int(VideoEncode.audioBitrate(budget: plan.bitrate + 128_000, hasAudio: true))
+            let channels = VideoEncode.audioChannels(for: Double(audioRate))
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 44_100,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 128_000
+                AVNumberOfChannelsKey: channels,
+                AVEncoderBitRateKey: audioRate
             ])
             input.expectsMediaDataInRealTime = false
             guard writer.canAdd(input) else { throw Failure.failed }
@@ -356,11 +367,18 @@ final class VideoPrep: @unchecked Sendable {
         if let error = segmentOutput.error { throw error }
         guard writer.status == .completed else { throw writer.error ?? Failure.failed }
         progress(1)
-        return ReelResult(width: Int(plan.picture.width), height: Int(plan.picture.height),
-                          duration: plan.duration, thumbnail: thumbnail)
+        return ReelResult(
+            width: Int(plan.picture.width),
+            height: Int(plan.picture.height),
+            duration: plan.duration,
+            thumbnail: thumbnail,
+            posterJPEG: posterJPEG,
+            hevc: preferHEVC,
+            seekTable: segmentOutput.capturedSeekTable
+        )
     }
 
-    private func streamingPlan(_ url: URL) async throws -> StreamingPlan {
+    private func streamingPlan(_ url: URL, hevc: Bool = false, targetMaxBitrate: Double? = nil) async throws -> StreamingPlan {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0.1,
@@ -371,12 +389,14 @@ final class VideoPrep: @unchecked Sendable {
         let shown = natural.applying(transform)
         let display = CGSize(width: abs(shown.width), height: abs(shown.height))
         guard display.width >= 2, display.height >= 2 else { throw Failure.unreadable }
+        let defaultCap: Double = hevc ? 1_800_000 : 2_500_000
+        let ceiling = targetMaxBitrate.map { max(VideoEncode.minVideoBitrate, min(Self.maxVideoBitrate, $0)) } ?? defaultCap
         let sourceBitrate = Double(estimatedDataRate)
         let bitrate = sourceBitrate == 0
-            ? 2_500_000
-            : min(2_500_000, max(VideoEncode.minVideoBitrate, sourceBitrate))
+            ? ceiling
+            : min(ceiling, max(VideoEncode.minVideoBitrate, sourceBitrate))
         let picture = VideoEncode.picture(width: display.width, height: display.height, videoBitrate: bitrate,
-                                          sourceFPS: Double(frameRate), hevc: false)
+                                          sourceFPS: Double(frameRate), hevc: hevc)
         return StreamingPlan(asset: asset, video: video, audio: audio, duration: duration, transform: transform,
                             size: display, picture: picture, bitrate: bitrate)
     }
@@ -407,6 +427,20 @@ final class VideoPrep: @unchecked Sendable {
             return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
         }
         return NSImage(systemSymbolName: "film", accessibilityDescription: nil) ?? NSImage()
+    }
+
+    /// Compresses a thumbnail into a <= 8 KiB JPEG embedded inside the encrypted Reel v2 manifest
+    /// so recipients see an instant preview with zero CDN requests.
+    private static func compressedPosterJPEG(from image: NSImage, maxBytes: Int) -> Data {
+        guard let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff) else { return Data() }
+        for quality in [0.65, 0.45, 0.30, 0.18] {
+            if let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality]),
+               jpeg.count <= maxBytes {
+                return jpeg
+            }
+        }
+        return Data()
     }
 
     // MARK: - Writing
@@ -562,6 +596,8 @@ final class VideoPrep: @unchecked Sendable {
         private let failed: OSAllocatedUnfairLock<Bool>
         private let onAbort: @Sendable () -> Void
         private var storedError: Error?
+        private var bytesWritten: UInt64 = 0
+        private var seekPoints: [(ptsMS: UInt32, byteOffset: UInt64)] = []
 
         init(output: @escaping @Sendable (Data) throws -> Void, reader: AVAssetReader, writer: AVAssetWriter,
              failed: OSAllocatedUnfairLock<Bool>, onAbort: @escaping @Sendable () -> Void) {
@@ -577,8 +613,19 @@ final class VideoPrep: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             guard storedError == nil else { return }
+            if segmentType == .separable, seekPoints.count < 4096 {
+                let ptsSec = segmentReport?.trackReports
+                    .first(where: { $0.mediaType == .video })?
+                    .earliestPresentationTimeStamp.seconds
+                    ?? segmentReport?.trackReports.first?.earliestPresentationTimeStamp.seconds
+                if let ptsSec, ptsSec.isFinite, ptsSec >= 0 {
+                    let ptsMS = UInt32(min(Double(UInt32.max), (ptsSec * 1000).rounded()))
+                    seekPoints.append((ptsMS: ptsMS, byteOffset: bytesWritten))
+                }
+            }
             do {
                 try output(segmentData)
+                bytesWritten &+= UInt64(segmentData.count)
             } catch {
                 storedError = error
                 failed.withLock { $0 = true }
@@ -592,6 +639,12 @@ final class VideoPrep: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             return storedError
+        }
+
+        var capturedSeekTable: [(ptsMS: UInt32, byteOffset: UInt64)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return seekPoints
         }
     }
 
@@ -646,12 +699,12 @@ final class VideoPrep: @unchecked Sendable {
         }
     }
 
-    /// H.264, with a hard cap of `bitrate` bits in any one second. The average is the same number; the cap is what
-    /// stops a busy stretch from coming out several times larger than the upload allows.
-    private static func compressionSession(size: CGSize, fps: Int32, bitrate: Double) throws -> VTCompressionSession {
+    /// Hardware H.264 / HEVC with a smooth 3-second VBV window so 2-second GOP keyframes don't pump quality.
+    private static func compressionSession(size: CGSize, fps: Int32, bitrate: Double, hevc: Bool = false) throws -> VTCompressionSession {
         var session: VTCompressionSession?
+        let codecType: CMVideoCodecType = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let created = VTCompressionSessionCreate(allocator: nil, width: Int32(size.width), height: Int32(size.height),
-                                                 codecType: kCMVideoCodecType_H264, encoderSpecification: nil,
+                                                 codecType: codecType, encoderSpecification: nil,
                                                  imageBufferAttributes: nil, compressedDataAllocator: nil,
                                                  outputCallback: nil, refcon: nil, compressionSessionOut: &session)
         guard created == noErr, let session else { throw Failure.failed }
@@ -661,10 +714,11 @@ final class VideoPrep: @unchecked Sendable {
         var rate = Int32(min(Double(Int32.max), max(1, bitrate.rounded())))
         var frameRate = fps
         var interval = fps * 2
+        let profileLevel = hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
         guard set(kVTCompressionPropertyKey_AverageBitRate, CFNumberCreate(nil, .sInt32Type, &rate)) == noErr,
               set(kVTCompressionPropertyKey_ExpectedFrameRate, CFNumberCreate(nil, .sInt32Type, &frameRate)) == noErr,
               set(kVTCompressionPropertyKey_MaxKeyFrameInterval, CFNumberCreate(nil, .sInt32Type, &interval)) == noErr,
-              set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel) == noErr else {
+              set(kVTCompressionPropertyKey_ProfileLevel, profileLevel) == noErr else {
             VTCompressionSessionInvalidate(session)
             throw Failure.failed
         }
@@ -675,9 +729,9 @@ final class VideoPrep: @unchecked Sendable {
             VTCompressionSessionInvalidate(session)
             throw Failure.failed
         }
-        // Set after prepare: doing it earlier makes the encoder undershoot the average.
-        let bytesPerSecond = max(1, Int(bitrate / 8))
-        let limits = [NSNumber(value: bytesPerSecond), NSNumber(value: 1)] as CFArray
+        // Smooth 3-second VBV cap (prevents 1s keyframe pumping while keeping total size predictable).
+        let bytesPer3Seconds = max(1, Int((bitrate / 8 * 3.0).rounded()))
+        let limits = [NSNumber(value: bytesPer3Seconds), NSNumber(value: 3)] as CFArray
         guard set(kVTCompressionPropertyKey_DataRateLimits, limits) == noErr else {
             VTCompressionSessionInvalidate(session)
             throw Failure.failed
@@ -963,11 +1017,12 @@ final class VideoPrep: @unchecked Sendable {
               let basic = CMAudioFormatDescriptionGetStreamBasicDescription(sourceDescription) else {
             throw Failure.failed
         }
+        let targetChannels = VideoEncode.audioChannels(for: bitrate)
         guard let source = AVAudioFormat(streamDescription: basic),
               let destination = AVAudioFormat(settings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: basic.pointee.mSampleRate,
-                AVNumberOfChannelsKey: basic.pointee.mChannelsPerFrame,
+                AVNumberOfChannelsKey: targetChannels,
                 AVEncoderBitRateKey: Int(bitrate),
               ]),
               let converter = AVAudioConverter(from: source, to: destination) else { throw Failure.failed }

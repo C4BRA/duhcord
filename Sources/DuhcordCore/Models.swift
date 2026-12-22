@@ -80,13 +80,18 @@ public struct Channel: Decodable, Hashable, Sendable {
     public let position: Int?
     public let parentId: Snowflake?
     public var lastMessageId: Snowflake?
-    public let recipients: [User]?
+    public var recipients: [User]?
     public let permissionOverwrites: [PermissionOverwrite]?
     public let topic: String?
+    /// Owner of a Group DM (`type == 3`) or creator of a thread.
+    public let ownerId: Snowflake?
+    /// Slowmode cooldown in seconds (`rate_limit_per_user`).
+    public let rateLimitPerUser: Int?
 
     public init(id: Snowflake, type: Int, guildId: Snowflake? = nil, name: String? = nil, position: Int? = nil,
                 parentId: Snowflake? = nil, lastMessageId: Snowflake? = nil, recipients: [User]? = nil,
-                permissionOverwrites: [PermissionOverwrite]? = nil, topic: String? = nil) {
+                permissionOverwrites: [PermissionOverwrite]? = nil, topic: String? = nil,
+                ownerId: Snowflake? = nil, rateLimitPerUser: Int? = nil) {
         self.id = id
         self.type = type
         self.guildId = guildId
@@ -97,14 +102,20 @@ public struct Channel: Decodable, Hashable, Sendable {
         self.recipients = recipients
         self.permissionOverwrites = permissionOverwrites
         self.topic = topic
+        self.ownerId = ownerId
+        self.rateLimitPerUser = rateLimitPerUser
     }
 
     public var kind: ChannelKind? { ChannelKind(rawValue: type) }
 
     public var isPrivate: Bool { kind == .dm || kind == .groupDM }
 
+    public var isThread: Bool {
+        kind == .announcementThread || kind == .publicThread || kind == .privateThread
+    }
+
     /// Channels we can show and type into. Voice, forum and similar channels are left out.
-    public var isTextLike: Bool { kind == .text || kind == .announcement }
+    public var isTextLike: Bool { kind == .text || kind == .announcement || isThread }
 
     /// Voice channels we can join. Stage channels work differently and aren't supported.
     public var isVoice: Bool { kind == .voice }
@@ -164,8 +175,9 @@ public struct Guild: Decodable, Hashable, Sendable {
     public let name: String
     public let icon: String?
     public let ownerId: Snowflake?
-    public let roles: [Role]
+    public var roles: [Role]
     public var channels: [Channel]
+    public var threads: [Channel]
     public let members: [Member]
     public let unavailable: Bool
     /// Who is in which voice channel right now.
@@ -175,7 +187,7 @@ public struct Guild: Decodable, Hashable, Sendable {
     public internal(set) var presences: [Presence]
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, icon, ownerId, roles, channels, members, unavailable, properties, voiceStates, presences
+        case id, name, icon, ownerId, roles, channels, threads, members, unavailable, properties, voiceStates, presences
     }
 
     private enum PropertyKeys: String, CodingKey {
@@ -183,14 +195,15 @@ public struct Guild: Decodable, Hashable, Sendable {
     }
 
     public init(id: Snowflake, name: String, icon: String? = nil, ownerId: Snowflake? = nil, roles: [Role] = [],
-                channels: [Channel] = [], members: [Member] = [], unavailable: Bool = false, voiceStates: [VoiceState] = [],
-                presences: [Presence] = []) {
+                channels: [Channel] = [], threads: [Channel] = [], members: [Member] = [], unavailable: Bool = false,
+                voiceStates: [VoiceState] = [], presences: [Presence] = []) {
         self.id = id
         self.name = name
         self.icon = icon
         self.ownerId = ownerId
         self.roles = roles
         self.channels = channels
+        self.threads = threads
         self.members = members
         self.unavailable = unavailable
         self.voiceStates = voiceStates
@@ -212,8 +225,10 @@ public struct Guild: Decodable, Hashable, Sendable {
         members = try c.decodeIfPresent([Member].self, forKey: .members) ?? []
         unavailable = try c.decodeIfPresent(Bool.self, forKey: .unavailable) ?? false
         let decodedChannels = (try? c.decodeIfPresent(LossyArray<Channel>.self, forKey: .channels))?.elements ?? []
+        let decodedThreads = (try? c.decodeIfPresent(LossyArray<Channel>.self, forKey: .threads))?.elements ?? []
         let guildID = id
         channels = decodedChannels.map { var ch = $0; ch.guildId = guildID; return ch }
+        threads = decodedThreads.map { var ch = $0; ch.guildId = guildID; return ch }
         voiceStates = (try? c.decodeIfPresent(LossyArray<VoiceState>.self, forKey: .voiceStates))?.elements ?? []
         presences = ((try? c.decodeIfPresent(LossyArray<RawPresence>.self, forKey: .presences))?.elements ?? []).map(\.presence)
     }
@@ -578,6 +593,7 @@ public struct ReadyEvent: Decodable, Sendable {
         let id: Snowflake
         let type: Int
         let name: String?
+        let ownerId: Snowflake?
         let lastMessageId: Snowflake?
         let recipients: [User]?
         let recipientIds: [Snowflake]?
@@ -598,7 +614,8 @@ public struct ReadyEvent: Decodable, Sendable {
         let raw = (try? c.decodeIfPresent(LossyArray<RawPrivateChannel>.self, forKey: .privateChannels))?.elements ?? []
         privateChannels = raw.map { r in
             let recipients = r.recipients ?? (r.recipientIds ?? []).compactMap { usersByID[$0] }
-            return Channel(id: r.id, type: r.type, name: r.name, lastMessageId: r.lastMessageId, recipients: recipients)
+            return Channel(id: r.id, type: r.type, name: r.name, lastMessageId: r.lastMessageId,
+                           recipients: recipients, ownerId: r.ownerId)
         }
 
         if let list = try? c.decodeIfPresent([ReadState].self, forKey: .readState) {
@@ -609,6 +626,45 @@ public struct ReadyEvent: Decodable, Sendable {
             readStates = []
         }
     }
+}
+
+public struct ChannelRecipientEvent: Decodable, Sendable {
+    public let channelId: Snowflake
+    public let user: User
+}
+
+public struct GuildMemberUpdateEvent: Decodable, Sendable {
+    public let guildId: Snowflake
+    public let roles: [Snowflake]
+    public let user: User
+    public let nick: String?
+}
+
+public struct GuildRoleEvent: Decodable, Sendable {
+    public let guildId: Snowflake
+    public let role: Role
+}
+
+public struct GuildRoleDeleteEvent: Decodable, Sendable {
+    public let guildId: Snowflake
+    public let roleId: Snowflake
+}
+
+public struct ChannelPinsUpdateEvent: Decodable, Sendable {
+    public let guildId: Snowflake?
+    public let channelId: Snowflake
+    public let lastPinTimestamp: String?
+}
+
+public struct ThreadListSyncEvent: Decodable, Sendable {
+    public let guildId: Snowflake
+    public let threads: [Channel]
+}
+
+public struct ThreadDeleteEvent: Decodable, Sendable {
+    public let id: Snowflake
+    public let guildId: Snowflake?
+    public let parentId: Snowflake?
 }
 
 /// Decodes an array, skipping elements that fail instead of failing the whole array.

@@ -30,6 +30,9 @@ enum Keychain {
     /// "com.duhcord.private-directory" entries are never read again, so v3 starts with a new key and directory.
     static let privateKeyService = "com.duhcord.private-key-v3"
     static let privateDirectoryService = "com.duhcord.private-directory-v3"
+    /// Private messaging v4 (MLS + Hybrid PQ, spec/PROTOCOL-v4.md): 32-byte master key ONLY;
+    /// MLS group states and decrypted history live inside DuhcordCrypto.xpc's AEAD-encrypted vault.
+    static let privateV4MasterKeyService = "com.duhcord.v4-master-key"
 
     enum Read {
         case value(Data)

@@ -38,6 +38,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         Settings.registerDefaults()
         if #available(macOS 14, *) { ReelSpool.removeLeftovers() }
         Multipart.removeLeftovers()
+        // Remove any orphaned encrypted Reel v2 spool files left by a hard crash.
+        if let tmpItems = try? FileManager.default.contentsOfDirectory(
+            at: FileManager.default.temporaryDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for item in tmpItems where item.lastPathComponent.hasPrefix("duhcord-reel-") && item.pathExtension == "sealed" {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
         updates = UpdateController()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
                                                           name: NSWorkspace.didWakeNotification, object: nil)

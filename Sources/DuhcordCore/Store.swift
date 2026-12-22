@@ -27,6 +27,12 @@ public final class Store {
     public var onRawMessage: ((Message) -> Void)?
     /// Fires on gateway message deletions (single or bulk), even for uncached channels.
     public var onMessagesDeleted: ((Snowflake, [Snowflake]) -> Void)?
+    /// Fires when a Group DM recipient is added (`true`) or removed (`false`).
+    public var onChannelRecipientsChanged: ((Snowflake, Snowflake, Bool) -> Void)?
+    /// Fires when guild roles or member roles change (for live Discord Admin vs. crypto Admin auditing).
+    public var onRolesOrMemberUpdated: ((Snowflake) -> Void)?
+    /// Fires when a channel's pinned messages change (e.g. updated `ChannelCheckpoint` / `GuildAnchor`).
+    public var onPinsUpdated: ((Snowflake) -> Void)?
 
     public private(set) var me: User?
     /// The account's Nitro tier (0 or nil: none) and what one message's files may add up to (see UploadLimit).
@@ -80,6 +86,58 @@ public final class Store {
 
     public func channel(_ id: Snowflake) -> Channel? { channels[id] }
 
+    public func myRoles(in guildID: Snowflake) -> [Snowflake] { myRoles[guildID] ?? [] }
+
+    public func isAdministrator(in guildID: Snowflake) -> Bool {
+        guard let guild = guilds[guildID], let me else { return false }
+        return Permissions.isAdministrator(in: guild, userID: me.id, memberRoles: myRoles[guildID] ?? [])
+    }
+
+    public func isServerOwner(in guildID: Snowflake) -> Bool {
+        guard let guild = guilds[guildID], let me else { return false }
+        return Permissions.isServerOwner(in: guild, userID: me.id)
+    }
+
+    public func isRoleRestrictedChannel(_ channelID: Snowflake) -> Bool {
+        guard let ch = channels[channelID], let gid = ch.guildId, let guild = guilds[gid] else { return false }
+        if ch.isThread, let parentID = ch.parentId, let parent = channels[parentID] {
+            return ch.kind == .privateThread || Permissions.isRoleRestricted(channel: parent, guild: guild)
+        }
+        return Permissions.isRoleRestricted(channel: ch, guild: guild)
+    }
+
+    public func canPinMessages(in channelID: Snowflake) -> Bool {
+        guard let ch = channels[channelID] else { return false }
+        if ch.isPrivate { return true }
+        guard let gid = ch.guildId, let guild = guilds[gid], let me else { return false }
+        let eff = Permissions.effective(channel: ch, guild: guild, userID: me.id, memberRoles: myRoles[gid] ?? [])
+        return (eff & Permissions.manageMessages) != 0
+    }
+
+    public func knownDiscordAdminIDs(in guildID: Snowflake) -> [Snowflake] {
+        guard let guild = guilds[guildID] else { return [] }
+        return Permissions.knownDiscordAdmins(in: guild, members: knownMembers[guildID] ?? [:])
+    }
+
+    public func threads(in parentChannelID: Snowflake) -> [Channel] {
+        channels.values
+            .filter { $0.isThread && $0.parentId == parentChannelID }
+            .sorted { ($0.lastMessageId ?? $0.id).snowflakeValue > ($1.lastMessageId ?? $1.id).snowflakeValue }
+    }
+
+    /// Evaluates `<@myID>`, `@everyone`, `@here`, and `<@&myRoleID>` locally on decrypted Private Mode text.
+    public func localDecryptedMentionsMe(text: String, in channelID: Snowflake) -> Bool {
+        guard let me else { return false }
+        if text.contains("<@\(me.id)>") || text.contains("<@!\(me.id)>") { return true }
+        if text.contains("@everyone") || text.contains("@here") { return true }
+        if let gid = channels[channelID]?.guildId {
+            for roleID in myRoles[gid] ?? [] {
+                if text.contains("<@&\(roleID)>") { return true }
+            }
+        }
+        return false
+    }
+
     /// DMs and group DMs, most recently active first.
     public var privateChannels: [Channel] {
         if let cached = privateChannelCache { return cached }
@@ -119,7 +177,7 @@ public final class Store {
         }
         func item(_ channel: Channel) -> ChannelListItem { channel.isVoice ? .voiceChannel(channel) : .channel(channel) }
 
-        let listed = visible.filter { $0.isTextLike || $0.isVoice }
+        let listed = visible.filter { ($0.kind == .text || $0.kind == .announcement) || $0.isVoice }
         var items: [ChannelListItem] = listed.filter { $0.parentId == nil }.sorted(by: byKindThenPosition).map(item)
 
         let categories = visible.filter { $0.kind == .category }.sorted(by: byPosition)
@@ -337,6 +395,85 @@ public final class Store {
             evict(channel.id)
             onChange?(.channels(guildID: channel.guildId))
 
+        case .channelRecipientAdd(let ev):
+            remember(ev.user)
+            if var ch = channels[ev.channelId] {
+                var list = ch.recipients ?? []
+                if !list.contains(where: { $0.id == ev.user.id }) { list.append(ev.user) }
+                ch.recipients = list
+                channels[ev.channelId] = ch
+                privateChannelCache = nil
+                onChange?(.channels(guildID: nil))
+            }
+            onChannelRecipientsChanged?(ev.channelId, ev.user.id, true)
+
+        case .channelRecipientRemove(let ev):
+            if var ch = channels[ev.channelId] {
+                ch.recipients?.removeAll { $0.id == ev.user.id }
+                channels[ev.channelId] = ch
+                privateChannelCache = nil
+                onChange?(.channels(guildID: nil))
+            }
+            onChannelRecipientsChanged?(ev.channelId, ev.user.id, false)
+
+        case .channelPinsUpdate(let ev):
+            onPinsUpdated?(ev.channelId)
+
+        case .threadCreate(let thread), .threadUpdate(let thread):
+            var updated = thread
+            if updated.lastMessageId == nil { updated.lastMessageId = channels[thread.id]?.lastMessageId }
+            channels[thread.id] = updated
+            if let gid = thread.guildId { channelListCache[gid] = nil }
+            onChange?(.channels(guildID: thread.guildId))
+
+        case .threadDelete(let deleted):
+            channels[deleted.id] = nil
+            evict(deleted.id)
+            if let gid = deleted.guildId { channelListCache[gid] = nil }
+            onChange?(.channels(guildID: deleted.guildId))
+
+        case .threadListSync(let sync):
+            for var t in sync.threads {
+                t.guildId = sync.guildId
+                channels[t.id] = t
+            }
+            channelListCache[sync.guildId] = nil
+            onChange?(.channels(guildID: sync.guildId))
+
+        case .guildMemberUpdate(let ev):
+            remember(ev.user)
+            knownMembers[ev.guildId, default: [:]][ev.user.id] = Member(
+                user: ev.user, userId: ev.user.id, roles: ev.roles, nick: ev.nick
+            )
+            if ev.user.id == me?.id {
+                myRoles[ev.guildId] = ev.roles
+                channelListCache[ev.guildId] = nil
+                onChange?(.channels(guildID: ev.guildId))
+            }
+            onRolesOrMemberUpdated?(ev.guildId)
+
+        case .guildRoleCreate(let ev), .guildRoleUpdate(let ev):
+            if var guild = guilds[ev.guildId] {
+                if let idx = guild.roles.firstIndex(where: { $0.id == ev.role.id }) {
+                    guild.roles[idx] = ev.role
+                } else {
+                    guild.roles.append(ev.role)
+                }
+                guilds[ev.guildId] = guild
+                channelListCache[ev.guildId] = nil
+                onChange?(.channels(guildID: ev.guildId))
+                onRolesOrMemberUpdated?(ev.guildId)
+            }
+
+        case .guildRoleDelete(let ev):
+            if var guild = guilds[ev.guildId] {
+                guild.roles.removeAll { $0.id == ev.roleId }
+                guilds[ev.guildId] = guild
+                channelListCache[ev.guildId] = nil
+                onChange?(.channels(guildID: ev.guildId))
+                onRolesOrMemberUpdated?(ev.guildId)
+            }
+
         case .messageCreate(let message):
             handleNewMessage(message)
 
@@ -449,6 +586,11 @@ public final class Store {
             var c = channel
             c.guildId = guild.id
             channels[c.id] = c
+        }
+        for thread in guild.threads {
+            var t = thread
+            t.guildId = guild.id
+            channels[t.id] = t
         }
         voiceByGuild[guild.id] = Dictionary(guild.voiceStates.filter { $0.channelId != nil }.map { ($0.userId, $0) },
                                            uniquingKeysWith: { _, latest in latest })

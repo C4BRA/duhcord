@@ -21,6 +21,8 @@ public final class SecureSession: NSObject, URLSessionDelegate, URLSessionTaskDe
     public static let media = SecureSession(isAllowed: { MediaRequest.isAllowedImageHost($0) }, followsRedirects: false)
     /// The voice helper's connection to Discord's voice servers. Never carries the account token.
     public static let voice = SecureSession(isAllowed: { SecureSession.isVoiceHost($0) }, followsRedirects: false)
+    /// Direct signed GCS uploads returned by POST /channels/{id}/attachments. Never carries the account token.
+    public static let upload = SecureSession(isAllowed: { SecureSession.isUploadHost($0) }, followsRedirects: false)
 
     private let hostPolicy: @Sendable (String?) -> Bool
     private let followsRedirects: Bool
@@ -58,6 +60,12 @@ public final class SecureSession: NSObject, URLSessionDelegate, URLSessionTaskDe
     public static func isVoiceHost(_ host: String?) -> Bool {
         guard let host = host?.lowercased() else { return false }
         return host.hasSuffix(".discord.media")
+    }
+
+    /// Discord's official GCS attachment upload host returned by POST /channels/{id}/attachments.
+    public static func isUploadHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return host == "discord-attachments-uploads-prd.storage.googleapis.com"
     }
 
     /// Hosts the updater may connect to: GitHub and the domains it serves release downloads from.
