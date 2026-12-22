@@ -153,6 +153,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSRequiresNativeExecution</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>$MIC_REASON</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Duhcord captures your screen or window only when you choose Share Screen in a voice call.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>DuhcordDiscordBuildNumber</key><string>$DISCORD_BUILD</string>
     <key>DuhcordDiscordClientVersion</key><string>$DISCORD_CLIENT</string>

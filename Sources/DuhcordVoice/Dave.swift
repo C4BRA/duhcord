@@ -79,6 +79,38 @@ final class Dave {
         daveEncryptorAssignSsrcToCodec(encryptor, ssrc, DAVE_CODEC_OPUS)
     }
 
+    func assignVideoSSRC(_ ssrc: UInt32) {
+        daveEncryptorAssignSsrcToCodec(encryptor, ssrc, DAVE_CODEC_H264)
+    }
+
+    /// Our H.264 Annex-B video frame, end-to-end encrypted with DAVE (`V-06`).
+    func encryptVideo(_ frame: [UInt8], ssrc: UInt32) -> [UInt8]? {
+        guard isEncrypted, protocolVersion != Self.disabledVersion else { return nil }
+        let capacity = daveEncryptorGetMaxCiphertextByteSize(encryptor, DAVE_MEDIA_TYPE_VIDEO, frame.count)
+        var output = [UInt8](repeating: 0, count: capacity)
+        var written = 0
+        let result = output.withUnsafeMutableBufferPointer { out in
+            daveEncryptorEncrypt(encryptor, DAVE_MEDIA_TYPE_VIDEO, ssrc, frame, frame.count, out.baseAddress, capacity, &written)
+        }
+        guard result == DAVE_ENCRYPTOR_RESULT_CODE_SUCCESS, written <= capacity else { return nil }
+        output.removeSubrange(written...)
+        return output
+    }
+
+    /// Someone's H.264 Annex-B video frame, decrypted with DAVE (`V-06`).
+    func decryptVideo(_ frame: [UInt8], from userID: String) -> [UInt8]? {
+        guard protocolVersion != Self.disabledVersion, let handle = decryptor(for: userID) else { return nil }
+        let capacity = daveDecryptorGetMaxPlaintextByteSize(handle, DAVE_MEDIA_TYPE_VIDEO, frame.count)
+        var output = [UInt8](repeating: 0, count: capacity)
+        var written = 0
+        let result = output.withUnsafeMutableBufferPointer { out in
+            daveDecryptorDecrypt(handle, DAVE_MEDIA_TYPE_VIDEO, frame, frame.count, out.baseAddress, capacity, &written)
+        }
+        guard result == DAVE_DECRYPTOR_RESULT_CODE_SUCCESS, written <= capacity else { return nil }
+        output.removeSubrange(written...)
+        return output
+    }
+
     /// Our Opus frame, end-to-end encrypted. Nil while there's no active E2EE key (the frame is then not sent).
     func encrypt(_ frame: [UInt8], ssrc: UInt32) -> [UInt8]? {
         guard isEncrypted, protocolVersion != Self.disabledVersion else { return nil }

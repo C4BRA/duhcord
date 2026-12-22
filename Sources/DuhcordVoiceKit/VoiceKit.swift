@@ -132,6 +132,36 @@ public struct VoiceAudioSettings: Codable, Equatable, Sendable {
     }
 }
 
+/// Asks the helper to host or watch a Go Live screen share stream (`V-06`).
+public struct StreamJoinRequest: Codable, Equatable, Sendable {
+    public var streamKey: String
+    public var rtcServerID: String
+    public var channelID: String
+    public var userID: String
+    public var sessionID: String
+    public var token: String
+    public var endpoint: String
+    public var isHosting: Bool
+    public var width: Int
+    public var height: Int
+    public var fps: Int
+
+    public init(streamKey: String, rtcServerID: String, channelID: String, userID: String, sessionID: String,
+                token: String, endpoint: String, isHosting: Bool, width: Int = 1280, height: Int = 720, fps: Int = 30) {
+        self.streamKey = streamKey
+        self.rtcServerID = rtcServerID
+        self.channelID = channelID
+        self.userID = userID
+        self.sessionID = sessionID
+        self.token = token
+        self.endpoint = endpoint
+        self.isHosting = isHosting
+        self.width = width
+        self.height = height
+        self.fps = fps
+    }
+}
+
 /// What the helper reports back.
 public enum VoiceEvent: Codable, Equatable, Sendable {
     case connecting
@@ -145,6 +175,11 @@ public enum VoiceEvent: Codable, Equatable, Sendable {
     case ended(reason: String?)
     /// Connection details, sent about once a second while the app has its details panel open.
     case stats(VoiceStats)
+    /// Go Live stream lifecycle & decoded H.264 Annex-B video frames (`V-06`).
+    case streamConnecting(streamKey: String)
+    case streamConnected(streamKey: String, endToEndEncrypted: Bool)
+    case streamVideoFrame(streamKey: String, annexB: Data, timestamp: UInt32, isKeyframe: Bool)
+    case streamEnded(streamKey: String, reason: String?)
 }
 
 /// What the connection details panel shows. Counts and settings only: no tokens, keys or audio.
@@ -230,6 +265,10 @@ public enum PrivacyCode {
     func leave()
     /// Whether to send `VoiceEvent.stats`: only while the details panel is open.
     func setStatsWanted(_ wanted: Bool)
+    /// Go Live screen share media session (`V-06`).
+    func joinStream(_ request: Data)
+    func sendStreamVideoFrame(_ annexB: Data, timestamp: UInt32, isKeyframe: Bool)
+    func leaveStream()
 }
 
 /// The app's side, for events from the helper.

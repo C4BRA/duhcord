@@ -630,6 +630,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             testMicButton.title = "Stop Mic Test"
         } catch {
             input.removeTap(onBus: 0)
+            testMicButton.title = "Test Available in Call (Sandboxed)"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                if self?.testingMic == false { self?.testMicButton.title = "Test Microphone" }
+            }
         }
     }
 

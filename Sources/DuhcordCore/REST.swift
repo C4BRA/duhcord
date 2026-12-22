@@ -135,6 +135,19 @@ public actor RESTClient {
         return (try? decoder.decode(Response.self, from: data).threads) ?? []
     }
 
+    /// Creates a new post (thread with starter message) inside a Forum (`15`) or Media (`16`) channel (`C-05`).
+    public func createForumPost(in channelID: Snowflake, title: String, content: String,
+                                appliedTags: [Snowflake] = [], autoArchiveDuration: Int = 1440) async throws -> Channel {
+        var body: [String: Any] = [
+            "name": title,
+            "auto_archive_duration": autoArchiveDuration,
+            "message": ["content": content] as [String: Any],
+        ]
+        if !appliedTags.isEmpty { body["applied_tags"] = appliedTags }
+        let data = try await request("POST", "/channels/\(channelID)/threads", body: body)
+        return try decoder.decode(Channel.self, from: data)
+    }
+
     // MARK: - Server Create / Join Invites (`C-03`) & Mutes (`C-01`)
 
     public func createGuild(name: String, iconDataURI: String? = nil) async throws -> Guild {

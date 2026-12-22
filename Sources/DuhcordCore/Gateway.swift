@@ -50,6 +50,10 @@ public enum GatewayEvent: Sendable {
     case callDelete(DMCallDeleteEvent)
     case guildBanAdd(GuildBanEvent)
     case guildBanRemove(GuildBanEvent)
+    case streamCreate(StreamCreateEvent)
+    case streamUpdate(StreamUpdateEvent)
+    case streamServerUpdate(StreamServerUpdateEvent)
+    case streamDelete(StreamDeleteEvent)
 }
 
 @MainActor
@@ -89,6 +93,10 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         static let heartbeatAck = 11
         static let voiceStateUpdate = 4
         static let requestGuildMembers = 8
+        static let streamCreate = 18
+        static let streamDelete = 19
+        static let streamWatch = 20
+        static let streamSetPaused = 22
         static let guildSubscriptionsBulk = 37
     }
 
@@ -219,6 +227,41 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
                     "self_video": false,
                 ] as [String: Any],
             ])
+        }
+    }
+
+    // MARK: - Go Live Screen Sharing (`V-06`)
+
+    public func createStream(guildID: Snowflake?, channelID: Snowflake, preferredRegion: String? = nil) {
+        queue.async {
+            let type = (guildID?.isEmpty == false) ? "guild" : "call"
+            self.send([
+                "op": Op.streamCreate,
+                "d": [
+                    "type": type,
+                    "guild_id": guildID.map { $0 as Any } ?? NSNull(),
+                    "channel_id": channelID,
+                    "preferred_region": preferredRegion.map { $0 as Any } ?? NSNull(),
+                ] as [String: Any],
+            ])
+        }
+    }
+
+    public func deleteStream(streamKey: String) {
+        queue.async {
+            self.send(["op": Op.streamDelete, "d": ["stream_key": streamKey]])
+        }
+    }
+
+    public func watchStream(streamKey: String) {
+        queue.async {
+            self.send(["op": Op.streamWatch, "d": ["stream_key": streamKey]])
+        }
+    }
+
+    public func setStreamPaused(streamKey: String, paused: Bool) {
+        queue.async {
+            self.send(["op": Op.streamSetPaused, "d": ["stream_key": streamKey, "paused": paused] as [String: Any]])
         }
     }
 
@@ -460,6 +503,10 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "CALL_DELETE": event = d(DMCallDeleteEvent.self).map { .callDelete($0) }
             case "GUILD_BAN_ADD": event = d(GuildBanEvent.self).map { .guildBanAdd($0) }
             case "GUILD_BAN_REMOVE": event = d(GuildBanEvent.self).map { .guildBanRemove($0) }
+            case "STREAM_CREATE": event = d(StreamCreateEvent.self).map { .streamCreate($0) }
+            case "STREAM_UPDATE": event = d(StreamUpdateEvent.self).map { .streamUpdate($0) }
+            case "STREAM_SERVER_UPDATE": event = d(StreamServerUpdateEvent.self).map { .streamServerUpdate($0) }
+            case "STREAM_DELETE": event = d(StreamDeleteEvent.self).map { .streamDelete($0) }
             default: event = nil
             }
         }

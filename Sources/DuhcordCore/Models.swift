@@ -104,6 +104,22 @@ public enum ChannelKind: Int, Sendable {
     case media = 16
 }
 
+public struct ForumTag: Decodable, Hashable, Sendable {
+    public let id: Snowflake
+    public let name: String
+    public let moderated: Bool?
+    public let emojiId: Snowflake?
+    public let emojiName: String?
+
+    public init(id: Snowflake, name: String, moderated: Bool? = nil, emojiId: Snowflake? = nil, emojiName: String? = nil) {
+        self.id = id
+        self.name = name
+        self.moderated = moderated
+        self.emojiId = emojiId
+        self.emojiName = emojiName
+    }
+}
+
 public struct Channel: Decodable, Hashable, Sendable {
     public let id: Snowflake
     public let type: Int
@@ -125,7 +141,11 @@ public struct Channel: Decodable, Hashable, Sendable {
     public let defaultAutoArchiveDuration: Int?
     public let icon: String?
     public let messageCount: Int?
+    public let totalMessageSent: Int?
     public let threadMetadata: ThreadMetadata?
+    public let availableTags: [ForumTag]?
+    public let appliedTags: [Snowflake]?
+    public let defaultForumLayout: Int?
 
     public struct ThreadMetadata: Decodable, Hashable, Sendable {
         public let archived: Bool?
@@ -139,7 +159,9 @@ public struct Channel: Decodable, Hashable, Sendable {
                 permissionOverwrites: [PermissionOverwrite]? = nil, topic: String? = nil,
                 ownerId: Snowflake? = nil, rateLimitPerUser: Int? = nil, nsfw: Bool? = nil,
                 bitrate: Int? = nil, userLimit: Int? = nil, defaultAutoArchiveDuration: Int? = nil,
-                icon: String? = nil, messageCount: Int? = nil, threadMetadata: ThreadMetadata? = nil) {
+                icon: String? = nil, messageCount: Int? = nil, totalMessageSent: Int? = nil,
+                threadMetadata: ThreadMetadata? = nil, availableTags: [ForumTag]? = nil,
+                appliedTags: [Snowflake]? = nil, defaultForumLayout: Int? = nil) {
         self.id = id
         self.type = type
         self.guildId = guildId
@@ -158,7 +180,11 @@ public struct Channel: Decodable, Hashable, Sendable {
         self.defaultAutoArchiveDuration = defaultAutoArchiveDuration
         self.icon = icon
         self.messageCount = messageCount
+        self.totalMessageSent = totalMessageSent
         self.threadMetadata = threadMetadata
+        self.availableTags = availableTags
+        self.appliedTags = appliedTags
+        self.defaultForumLayout = defaultForumLayout
     }
 
     public var kind: ChannelKind? { ChannelKind(rawValue: type) }
@@ -169,7 +195,10 @@ public struct Channel: Decodable, Hashable, Sendable {
         kind == .announcementThread || kind == .publicThread || kind == .privateThread
     }
 
-    /// Channels we can show and type into. Voice, forum and similar channels are left out.
+    /// Forum (`15`) or Media (`16`) channels displaying threaded posts (`C-05`).
+    public var isForumOrMedia: Bool { kind == .forum || kind == .media }
+
+    /// Channels we can show and type into directly.
     public var isTextLike: Bool { kind == .text || kind == .announcement || isThread }
 
     /// Voice channels we can join. Stage channels work differently and aren't supported.
@@ -403,16 +432,19 @@ public struct VoiceState: Decodable, Hashable, Sendable {
     public let member: Member?
     public let selfMute: Bool
     public let selfDeaf: Bool
+    public let selfStream: Bool
+    public let selfVideo: Bool
     /// Muted or deafened by a moderator.
     public let mute: Bool
     public let deaf: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case guildId, channelId, userId, sessionId, member, selfMute, selfDeaf, mute, deaf
+        case guildId, channelId, userId, sessionId, member, selfMute, selfDeaf, selfStream, selfVideo, mute, deaf
     }
 
     public init(guildId: Snowflake?, channelId: Snowflake?, userId: Snowflake, sessionId: String? = nil, member: Member? = nil,
-                selfMute: Bool = false, selfDeaf: Bool = false, mute: Bool = false, deaf: Bool = false) {
+                selfMute: Bool = false, selfDeaf: Bool = false, selfStream: Bool = false, selfVideo: Bool = false,
+                mute: Bool = false, deaf: Bool = false) {
         self.guildId = guildId
         self.channelId = channelId
         self.userId = userId
@@ -420,6 +452,8 @@ public struct VoiceState: Decodable, Hashable, Sendable {
         self.member = member
         self.selfMute = selfMute
         self.selfDeaf = selfDeaf
+        self.selfStream = selfStream
+        self.selfVideo = selfVideo
         self.mute = mute
         self.deaf = deaf
     }
@@ -434,6 +468,8 @@ public struct VoiceState: Decodable, Hashable, Sendable {
         member = try? c.decodeIfPresent(Member.self, forKey: .member)
         selfMute = try c.decodeIfPresent(Bool.self, forKey: .selfMute) ?? false
         selfDeaf = try c.decodeIfPresent(Bool.self, forKey: .selfDeaf) ?? false
+        selfStream = try c.decodeIfPresent(Bool.self, forKey: .selfStream) ?? false
+        selfVideo = try c.decodeIfPresent(Bool.self, forKey: .selfVideo) ?? false
         mute = try c.decodeIfPresent(Bool.self, forKey: .mute) ?? false
         deaf = try c.decodeIfPresent(Bool.self, forKey: .deaf) ?? false
     }
@@ -1398,6 +1434,100 @@ public struct DMCallEvent: Decodable, Equatable, Sendable {
 
 public struct DMCallDeleteEvent: Decodable, Sendable {
     public let channelId: Snowflake
+}
+
+// MARK: - Go Live Screen Sharing (`V-06`)
+
+/// Parses and formats Discord Go Live stream keys (`guild:{guildId}:{channelId}:{userId}` or `call:{channelId}:{userId}`).
+public struct StreamKey: Hashable, Sendable {
+    public enum Kind: String, Sendable {
+        case guild
+        case call
+    }
+
+    public let kind: Kind
+    public let guildID: Snowflake?
+    public let channelID: Snowflake
+    public let userID: Snowflake
+
+    public var rawValue: String {
+        switch kind {
+        case .guild: return "guild:\(guildID ?? ""):\(channelID):\(userID)"
+        case .call: return "call:\(channelID):\(userID)"
+        }
+    }
+
+    public init(guildID: Snowflake?, channelID: Snowflake, userID: Snowflake) {
+        if let guildID, !guildID.isEmpty {
+            self.kind = .guild
+            self.guildID = guildID
+        } else {
+            self.kind = .call
+            self.guildID = nil
+        }
+        self.channelID = channelID
+        self.userID = userID
+    }
+
+    public init?(rawValue: String) {
+        let parts = rawValue.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        if parts.count == 4, parts[0] == "guild", !parts[1].isEmpty, !parts[2].isEmpty, !parts[3].isEmpty {
+            self.kind = .guild
+            self.guildID = parts[1]
+            self.channelID = parts[2]
+            self.userID = parts[3]
+        } else if parts.count == 3, parts[0] == "call", !parts[1].isEmpty, !parts[2].isEmpty {
+            self.kind = .call
+            self.guildID = nil
+            self.channelID = parts[1]
+            self.userID = parts[2]
+        } else {
+            return nil
+        }
+    }
+}
+
+public struct StreamCreateEvent: Decodable, Equatable, Sendable {
+    public let streamKey: String
+    public let rtcServerId: Snowflake
+    public let region: String?
+    public let viewerIds: [Snowflake]?
+    public let paused: Bool?
+}
+
+public struct StreamUpdateEvent: Decodable, Equatable, Sendable {
+    public let streamKey: String
+    public let region: String?
+    public let viewerIds: [Snowflake]?
+    public let paused: Bool?
+}
+
+public struct StreamServerUpdateEvent: Decodable, Equatable, Sendable {
+    public let streamKey: String
+    public let token: String
+    public let endpoint: String?
+}
+
+public struct StreamDeleteEvent: Decodable, Equatable, Sendable {
+    public let streamKey: String
+    public let reason: String?
+    public let unavailable: Bool?
+}
+
+public struct ActiveStream: Equatable, Sendable {
+    public let streamKey: String
+    public let rtcServerID: Snowflake
+    public let region: String?
+    public var viewerIDs: [Snowflake]
+    public var paused: Bool
+
+    public init(streamKey: String, rtcServerID: Snowflake, region: String?, viewerIDs: [Snowflake] = [], paused: Bool = false) {
+        self.streamKey = streamKey
+        self.rtcServerID = rtcServerID
+        self.region = region
+        self.viewerIDs = viewerIDs
+        self.paused = paused
+    }
 }
 
 /// Server folder parsed from Discord's `PreloadedUserSettings` protobuf (`C-04`).

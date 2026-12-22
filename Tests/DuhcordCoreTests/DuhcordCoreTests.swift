@@ -2011,3 +2011,94 @@ final class Wave3ParityTests: XCTestCase {
         XCTAssertEqual(decoded.first?.guildIDs, ["100", "200"])
     }
 }
+
+final class Wave4ParityTests: XCTestCase {
+    func testForumAndMediaChannelsInStore() throws {
+        let decoder = makeDiscordDecoder()
+        let readyJSON = """
+        {
+          "user": {"id": "1", "username": "me"},
+          "session_id": "s",
+          "private_channels": [],
+          "read_state": [],
+          "guilds": [{
+            "id": "100",
+            "name": "Dev",
+            "owner_id": "1",
+            "roles": [{"id": "100", "name": "@everyone", "permissions": "1024", "position": 0, "color": 0}],
+            "channels": [
+              {"id": "201", "type": 15, "name": "help-forum", "position": 0,
+               "available_tags": [{"id": "t1", "name": "Bug", "emoji_name": "🐛"}]},
+              {"id": "202", "type": 16, "name": "showcase", "position": 1}
+            ],
+            "threads": [
+              {"id": "301", "type": 11, "guild_id": "100", "parent_id": "201", "name": "Crash on macOS 15",
+               "last_message_id": "900", "applied_tags": ["t1"], "message_count": 7}
+            ],
+            "members": []
+          }]
+        }
+        """
+        let store = Store()
+        store.apply(.ready(try decoder.decode(ReadyEvent.self, from: Data(readyJSON.utf8))))
+        let list = store.channelList(guildID: "100")
+        XCTAssertEqual(list.count, 2)
+        XCTAssertEqual(store.channel("201")?.isForumOrMedia, true)
+        XCTAssertEqual(store.channel("201")?.availableTags?.first?.name, "Bug")
+        XCTAssertEqual(store.channel("202")?.isForumOrMedia, true)
+        let posts = store.forumPosts(in: "201")
+        XCTAssertEqual(posts.map(\.id), ["301"])
+        XCTAssertEqual(posts.first?.appliedTags, ["t1"])
+    }
+
+    func testGoLiveStreamSignalingAndH264RTPRoundTrip() throws {
+        let guildKey = StreamKey(guildID: "100", channelID: "200", userID: "300")
+        XCTAssertEqual(guildKey.rawValue, "guild:100:200:300")
+        XCTAssertEqual(StreamKey(rawValue: guildKey.rawValue), guildKey)
+
+        let callKey = StreamKey(guildID: nil, channelID: "55", userID: "300")
+        XCTAssertEqual(callKey.rawValue, "call:55:300")
+        XCTAssertEqual(StreamKey(rawValue: callKey.rawValue), callKey)
+
+        let decoder = makeDiscordDecoder()
+        let store = Store()
+        let vs = try decoder.decode(VoiceState.self, from: Data(#"{"guild_id":"100","channel_id":"200","user_id":"300","self_stream":true,"self_video":false}"#.utf8))
+        XCTAssertTrue(vs.selfStream)
+        XCTAssertFalse(vs.selfVideo)
+
+        let create = try decoder.decode(StreamCreateEvent.self, from: Data(#"{"stream_key":"guild:100:200:300","rtc_server_id":"999","region":"us-east","viewer_ids":["1"]}"#.utf8))
+        store.apply(.streamCreate(create))
+        XCTAssertEqual(store.activeStreams["guild:100:200:300"]?.rtcServerID, "999")
+        let del = try decoder.decode(StreamDeleteEvent.self, from: Data(#"{"stream_key":"guild:100:200:300","reason":"user_requested"}"#.utf8))
+        store.apply(.streamDelete(del))
+        XCTAssertNil(store.activeStreams["guild:100:200:300"])
+
+        // Test RFC 6184 H.264 packetizer (SPS + PPS + large IDR forcing FU-A fragmentation) + depacketizer + RTP video AEAD
+        let sps: [UInt8] = [0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9]
+        let pps: [UInt8] = [0x68, 0xEB, 0xE3, 0xCB]
+        let idr: [UInt8] = [0x65] + (0..<3500).map { UInt8($0 & 0xFF) }
+        let annexB: [UInt8] = [0, 0, 0, 1] + sps + [0, 0, 0, 1] + pps + [0, 0, 0, 1] + idr
+
+        let fragments = H264RTP.packetize(annexB: annexB, mtu: 1000)
+        XCTAssertGreaterThan(fragments.count, 4)
+        XCTAssertTrue(fragments.last?.marker == true)
+
+        let cipher = try XCTUnwrap(TransportCipher(mode: .aes256GCM, secretKey: Array(0..<32)))
+        let depack = H264RTP.Depacketizer()
+        var seq: UInt16 = 1
+        var nonce: UInt32 = 1
+        var assembled: (annexB: [UInt8], timestamp: UInt32, isKeyframe: Bool)?
+        for frag in fragments {
+            let wire = try RTP.sealMedia(frag.payload, payloadType: RTP.h264PayloadType, marker: frag.marker,
+                                         sequence: seq, timestamp: 90_000, ssrc: 777, nonce: nonce, cipher: cipher)
+            seq &+= 1
+            nonce &+= 1
+            let pkt = try XCTUnwrap(RTP.openMedia(wire, expectedPayloadType: RTP.h264PayloadType, cipher: cipher))
+            assembled = depack.push(payload: pkt.payload, timestamp: pkt.timestamp, marker: pkt.marker)
+        }
+        let result = try XCTUnwrap(assembled)
+        XCTAssertEqual(result.annexB, annexB)
+        XCTAssertEqual(result.timestamp, 90_000)
+        XCTAssertTrue(result.isKeyframe)
+    }
+}

@@ -32,10 +32,12 @@ final class CreateChannelSheetController: NSViewController {
         let heading = NSTextField(labelWithString: creatingCategory ? "Create Category" : "Create Channel")
         heading.font = Theme.headingFont
 
-        typeControl.segmentCount = 3
+        typeControl.segmentCount = 5
         typeControl.setLabel("Text", forSegment: 0)
         typeControl.setLabel("Voice", forSegment: 1)
-        typeControl.setLabel("Announcement", forSegment: 2)
+        typeControl.setLabel("News", forSegment: 2)
+        typeControl.setLabel("Forum", forSegment: 3)
+        typeControl.setLabel("Media", forSegment: 4)
         typeControl.trackingMode = .selectOne
         typeControl.selectedSegment = 0
         typeControl.isHidden = creatingCategory
@@ -130,10 +132,13 @@ final class CreateChannelSheetController: NSViewController {
             switch typeControl.selectedSegment {
             case 1: type = ChannelKind.voice.rawValue
             case 2: type = ChannelKind.announcement.rawValue
+            case 3: type = ChannelKind.forum.rawValue
+            case 4: type = ChannelKind.media.rawValue
             default: type = ChannelKind.text.rawValue
             }
         }
-        if type == ChannelKind.text.rawValue || type == ChannelKind.announcement.rawValue {
+        if type == ChannelKind.text.rawValue || type == ChannelKind.announcement.rawValue
+            || type == ChannelKind.forum.rawValue || type == ChannelKind.media.rawValue {
             name = name.lowercased().replacingOccurrences(of: " ", with: "-")
         }
         let rawCat = categoryPopup.selectedItem?.representedObject as? String

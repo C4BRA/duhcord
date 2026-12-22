@@ -30,6 +30,10 @@ public final class DiscordSession: GatewayClientDelegate {
     public var onOwnVoiceState: ((VoiceState) -> Void)?
     /// Discord told us which voice server to use.
     public var onVoiceServer: ((VoiceServerUpdate) -> Void)?
+    /// Go Live screen share gateway signaling (`V-06`).
+    public var onStreamCreate: ((StreamCreateEvent) -> Void)?
+    public var onStreamServerUpdate: ((StreamServerUpdateEvent) -> Void)?
+    public var onStreamDelete: ((StreamDeleteEvent) -> Void)?
     private var lastTypingSent: [Snowflake: Date] = [:]
 
     private let gateway: GatewayClient
@@ -73,6 +77,22 @@ public final class DiscordSession: GatewayClientDelegate {
     /// Joins or leaves (nil channel) a voice channel (guild or DM when `guildID` is nil), or changes our mute and deafen.
     public func updateVoiceState(guildID: Snowflake?, channelID: Snowflake?, muted: Bool, deafened: Bool) {
         gateway.updateVoiceState(guildID: guildID, channelID: channelID, selfMute: muted, selfDeaf: deafened)
+    }
+
+    public func createStream(guildID: Snowflake?, channelID: Snowflake) {
+        gateway.createStream(guildID: guildID, channelID: channelID)
+    }
+
+    public func watchStream(streamKey: String) {
+        gateway.watchStream(streamKey: streamKey)
+    }
+
+    public func deleteStream(streamKey: String) {
+        gateway.deleteStream(streamKey: streamKey)
+    }
+
+    public func setStreamPaused(streamKey: String, paused: Bool) {
+        gateway.setStreamPaused(streamKey: streamKey, paused: paused)
     }
 
     /// Fetches names for members we don't know yet. Each one is asked for once per connection.
@@ -184,10 +204,12 @@ public final class DiscordSession: GatewayClientDelegate {
             subscribedGuilds.insert(guildID)
             gateway.subscribe(toGuild: guildID)
         }
-        if store.messages(in: channelID) == nil {
-            loadHistory(channelID: channelID, before: nil)
+        if store.channel(channelID)?.isForumOrMedia != true {
+            if store.messages(in: channelID) == nil {
+                loadHistory(channelID: channelID, before: nil)
+            }
+            markRead(channelID: channelID)
         }
-        markRead(channelID: channelID)
     }
 
     /// Fetches the page of messages before the oldest one we have. Only ever called in response to scrolling.
@@ -465,6 +487,12 @@ public final class DiscordSession: GatewayClientDelegate {
             if state.userId == store.me?.id { onOwnVoiceState?(state) }
         case .voiceServerUpdate(let update):
             onVoiceServer?(update)
+        case .streamCreate(let ev):
+            onStreamCreate?(ev)
+        case .streamServerUpdate(let ev):
+            onStreamServerUpdate?(ev)
+        case .streamDelete(let ev):
+            onStreamDelete?(ev)
         case .messageCreate(let message):
             if typing.messageArrived(from: message.author.id, in: message.channelId, at: Date()) { onTypingChange?() }
             if isActive, message.channelId == store.focusedChannelID {

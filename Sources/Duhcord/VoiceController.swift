@@ -15,7 +15,28 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         case connected(endToEndEncrypted: Bool)
     }
 
+    enum StreamStatus: Equatable {
+        case idle
+        case connecting(streamKey: String, isHosting: Bool)
+        case live(streamKey: String, isHosting: Bool, endToEndEncrypted: Bool)
+
+        var streamKey: String? {
+            switch self {
+            case .idle: return nil
+            case .connecting(let k, _), .live(let k, _, _): return k
+            }
+        }
+
+        var isHosting: Bool {
+            switch self {
+            case .idle: return false
+            case .connecting(_, let h), .live(_, let h, _): return h
+            }
+        }
+    }
+
     private(set) var status: Status = .idle
+    private(set) var streamStatus: StreamStatus = .idle
     private(set) var guildID: Snowflake?
     private(set) var channelID: Snowflake?
     private(set) var muted = false
@@ -32,6 +53,9 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     var onProblem: ((_ title: String, _ detail: String) -> Void)?
     /// New connection details, about once a second while `statsWanted` is on.
     var onStats: ((VoiceStats) -> Void)?
+    /// Go Live screen share status & decoded remote H.264 frames (`V-06`).
+    var onStreamChange: (() -> Void)?
+    var onStreamVideoFrame: ((_ streamKey: String, _ annexB: Data, _ timestamp: UInt32, _ isKeyframe: Bool) -> Void)?
     private(set) var latestStats: VoiceStats?
 
     /// Whether the helper should measure and send connection details: only while the details panel is open.
@@ -52,6 +76,12 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     private var audioPushScheduled = false
     /// Whether Push-to-Talk hotkey is currently held down (`V-03`).
     private var pttActive = false
+    // Go Live stream negotiation state (`V-06`)
+    private var pendingStreamKey: String?
+    private var pendingStreamIsHosting = false
+    private var pendingStreamRTCServerID: Snowflake?
+    private var pendingStreamServer: StreamServerUpdateEvent?
+    private var pendingStreamConfig: (width: Int, height: Int, fps: Int) = (1280, 720, 30)
     /// Discord doesn't answer a join it won't allow (no permission, channel full), so give up after this.
     private static let joinTimeout: TimeInterval = 15
 
@@ -60,6 +90,9 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         super.init()
         session.onOwnVoiceState = { [weak self] state in self?.ownVoiceStateChanged(state) }
         session.onVoiceServer = { [weak self] update in self?.voiceServerChanged(update) }
+        session.onStreamCreate = { [weak self] ev in self?.streamCreated(ev) }
+        session.onStreamServerUpdate = { [weak self] ev in self?.streamServerUpdated(ev) }
+        session.onStreamDelete = { [weak self] ev in self?.streamDeleted(ev) }
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: Settings.didChange, object: nil)
     }
 
@@ -121,8 +154,103 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         pushAudioSettings()
     }
 
+    // MARK: - Go Live Screen Sharing (`V-06`)
+
+    func startHostingStream(width: Int, height: Int, fps: Int) {
+        guard isInCall, let channelID, let me = session.store.me else { return }
+        stopStream()
+        let key = StreamKey(guildID: guildID, channelID: channelID, userID: me.id).rawValue
+        pendingStreamKey = key
+        pendingStreamIsHosting = true
+        pendingStreamRTCServerID = nil
+        pendingStreamServer = nil
+        pendingStreamConfig = (width, height, fps)
+        streamStatus = .connecting(streamKey: key, isHosting: true)
+        session.createStream(guildID: guildID, channelID: channelID)
+        onStreamChange?()
+    }
+
+    func watchStream(streamKey: String) {
+        guard isInCall else { return }
+        stopStream()
+        pendingStreamKey = streamKey
+        pendingStreamIsHosting = false
+        pendingStreamRTCServerID = session.store.activeStreams[streamKey]?.rtcServerID
+        pendingStreamServer = nil
+        streamStatus = .connecting(streamKey: streamKey, isHosting: false)
+        session.watchStream(streamKey: streamKey)
+        onStreamChange?()
+    }
+
+    func sendStreamVideoFrame(_ annexB: Data, timestamp: UInt32, isKeyframe: Bool) {
+        guard case .live(_, true, _) = streamStatus else { return }
+        helper?.sendStreamVideoFrame(annexB, timestamp: timestamp, isKeyframe: isKeyframe)
+    }
+
+    func setStreamPaused(_ paused: Bool) {
+        guard let key = streamStatus.streamKey else { return }
+        session.setStreamPaused(streamKey: key, paused: paused)
+    }
+
+    func stopStream() {
+        let key = streamStatus.streamKey ?? pendingStreamKey
+        pendingStreamKey = nil
+        pendingStreamRTCServerID = nil
+        pendingStreamServer = nil
+        if let key {
+            session.deleteStream(streamKey: key)
+        }
+        helper?.leaveStream()
+        if streamStatus != .idle {
+            streamStatus = .idle
+            onStreamChange?()
+        }
+    }
+
+    private func streamCreated(_ ev: StreamCreateEvent) {
+        guard ev.streamKey == pendingStreamKey else { return }
+        pendingStreamRTCServerID = ev.rtcServerId
+        startHelperStreamIfReady()
+    }
+
+    private func streamServerUpdated(_ ev: StreamServerUpdateEvent) {
+        guard ev.streamKey == pendingStreamKey else { return }
+        pendingStreamServer = ev
+        startHelperStreamIfReady()
+    }
+
+    private func streamDeleted(_ ev: StreamDeleteEvent) {
+        guard ev.streamKey == (streamStatus.streamKey ?? pendingStreamKey) else { return }
+        pendingStreamKey = nil
+        pendingStreamRTCServerID = nil
+        pendingStreamServer = nil
+        helper?.leaveStream()
+        streamStatus = .idle
+        onStreamChange?()
+    }
+
+    private func startHelperStreamIfReady() {
+        guard let key = pendingStreamKey,
+              let rtcServerID = pendingStreamRTCServerID,
+              let server = pendingStreamServer,
+              let endpoint = server.endpoint,
+              let channelID,
+              let voiceSessionID,
+              let me = session.store.me else { return }
+        pendingStreamServer = nil
+        let req = StreamJoinRequest(
+            streamKey: key, rtcServerID: rtcServerID, channelID: channelID,
+            userID: me.id, sessionID: voiceSessionID, token: server.token, endpoint: endpoint,
+            isHosting: pendingStreamIsHosting,
+            width: pendingStreamConfig.width, height: pendingStreamConfig.height, fps: pendingStreamConfig.fps
+        )
+        guard let data = try? JSONEncoder().encode(req) else { return }
+        helper?.joinStream(data)
+    }
+
     func leave() {
         guard isInCall else { return }
+        stopStream()
         if voiceIsOnThisDevice {
             session.updateVoiceState(guildID: guildID, channelID: nil, muted: false, deafened: false)
         }
@@ -288,6 +416,13 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         server = nil
         speaking = []
         latestStats = nil
+        pendingStreamKey = nil
+        pendingStreamRTCServerID = nil
+        pendingStreamServer = nil
+        if streamStatus != .idle {
+            streamStatus = .idle
+            onStreamChange?()
+        }
         onChange?()
     }
 
@@ -364,6 +499,27 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
             connection = nil
             leave()
             if let reason { onProblem?("The call ended", reason) }
+            return
+        case .streamConnecting(let streamKey):
+            streamStatus = .connecting(streamKey: streamKey, isHosting: pendingStreamIsHosting)
+            onStreamChange?()
+            return
+        case .streamConnected(let streamKey, let e2ee):
+            streamStatus = .live(streamKey: streamKey, isHosting: pendingStreamIsHosting, endToEndEncrypted: e2ee)
+            onStreamChange?()
+            return
+        case .streamVideoFrame(let streamKey, let annexB, let timestamp, let isKeyframe):
+            onStreamVideoFrame?(streamKey, annexB, timestamp, isKeyframe)
+            return
+        case .streamEnded(let streamKey, let reason):
+            if streamStatus.streamKey == streamKey || pendingStreamKey == streamKey {
+                pendingStreamKey = nil
+                pendingStreamRTCServerID = nil
+                pendingStreamServer = nil
+                streamStatus = .idle
+                onStreamChange?()
+                if let reason { onProblem?("Stream ended", reason) }
+            }
             return
         }
         onChange?()

@@ -4,30 +4,62 @@ import Foundation
 public enum RTP {
     /// Discord's payload type for Opus.
     static let opusPayloadType: UInt8 = 0x78
+    /// Default Discord Go Live H.264 video RTP payload type.
+    public static let h264PayloadType: UInt8 = 101
 
     public struct Packet: Equatable {
         public let sequence: UInt16
         public let timestamp: UInt32
         public let ssrc: UInt32
-        /// The (still end-to-end encrypted) Opus frame.
+        public let payloadType: UInt8
+        public let marker: Bool
+        /// The (still end-to-end encrypted) media frame or RTP video payload.
         public let payload: [UInt8]
+
+        public init(sequence: UInt16, timestamp: UInt32, ssrc: UInt32, payloadType: UInt8 = 0x78,
+                    marker: Bool = false, payload: [UInt8]) {
+            self.sequence = sequence
+            self.timestamp = timestamp
+            self.ssrc = ssrc
+            self.payloadType = payloadType
+            self.marker = marker
+            self.payload = payload
+        }
     }
 
-    /// Builds one outgoing packet: the 12-byte header, then the sealed payload.
+    /// Builds one outgoing Opus packet: the 12-byte header, then the sealed payload.
     public static func seal(_ payload: [UInt8], sequence: UInt16, timestamp: UInt32, ssrc: UInt32, nonce: UInt32,
                             cipher: TransportCipher) throws -> [UInt8] {
-        var header: [UInt8] = [0x80, opusPayloadType]
+        try sealMedia(payload, payloadType: opusPayloadType, marker: false, sequence: sequence,
+                      timestamp: timestamp, ssrc: ssrc, nonce: nonce, cipher: cipher)
+    }
+
+    /// Builds one outgoing RTP packet with explicit payload type and marker bit (used for H.264 Go Live video).
+    public static func sealMedia(_ payload: [UInt8], payloadType: UInt8, marker: Bool, sequence: UInt16,
+                                 timestamp: UInt32, ssrc: UInt32, nonce: UInt32,
+                                 cipher: TransportCipher) throws -> [UInt8] {
+        let ptByte: UInt8 = (payloadType & 0x7F) | (marker ? 0x80 : 0x00)
+        var header: [UInt8] = [0x80, ptByte]
         header += [UInt8(sequence >> 8), UInt8(truncatingIfNeeded: sequence)]
         header += TransportCipher.bigEndian(timestamp)
         header += TransportCipher.bigEndian(ssrc)
         return header + (try cipher.seal(payload, header: header, nonce: nonce))
     }
 
-    /// Opens an incoming packet. Nil for RTCP, other payload types, and anything malformed or forged.
+    /// Opens an incoming Opus packet. Nil for RTCP, other payload types, and anything malformed or forged.
     public static func open(_ data: [UInt8], cipher: TransportCipher) -> Packet? {
+        openMedia(data, expectedPayloadType: opusPayloadType, cipher: cipher)
+    }
+
+    /// Opens an incoming RTP packet matching `expectedPayloadType` (or any non-RTCP payload type if nil).
+    public static func openMedia(_ data: [UInt8], expectedPayloadType: UInt8?, cipher: TransportCipher) -> Packet? {
         guard data.count >= 12 + TransportCipher.tagSize + TransportCipher.nonceSize,
-              data[0] >> 6 == 2,                      // RTP version 2
-              data[1] & 0x7F == opusPayloadType else { return nil }
+              data[0] >> 6 == 2 else { return nil }
+        let pt = data[1] & 0x7F
+        // Exclude RTCP payload types (72...76 in RFC 5761 muxing)
+        guard !(72...76).contains(pt) else { return nil }
+        if let expected = expectedPayloadType, pt != expected { return nil }
+        let marker = (data[1] & 0x80) != 0
         let csrcCount = Int(data[0] & 0x0F)
         let hasExtension = data[0] & 0x10 != 0
         let hasPadding = data[0] & 0x20 != 0
@@ -51,6 +83,8 @@ public enum RTP {
         return Packet(sequence: UInt16(data[2]) << 8 | UInt16(data[3]),
                       timestamp: readUInt32(data, at: 4),
                       ssrc: readUInt32(data, at: 8),
+                      payloadType: pt,
+                      marker: marker,
                       payload: plain)
     }
 
@@ -98,5 +132,169 @@ public struct VoiceBinaryMessage: Equatable {
 
     public static func outgoing(opcode: UInt8, payload: [UInt8]) -> Data {
         Data([opcode] + payload)
+    }
+}
+
+/// RFC 6184 H.264 RTP Packetizer & Depacketizer for Go Live video streams (`V-06`).
+/// Splits Annex-B access units into Single NAL Unit or FU-A fragmented RTP payloads and reassembles them back.
+public enum H264RTP {
+    public struct Fragment: Equatable, Sendable {
+        public let payload: [UInt8]
+        public let marker: Bool
+    }
+
+    /// Splits an Annex-B byte stream (3-byte `00 00 01` or 4-byte `00 00 00 01` start codes) into raw NAL units.
+    public static func splitAnnexBNALUs(_ data: [UInt8]) -> [[UInt8]] {
+        var nalus: [[UInt8]] = []
+        let n = data.count
+        var i = 0
+        var currentStart: Int?
+
+        while i < n {
+            let is4 = i + 3 < n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1
+            let is3 = !is4 && i + 2 < n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1
+            if is4 || is3 {
+                if let start = currentStart, start < i {
+                    nalus.append(Array(data[start..<i]))
+                }
+                i += is4 ? 4 : 3
+                currentStart = i
+            } else {
+                i += 1
+            }
+        }
+        if let start = currentStart, start < n {
+            nalus.append(Array(data[start..<n]))
+        } else if currentStart == nil && !data.isEmpty {
+            nalus.append(data)
+        }
+        return nalus
+    }
+
+    /// Packetizes an Annex-B frame (which may contain SPS/PPS + IDR or a single P-slice) into RFC 6184 RTP payloads.
+    public static func packetize(annexB: [UInt8], mtu: Int = 1160) -> [Fragment] {
+        let maxPayload = max(64, mtu)
+        let nalus = splitAnnexBNALUs(annexB).filter { !$0.isEmpty }
+        guard !nalus.isEmpty else { return [] }
+        var out: [Fragment] = []
+        for (nalIdx, nalu) in nalus.enumerated() {
+            let isLastNAL = nalIdx == nalus.count - 1
+            if nalu.count <= maxPayload {
+                out.append(Fragment(payload: nalu, marker: isLastNAL))
+            } else {
+                // RFC 6184 Section 5.8: FU-A fragmentation (type 28)
+                let nalHeader = nalu[0]
+                let fuIndicator: UInt8 = (nalHeader & 0xE0) | 28
+                let nalType: UInt8 = nalHeader & 0x1F
+                let chunkLimit = maxPayload - 2
+                var offset = 1
+                while offset < nalu.count {
+                    let end = min(nalu.count, offset + chunkLimit)
+                    let isStart = offset == 1
+                    let isEnd = end == nalu.count
+                    var fuHeader: UInt8 = nalType
+                    if isStart { fuHeader |= 0x80 }
+                    if isEnd { fuHeader |= 0x40 }
+                    var pkt = [UInt8]()
+                    pkt.reserveCapacity(2 + (end - offset))
+                    pkt.append(fuIndicator)
+                    pkt.append(fuHeader)
+                    pkt.append(contentsOf: nalu[offset..<end])
+                    out.append(Fragment(payload: pkt, marker: isLastNAL && isEnd))
+                    offset = end
+                }
+            }
+        }
+        return out
+    }
+
+    /// Stateful RFC 6184 depacketizer reassembling Single NAL, STAP-A, and FU-A packets into Annex-B frames.
+    public final class Depacketizer {
+        private var currentTimestamp: UInt32?
+        private var frameBuffer: [UInt8] = []
+        private var fuBuffer: [UInt8] = []
+        private var inFU = false
+        private var sawIDR = false
+        private static let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+        public init() {}
+
+        public func reset() {
+            currentTimestamp = nil
+            frameBuffer.removeAll(keepingCapacity: true)
+            fuBuffer.removeAll(keepingCapacity: true)
+            inFU = false
+            sawIDR = false
+        }
+
+        /// Feeds one RTP video payload. Returns a complete Annex-B access unit when the marker bit ends a frame.
+        public func push(payload: [UInt8], timestamp: UInt32, marker: Bool) -> (annexB: [UInt8], timestamp: UInt32, isKeyframe: Bool)? {
+            guard !payload.isEmpty else { return nil }
+            if let cur = currentTimestamp, cur != timestamp {
+                // New frame started without seeing previous marker: drop incomplete old buffer.
+                frameBuffer.removeAll(keepingCapacity: true)
+                fuBuffer.removeAll(keepingCapacity: true)
+                inFU = false
+                sawIDR = false
+            }
+            currentTimestamp = timestamp
+
+            let nalType = payload[0] & 0x1F
+            switch nalType {
+            case 1...23:
+                // Single NAL Unit
+                if nalType == 5 { sawIDR = true }
+                frameBuffer.append(contentsOf: Self.startCode)
+                frameBuffer.append(contentsOf: payload)
+            case 24:
+                // STAP-A: multiple aggregated NALUs prefixed by 2-byte big-endian lengths
+                var offset = 1
+                while offset + 2 <= payload.count {
+                    let size = (Int(payload[offset]) << 8) | Int(payload[offset + 1])
+                    offset += 2
+                    guard size > 0, offset + size <= payload.count else { break }
+                    let slice = payload[offset..<(offset + size)]
+                    if (slice.first ?? 0) & 0x1F == 5 { sawIDR = true }
+                    frameBuffer.append(contentsOf: Self.startCode)
+                    frameBuffer.append(contentsOf: slice)
+                    offset += size
+                }
+            case 28:
+                // FU-A fragment
+                guard payload.count >= 2 else { return nil }
+                let fuIndicator = payload[0]
+                let fuHeader = payload[1]
+                let start = (fuHeader & 0x80) != 0
+                let end = (fuHeader & 0x40) != 0
+                let origType = fuHeader & 0x1F
+                if start {
+                    fuBuffer.removeAll(keepingCapacity: true)
+                    let reconstructedHeader = (fuIndicator & 0xE0) | origType
+                    fuBuffer.append(reconstructedHeader)
+                    fuBuffer.append(contentsOf: payload[2...])
+                    inFU = true
+                    if origType == 5 { sawIDR = true }
+                } else if inFU {
+                    fuBuffer.append(contentsOf: payload[2...])
+                }
+                if end && inFU {
+                    frameBuffer.append(contentsOf: Self.startCode)
+                    frameBuffer.append(contentsOf: fuBuffer)
+                    fuBuffer.removeAll(keepingCapacity: true)
+                    inFU = false
+                }
+            default:
+                break
+            }
+
+            guard marker, !frameBuffer.isEmpty else { return nil }
+            let completed = frameBuffer
+            let keyframe = sawIDR
+            frameBuffer.removeAll(keepingCapacity: true)
+            fuBuffer.removeAll(keepingCapacity: true)
+            inFU = false
+            sawIDR = false
+            return (completed, timestamp, keyframe)
+        }
     }
 }

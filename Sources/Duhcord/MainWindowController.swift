@@ -50,6 +50,122 @@ private final class MainRootViewController: NSViewController {
     }
 }
 
+/// Center split column container seamlessly switching between standard `MessagesViewController`
+/// (with optional Forum back breadcrumb) and `ForumViewController` (`C-05`).
+@MainActor
+private final class CenterContentViewController: NSViewController {
+    var onBackToForum: ((Snowflake) -> Void)?
+
+    let messagesVC: MessagesViewController
+    let forumVC: ForumViewController
+
+    private let breadcrumbBar = NSVisualEffectView()
+    private let backButton = NSButton(title: "← Back to Forum", target: nil, action: nil)
+    private let messagesContainer = NSView()
+    private var parentForumID: Snowflake?
+    private var messagesTopToRoot: NSLayoutConstraint!
+    private var messagesTopToBar: NSLayoutConstraint!
+
+    init(messagesVC: MessagesViewController, forumVC: ForumViewController) {
+        self.messagesVC = messagesVC
+        self.forumVC = forumVC
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        let root = NSView()
+
+        breadcrumbBar.material = .titlebar
+        breadcrumbBar.blendingMode = .withinWindow
+        breadcrumbBar.isHidden = true
+        backButton.bezelStyle = .recessed
+        backButton.controlSize = .small
+        backButton.target = self
+        backButton.action = #selector(backClicked)
+        backButton.translatesAutoresizingMaskIntoConstraints = false
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        breadcrumbBar.addSubview(backButton)
+        breadcrumbBar.addSubview(sep)
+
+        addChild(messagesVC)
+        addChild(forumVC)
+        [breadcrumbBar, messagesContainer, forumVC.view].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview($0)
+        }
+        messagesVC.view.translatesAutoresizingMaskIntoConstraints = false
+        messagesContainer.addSubview(messagesVC.view)
+        forumVC.view.isHidden = true
+
+        messagesTopToRoot = messagesContainer.topAnchor.constraint(equalTo: root.topAnchor)
+        messagesTopToBar = messagesContainer.topAnchor.constraint(equalTo: breadcrumbBar.bottomAnchor)
+
+        NSLayoutConstraint.activate([
+            breadcrumbBar.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
+            breadcrumbBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            breadcrumbBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            breadcrumbBar.heightAnchor.constraint(equalToConstant: 32),
+
+            backButton.leadingAnchor.constraint(equalTo: breadcrumbBar.leadingAnchor, constant: 12),
+            backButton.centerYAnchor.constraint(equalTo: breadcrumbBar.centerYAnchor),
+            sep.leadingAnchor.constraint(equalTo: breadcrumbBar.leadingAnchor),
+            sep.trailingAnchor.constraint(equalTo: breadcrumbBar.trailingAnchor),
+            sep.bottomAnchor.constraint(equalTo: breadcrumbBar.bottomAnchor),
+
+            messagesTopToRoot,
+            messagesContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            messagesContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            messagesContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            messagesVC.view.topAnchor.constraint(equalTo: messagesContainer.topAnchor),
+            messagesVC.view.leadingAnchor.constraint(equalTo: messagesContainer.leadingAnchor),
+            messagesVC.view.trailingAnchor.constraint(equalTo: messagesContainer.trailingAnchor),
+            messagesVC.view.bottomAnchor.constraint(equalTo: messagesContainer.bottomAnchor),
+
+            forumVC.view.topAnchor.constraint(equalTo: root.topAnchor),
+            forumVC.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            forumVC.view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            forumVC.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        view = root
+    }
+
+    func showForum(channelID: Snowflake) {
+        parentForumID = nil
+        breadcrumbBar.isHidden = true
+        messagesTopToBar.isActive = false
+        messagesTopToRoot.isActive = true
+        messagesContainer.isHidden = true
+        forumVC.view.isHidden = false
+        forumVC.show(channelID: channelID)
+    }
+
+    func showMessages(forumParent: Channel? = nil) {
+        forumVC.view.isHidden = true
+        messagesContainer.isHidden = false
+        if let forumParent {
+            parentForumID = forumParent.id
+            backButton.title = "← Back to #\(forumParent.displayName)"
+            breadcrumbBar.isHidden = false
+            messagesTopToRoot.isActive = false
+            messagesTopToBar.isActive = true
+        } else {
+            parentForumID = nil
+            breadcrumbBar.isHidden = true
+            messagesTopToBar.isActive = false
+            messagesTopToRoot.isActive = true
+        }
+    }
+
+    @objc private func backClicked() {
+        if let id = parentForumID { onBackToForum?(id) }
+    }
+}
+
 /// The native macOS window: Server sidebar, Channel list, Messages, and Collapsible Trailing Inspector
 /// (Members / Pinned Messages / Private Security), with a floating translucent bottom-left Account Dock
 /// and a unified Apple HIG toolbar.
@@ -62,12 +178,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let guildList: GuildListViewController
     private let channelList: ChannelListViewController
     private let messages: MessagesViewController
+    private let forum: ForumViewController
+    private let centerContent: CenterContentViewController
     private let inspector: InspectorViewController
     private let inspectorItem: NSSplitViewItem
     private let accountBar = AccountBar()
     private var audioPopover: NSPopover?
     private var switcher: QuickSwitcher?
     private var voiceDetails: VoiceDetailsWindowController?
+    private var screenEncoder: ScreenCaptureEncoder?
+    private var streamViewer: StreamViewerWindowController?
     private var serverSettingsWindows: [Snowflake: ServerSettingsWindowController] = [:]
     private var channelSettingsWindows: [Snowflake: ChannelSettingsWindowController] = [:]
     private var friendsWindow: FriendsWindowController?
@@ -115,6 +235,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         guildList = GuildListViewController(store: session.store)
         channelList = ChannelListViewController(store: session.store, voice: voice)
         messages = MessagesViewController(session: session)
+        forum = ForumViewController(session: session)
+        centerContent = CenterContentViewController(messagesVC: messages, forumVC: forum)
         profiles = ProfileController(session: session)
         ownStatus = OwnStatus(session: session, initialStatus: AccountStore.lastStatus(for: AccountStore.currentID))
         privateChat = PrivateChatController(session: session)
@@ -133,7 +255,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelItem.minimumThickness = 232
         channelItem.maximumThickness = 340
 
-        let messageItem = NSSplitViewItem(viewController: messages)
+        let messageItem = NSSplitViewItem(viewController: centerContent)
         messageItem.minimumThickness = 380
 
         if #available(macOS 14, *) {
@@ -268,9 +390,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelList.onVoiceModMove = { [weak self] uid, gid, targetChID in
             self?.performVoiceMod { try await self?.session.rest.updateMember(uid, in: gid, voiceChannelID: .some(targetChID)) }
         }
+        channelList.onShareScreen = { [weak self] in self?.toggleScreenShare() }
+        channelList.onWatchStream = { [weak self] key, name in self?.watchStream(streamKey: key, streamerName: name) }
         channelList.isPrivateE2EEChannel = { [weak self] chID in
             self?.privateV4.isChannelPrivate(chID) == true
         }
+
+        // Forum browser callbacks (`C-05`)
+        forum.onOpenPost = { [weak self] postID in self?.select(channelID: postID) }
+        centerContent.onBackToForum = { [weak self] forumID in self?.select(channelID: forumID) }
 
         // Inspector callbacks
         inspector.onShowProfile = { [weak self] userID, guildID, rect, view in
@@ -357,9 +485,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             self.channelList.voiceChanged()
             self.refreshAccountControls()
             self.refreshVoiceToolbar()
-            if !self.voice.isInCall { self.voiceDetails?.close() }
+            if !self.voice.isInCall {
+                self.voiceDetails?.close()
+                self.stopScreenShareAndViewer(notifyVoice: false)
+            }
         }
         voice.onProblem = { [weak self] title, detail in self?.showVoiceProblem(title: title, detail: detail) }
+        voice.onStreamChange = { [weak self] in
+            guard let self else { return }
+            self.channelList.voiceChanged()
+            switch self.voice.streamStatus {
+            case .idle:
+                self.stopScreenShareAndViewer(notifyVoice: false)
+            case .connecting:
+                self.streamViewer?.updateConnection(connected: false, endToEndEncrypted: false)
+            case .live(_, _, let e2ee):
+                self.streamViewer?.updateConnection(connected: true, endToEndEncrypted: e2ee)
+            }
+        }
+        voice.onStreamVideoFrame = { [weak self] _, annexB, timestamp, _ in
+            self?.streamViewer?.enqueueRemoteAnnexB(annexB, timestamp: timestamp)
+        }
 
         // Store events
         session.store.onChange = { [weak self] change in self?.handle(change) }
@@ -745,6 +891,95 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
     }
 
+    // MARK: - Go Live Screen Sharing (`V-06`)
+
+    private func toggleScreenShare() {
+        if voice.streamStatus.isHosting {
+            stopScreenShareAndViewer(notifyVoice: true)
+            return
+        }
+        guard voice.isInCall, let parentVC = window?.contentViewController else { return }
+        let picker = ShareScreenPickerSheetController()
+        picker.onStartShare = { [weak self] config in
+            self?.beginScreenShare(config: config)
+        }
+        parentVC.presentAsSheet(picker)
+    }
+
+    private func beginScreenShare(config: ScreenShareConfig) {
+        stopScreenShareAndViewer(notifyVoice: true)
+        let viewer = StreamViewerWindowController(title: config.source.label, isHosting: true)
+        viewer.onTogglePause = { [weak self] paused in
+            self?.screenEncoder?.setPaused(paused)
+            self?.voice.setStreamPaused(paused)
+        }
+        viewer.onStop = { [weak self] in
+            self?.stopScreenShareAndViewer(notifyVoice: true)
+        }
+        streamViewer = viewer
+        viewer.showWindow(nil)
+
+        let encoder = ScreenCaptureEncoder()
+        encoder.onEncodedFrame = { [weak self] annexB, ts90k, isKey in
+            DispatchQueue.main.async { [weak self] in
+                self?.voice.sendStreamVideoFrame(annexB, timestamp: ts90k, isKeyframe: isKey)
+            }
+        }
+        encoder.onLocalPreviewBuffer = { [weak viewer] sampleBuffer in
+            let box = Handoff(value: sampleBuffer)
+            DispatchQueue.main.async { [weak viewer] in
+                viewer?.enqueueSampleBuffer(box.value)
+            }
+        }
+        encoder.onError = { [weak self] message in
+            DispatchQueue.main.async { [weak self] in
+                self?.stopScreenShareAndViewer(notifyVoice: true)
+                self?.showVoiceProblem(title: "Screen share stopped", detail: message)
+            }
+        }
+        screenEncoder = encoder
+        voice.startHostingStream(width: config.width, height: config.height, fps: config.fps)
+        Task { @MainActor [weak self] in
+            do {
+                try await encoder.start(config: config)
+            } catch {
+                self?.stopScreenShareAndViewer(notifyVoice: true)
+                self?.showVoiceProblem(title: "Couldn't start screen share", detail: error.localizedDescription)
+            }
+        }
+    }
+
+    private func watchStream(streamKey: String, streamerName: String) {
+        if let parsed = StreamKey(rawValue: streamKey), voice.channelID != parsed.channelID {
+            if let ch = session.store.channel(parsed.channelID), ch.isVoice {
+                voice.join(ch)
+            } else {
+                voice.joinDMCall(channelID: parsed.channelID, ring: false)
+            }
+        }
+        stopScreenShareAndViewer(notifyVoice: true)
+        let viewer = StreamViewerWindowController(title: streamerName, isHosting: false)
+        viewer.onStop = { [weak self] in
+            self?.stopScreenShareAndViewer(notifyVoice: true)
+        }
+        streamViewer = viewer
+        viewer.showWindow(nil)
+        voice.watchStream(streamKey: streamKey)
+    }
+
+    private func stopScreenShareAndViewer(notifyVoice: Bool) {
+        screenEncoder?.stop()
+        screenEncoder = nil
+        if let viewer = streamViewer {
+            streamViewer = nil
+            viewer.onStop = nil
+            viewer.close()
+        }
+        if notifyVoice {
+            voice.stopStream()
+        }
+    }
+
     private func performVoiceMod(_ work: @escaping () async throws -> Void) {
         Task { @MainActor [weak self] in
             do {
@@ -779,6 +1014,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         inboxPopover?.close()
         friendsWindow?.close()
         voiceDetails?.close()
+        stopScreenShareAndViewer(notifyVoice: false)
         serverSettingsWindows.values.forEach { $0.close() }
         channelSettingsWindows.values.forEach { $0.close() }
         PlaybackCoordinator.shared.stopAll()
@@ -804,6 +1040,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         inboxPopover?.close()
         friendsWindow?.close()
         voiceDetails?.close()
+        stopScreenShareAndViewer(notifyVoice: false)
         serverSettingsWindows.values.forEach { $0.close() }
         channelSettingsWindows.values.forEach { $0.close() }
         voice.leave()
@@ -938,6 +1175,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             refreshAccount()
         case .channels(let guildID):
             messages.channelsChanged()
+            forum.reload()
             if guildID == nil || place == .guild(guildID!) {
                 channelList.reload()
                 updateTitle()
@@ -945,6 +1183,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             refreshAccount()
         case .voice(let guildID):
             if place == .guild(guildID) { channelList.voiceMembersChanged() }
+        case .streams(let guildID):
+            if let guildID, place == .guild(guildID) { channelList.voiceMembersChanged() }
         case .presence(let userID):
             profiles.presenceChanged(userID)
             inspector.presenceDidUpdate(userID: userID)
@@ -1020,6 +1260,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         } else if let first = channelList.channelIDs.first {
             select(channelID: first)
         } else {
+            centerContent.showMessages()
             messages.show(channelID: nil)
             inspector.setChannel(nil)
             updateTitle()
@@ -1033,7 +1274,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         lastChannel[place] = channelID
         channelList.select(channelID)
-        messages.show(channelID: channelID)
+        let ch = session.store.channel(channelID)
+        if ch?.isForumOrMedia == true {
+            centerContent.showForum(channelID: channelID)
+        } else {
+            let parentForum: Channel? = {
+                guard let ch, ch.isThread, let pid = ch.parentId,
+                      let parent = session.store.channel(pid), parent.isForumOrMedia else { return nil }
+                return parent
+            }()
+            centerContent.showMessages(forumParent: parentForum)
+            messages.show(channelID: channelID)
+        }
         session.open(channelID: channelID)
         inspector.setChannel(channelID)
         privateChat.scan(channelID: channelID)

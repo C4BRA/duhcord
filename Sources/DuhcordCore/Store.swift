@@ -29,6 +29,8 @@ public final class Store {
         case note(userID: Snowflake)
         /// DM or Group DM voice call started, updated, or ended (`V-02`).
         case dmCall(channelID: Snowflake)
+        /// Go Live screen share started, updated, or ended (`V-06`).
+        case streams(guildID: Snowflake?)
     }
 
     public var onChange: ((Change) -> Void)?
@@ -76,6 +78,8 @@ public final class Store {
     public private(set) var activeDMCalls: [Snowflake: DMCallEvent] = [:]
     /// Server folders decoded from `PreloadedUserSettings` (`C-04`).
     public private(set) var guildFolders: [GuildFolder] = []
+    /// Active Go Live streams (`streamKey` → `ActiveStream`) (`V-06`).
+    public private(set) var activeStreams: [String: ActiveStream] = [:]
     /// Status and activities for everyone we've been told is online. Offline people are dropped, so this only
     /// grows with the number of people online at once.
     private var presences: [Snowflake: Presence] = [:]
@@ -432,7 +436,7 @@ public final class Store {
         }
         func item(_ channel: Channel) -> ChannelListItem { channel.isVoice ? .voiceChannel(channel) : .channel(channel) }
 
-        let listed = visible.filter { ($0.kind == .text || $0.kind == .announcement) || $0.isVoice }
+        let listed = visible.filter { ($0.kind == .text || $0.kind == .announcement || $0.isForumOrMedia) || $0.isVoice }
         var items: [ChannelListItem] = listed.filter { $0.parentId == nil }.sorted(by: byKindThenPosition).map(item)
 
         let canManage = (base & Permissions.manageChannels) != 0
@@ -490,6 +494,17 @@ public final class Store {
         }
         mentionTotals = totals
         return totals
+    }
+
+    /// Active threads belonging to a Forum or Media channel, newest activity first (`C-05`).
+    public func forumPosts(in channelID: Snowflake) -> [Channel] {
+        channels.values
+            .filter { $0.isThread && $0.parentId == channelID }
+            .sorted {
+                let a = $0.lastMessageId?.snowflakeValue ?? $0.id.snowflakeValue
+                let b = $1.lastMessageId?.snowflakeValue ?? $1.id.snowflakeValue
+                return a > b
+            }
     }
 
     /// Who is in a voice channel.
@@ -1000,6 +1015,28 @@ public final class Store {
 
         case .guildBanRemove:
             break
+
+        case .streamCreate(let ev):
+            activeStreams[ev.streamKey] = ActiveStream(
+                streamKey: ev.streamKey, rtcServerID: ev.rtcServerId, region: ev.region,
+                viewerIDs: ev.viewerIds ?? [], paused: ev.paused ?? false
+            )
+            onChange?(.streams(guildID: StreamKey(rawValue: ev.streamKey)?.guildID))
+
+        case .streamUpdate(let ev):
+            if var cur = activeStreams[ev.streamKey] {
+                if let viewers = ev.viewerIds { cur.viewerIDs = viewers }
+                if let paused = ev.paused { cur.paused = paused }
+                activeStreams[ev.streamKey] = cur
+                onChange?(.streams(guildID: StreamKey(rawValue: ev.streamKey)?.guildID))
+            }
+
+        case .streamServerUpdate:
+            break
+
+        case .streamDelete(let ev):
+            activeStreams.removeValue(forKey: ev.streamKey)
+            onChange?(.streams(guildID: StreamKey(rawValue: ev.streamKey)?.guildID))
         }
     }
 
@@ -1021,6 +1058,7 @@ public final class Store {
         userNotes = [:]
         activeDMCalls = [:]
         guildFolders = []
+        activeStreams = [:]
         presences = [:]
         users = [:]
         cacheOrder = []

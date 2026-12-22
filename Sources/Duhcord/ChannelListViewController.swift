@@ -46,6 +46,9 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
     var onVoiceModMute: ((_ userID: Snowflake, _ guildID: Snowflake, _ muted: Bool) -> Void)?
     var onVoiceModDeafen: ((_ userID: Snowflake, _ guildID: Snowflake, _ deafened: Bool) -> Void)?
     var onVoiceModMove: ((_ userID: Snowflake, _ guildID: Snowflake, _ channelID: Snowflake?) -> Void)?
+    /// Go Live screen sharing actions (`V-06`).
+    var onShareScreen: (() -> Void)?
+    var onWatchStream: ((_ streamKey: String, _ streamerName: String) -> Void)?
     /// Returns true if a channel has active Tier 3/4 Duhcord Private Mode encryption.
     var isPrivateE2EEChannel: ((Snowflake) -> Bool)?
 
@@ -127,6 +130,7 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         voiceBar.onDeafen = { [weak self] in self?.voice.toggleDeafen() }
         voiceBar.onLeave = { [weak self] in self?.voice.leave() }
         voiceBar.onShowDetails = { [weak self] in self?.onShowVoiceDetails?() }
+        voiceBar.onShareScreen = { [weak self] in self?.onShareScreen?() }
 
         let container = NSVisualEffectView()
         container.material = .sidebar
@@ -241,7 +245,7 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
                     guard keep else { continue }
                 }
                 built.append(.item(item))
-                if let gid = ch.guildId {
+                if !ch.isForumOrMedia, let gid = ch.guildId {
                     let threads = store.activeThreads(in: gid).filter { $0.parentId == ch.id }
                     for t in threads {
                         built.append(.thread(t))
@@ -327,7 +331,8 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         let guild = voice.guildID.flatMap { store.guilds[$0] }
         voiceBar.update(status: voice.status, place: [channel?.displayName, guild?.name].compactMap { $0 }.joined(separator: " · "),
                         muted: voice.muted || voice.deafened, deafened: voice.deafened,
-                        serverMuted: voice.serverMuted, serverDeafened: voice.serverDeafened)
+                        serverMuted: voice.serverMuted, serverDeafened: voice.serverDeafened,
+                        isSharingScreen: voice.streamStatus.isHosting)
         showVoiceBar(true)
     }
 
@@ -760,6 +765,13 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
                 },
             ]
             if userID != store.me?.id {
+                if state.selfStream, let vcID = state.channelId {
+                    let streamKey = StreamKey(guildID: guildID, channelID: vcID, userID: userID).rawValue
+                    let streamerName = name(of: state, in: guildID)
+                    items.insert(ActionMenuItem("Watch Stream", symbol: "tv.fill") { [weak self] in
+                        self?.onWatchStream?(streamKey, streamerName)
+                    }, at: 0)
+                }
                 items.append(ActionMenuItem("Message", symbol: "bubble.left") { [weak self] in
                     self?.onMessageUser?(userID)
                 })
@@ -1168,6 +1180,7 @@ private final class ChannelCell: NSTableCellView {
     private let statusDot = NSView()
     private let label = NSTextField(labelWithString: "")
     private let e2eeBadge = NSImageView()
+    private let liveBadge = NSTextField(labelWithString: " LIVE ")
     private let badge = BadgeView()
     private let muteIcon = NSImageView()
     private let deafenIcon = NSImageView()
@@ -1217,6 +1230,13 @@ private final class ChannelCell: NSTableCellView {
         e2eeBadge.contentTintColor = .systemGreen
         e2eeBadge.isHidden = true
 
+        liveBadge.font = NSFont.systemFont(ofSize: 9, weight: .bold)
+        liveBadge.textColor = .white
+        liveBadge.wantsLayer = true
+        liveBadge.layer?.cornerRadius = 3
+        liveBadge.layer?.backgroundColor = NSColor.systemRed.cgColor
+        liveBadge.isHidden = true
+
         for (view, symbol, label) in [(muteIcon, "mic.slash.fill", "Muted"), (deafenIcon, "speaker.slash.fill", "Deafened")] {
             view.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
             view.symbolConfiguration = .init(pointSize: 12, weight: .medium)
@@ -1246,7 +1266,7 @@ private final class ChannelCell: NSTableCellView {
         statusDot.layer?.borderWidth = 1.5
         statusDot.setAccessibilityElement(false)
 
-        [categoryChevron, icon, lockBadge, avatar, cluster, statusDot, label, e2eeBadge, badge, voiceIcons,
+        [categoryChevron, icon, lockBadge, avatar, cluster, statusDot, label, e2eeBadge, liveBadge, badge, voiceIcons,
          addCategoryChannelBtn, hoverActions].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             addSubview($0)
@@ -1294,6 +1314,8 @@ private final class ChannelCell: NSTableCellView {
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
             e2eeBadge.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 4),
             e2eeBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            liveBadge.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 5),
+            liveBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             badge.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: Theme.Spacing.tight),
             badge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.related),
@@ -1415,6 +1437,7 @@ private final class ChannelCell: NSTableCellView {
         avatar.layer?.borderWidth = 0
         addCategoryChannelBtn.isHidden = true
         e2eeBadge.isHidden = true
+        liveBadge.isHidden = true
         showsVoiceChatAction = false
         showsInviteAction = false
         showsEditAction = false
@@ -1447,8 +1470,19 @@ private final class ChannelCell: NSTableCellView {
                 use(.none)
             } else {
                 use(.icon)
-                icon.image = NSImage(systemSymbolName: isMuted ? "bell.slash" : (c.kind == .announcement ? "megaphone" : "number"),
-                                     accessibilityDescription: "Text channel")
+                let symbolName: String
+                if isMuted {
+                    symbolName = "bell.slash"
+                } else if c.kind == .forum {
+                    symbolName = "bubble.left.and.text.bubble.right"
+                } else if c.kind == .media {
+                    symbolName = "photo.stack"
+                } else if c.kind == .announcement {
+                    symbolName = "megaphone"
+                } else {
+                    symbolName = "number"
+                }
+                icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Channel")
                 icon.contentTintColor = unread ? .labelColor : .secondaryLabelColor
                 lockBadge.isHidden = !isRoleRestricted
                 e2eeBadge.isHidden = !isE2EE
@@ -1496,6 +1530,7 @@ private final class ChannelCell: NSTableCellView {
         avatar.layer?.borderWidth = 0
         addCategoryChannelBtn.isHidden = true
         e2eeBadge.isHidden = true
+        liveBadge.isHidden = true
         showsVoiceChatAction = false
         showsInviteAction = false
         showsEditAction = false
@@ -1517,6 +1552,7 @@ private final class ChannelCell: NSTableCellView {
         let side = Theme.IconSize.listAvatar
         addCategoryChannelBtn.isHidden = true
         e2eeBadge.isHidden = true
+        liveBadge.isHidden = !state.selfStream
         showsVoiceChatAction = false
         showsInviteAction = false
         showsEditAction = false
@@ -1636,12 +1672,14 @@ private final class VoiceBar: NSVisualEffectView {
     var onDeafen: (() -> Void)?
     var onLeave: (() -> Void)?
     var onShowDetails: (() -> Void)?
+    var onShareScreen: (() -> Void)?
 
     private let statusLabel = NSButton(title: "", target: nil, action: nil)
     private let placeLabel = NSTextField(labelWithString: "")
     private let muteButton = VoiceBar.button("Mute")
     private let deafenButton = VoiceBar.button("Deafen")
     private let leaveButton = VoiceBar.button("Disconnect")
+    private let shareScreenButton = NSButton(title: "Share Screen", target: nil, action: nil)
 
     init() {
         super.init(frame: .zero)
@@ -1668,14 +1706,19 @@ private final class VoiceBar: NSVisualEffectView {
         leaveButton.target = self
         leaveButton.action = #selector(leave)
 
-        let comingSoon = NSStackView(views: [
-            Self.box("video.fill", "Video"),
-            Self.box("display", "Share Your Screen"),
-        ])
-        comingSoon.distribution = .fillEqually
-        comingSoon.spacing = Theme.Spacing.related
+        shareScreenButton.bezelStyle = .rounded
+        shareScreenButton.controlSize = .regular
+        shareScreenButton.image = Self.symbol("display", "Share Your Screen")
+        shareScreenButton.imagePosition = .imageLeading
+        shareScreenButton.target = self
+        shareScreenButton.action = #selector(shareScreenClicked)
+        shareScreenButton.toolTip = "Share Your Screen (Go Live)"
 
-        let views: [NSView] = [statusLabel, placeLabel, muteButton, deafenButton, leaveButton, comingSoon]
+        let mediaRow = NSStackView(views: [shareScreenButton])
+        mediaRow.distribution = .fillEqually
+        mediaRow.spacing = Theme.Spacing.related
+
+        let views: [NSView] = [statusLabel, placeLabel, muteButton, deafenButton, leaveButton, mediaRow]
         views.forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             addSubview($0)
@@ -1687,10 +1730,10 @@ private final class VoiceBar: NSVisualEffectView {
             placeLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 1),
             placeLabel.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
             placeLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteButton.leadingAnchor, constant: -6),
-            comingSoon.topAnchor.constraint(equalTo: placeLabel.bottomAnchor, constant: 8),
-            comingSoon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            comingSoon.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            comingSoon.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            mediaRow.topAnchor.constraint(equalTo: placeLabel.bottomAnchor, constant: 8),
+            mediaRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            mediaRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            mediaRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
 
             leaveButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             deafenButton.trailingAnchor.constraint(equalTo: leaveButton.leadingAnchor, constant: -2),
@@ -1720,7 +1763,7 @@ private final class VoiceBar: NSVisualEffectView {
     }
 
     func update(status: VoiceController.Status, place: String, muted: Bool, deafened: Bool, serverMuted: Bool,
-                serverDeafened: Bool) {
+                serverDeafened: Bool, isSharingScreen: Bool = false) {
         switch status {
         case .idle, .connecting:
             setStatus("Connecting…", color: .secondaryLabelColor)
@@ -1751,6 +1794,10 @@ private final class VoiceBar: NSVisualEffectView {
         deafenButton.image = Self.symbol(soundOff ? "speaker.slash.fill" : "headphones", deafened ? "Undeafen" : "Deafen")
         deafenButton.contentTintColor = soundOff ? .systemRed : .secondaryLabelColor
         deafenButton.toolTip = deafened ? "Undeafen" : "Deafen"
+        shareScreenButton.title = isSharingScreen ? "Stop Sharing" : "Share Screen"
+        shareScreenButton.contentTintColor = isSharingScreen ? .systemRed : nil
+        shareScreenButton.image = Self.symbol(isSharingScreen ? "stop.circle.fill" : "display", shareScreenButton.title)
+        shareScreenButton.toolTip = isSharingScreen ? "Stop Sharing Your Screen" : "Share Your Screen (Go Live)"
     }
 
     private func setStatus(_ text: String, color: NSColor) {
@@ -1765,6 +1812,7 @@ private final class VoiceBar: NSVisualEffectView {
     @objc private func mute() { onMute?() }
     @objc private func deafen() { onDeafen?() }
     @objc private func leave() { onLeave?() }
+    @objc private func shareScreenClicked() { onShareScreen?() }
 
     private static func symbol(_ name: String, _ label: String) -> NSImage? {
         NSImage(systemSymbolName: name, accessibilityDescription: label)?
