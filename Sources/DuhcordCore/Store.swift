@@ -60,6 +60,8 @@ public final class Store {
     private var knownMembers: [Snowflake: [Snowflake: Member]] = [:]
     /// Live virtualized member lists from Gateway Opcode 37 (`GUILD_MEMBER_LIST_UPDATE`).
     private var memberLists: [Snowflake: MemberListState] = [:]
+    /// Per-server & per-channel mute / notification overrides (`@me` key for DM settings).
+    private var guildSettings: [Snowflake: UserGuildSettings] = [:]
     /// Status and activities for everyone we've been told is online. Offline people are dropped, so this only
     /// grows with the number of people online at once.
     private var presences: [Snowflake: Presence] = [:]
@@ -181,6 +183,79 @@ public final class Store {
         memberLists[guildID]
     }
 
+    public func userGuildSettings(for guildID: Snowflake) -> UserGuildSettings? {
+        guildSettings[guildID]
+    }
+
+    public func isGuildMuted(_ guildID: Snowflake) -> Bool {
+        guildSettings[guildID]?.isCurrentlyMuted ?? false
+    }
+
+    public func isChannelMuted(_ channelID: Snowflake) -> Bool {
+        guard let ch = channels[channelID] else { return false }
+        let key = ch.guildId ?? Self.directMessagesKey
+        if let settings = guildSettings[key] {
+            if let ov = settings.channelOverrides.first(where: { $0.channelId == channelID }) {
+                if ov.isCurrentlyMuted { return true }
+            }
+            if let parentID = ch.parentId,
+               let parentOv = settings.channelOverrides.first(where: { $0.channelId == parentID }),
+               parentOv.isCurrentlyMuted {
+                return true
+            }
+            if settings.isCurrentlyMuted { return true }
+        }
+        return false
+    }
+
+    /// All custom emojis available across the user's guilds (current guild first when `preferredGuildID` is given).
+    public func customEmojis(preferring guildID: Snowflake? = nil) -> [(guildName: String, guildID: Snowflake, emojis: [GuildEmoji])] {
+        var list = orderedGuilds.filter { !$0.emojis.isEmpty }.map { ($0.name, $0.id, $0.emojis.filter { $0.available != false }) }
+        if let guildID, let idx = list.firstIndex(where: { $0.1 == guildID }), idx > 0 {
+            let item = list.remove(at: idx)
+            list.insert(item, at: 0)
+        }
+        return list.filter { !$0.2.isEmpty }
+    }
+
+    /// Known members cached for a guild (useful for `@` mention autocomplete).
+    public func cachedMembers(in guildID: Snowflake) -> [Member] {
+        Array((knownMembers[guildID] ?? [:]).values)
+    }
+
+    /// All active (non-archived) threads in a guild, grouped by parent channel.
+    public func activeThreads(in guildID: Snowflake) -> [Channel] {
+        channels.values
+            .filter { $0.guildId == guildID && $0.isThread && $0.threadMetadata?.archived != true }
+            .sorted { ($0.lastMessageId ?? $0.id).snowflakeValue > ($1.lastMessageId ?? $1.id).snowflakeValue }
+    }
+
+    /// Returns the last-read message ID before opening a channel (for the "NEW" unread divider).
+    public func lastReadMessageID(in channelID: Snowflake) -> Snowflake? {
+        readStates[channelID]?.lastMessageId
+    }
+
+    /// Replaces the message cache for `channelID` centered around a jump target (`M-11`).
+    public func setAroundHistory(_ messages: [Message], for channelID: Snowflake) {
+        let sorted = messages.sorted { $0.id.snowflakeValue < $1.id.snowflakeValue }
+        for message in sorted {
+            remember(message.author)
+            message.mentions?.forEach(remember)
+        }
+        messageCache[channelID] = sorted
+        fullyLoaded.remove(channelID)
+        touch(channelID)
+        onChange?(.messages(channelID: channelID))
+    }
+
+    /// Locally marks a channel unread starting from `messageID`.
+    public func markUnreadLocally(_ channelID: Snowflake, before messageID: Snowflake) {
+        let prevID = String(max(0, messageID.snowflakeValue &- 1))
+        readStates[channelID] = ReadState(id: channelID, lastMessageId: prevID, mentionCount: 1)
+        mentionTotals = nil
+        onChange?(.unread(channelID: channelID))
+    }
+
     /// A member's server-specific avatar hash if known.
     public func memberAvatarHash(_ userID: Snowflake, in guildID: Snowflake) -> String? {
         knownMembers[guildID]?[userID]?.avatar
@@ -291,6 +366,7 @@ public final class Store {
     }
 
     public func isUnread(_ channelID: Snowflake) -> Bool {
+        guard !isChannelMuted(channelID) else { return false }
         guard let last = channels[channelID]?.lastMessageId else { return false }
         // With no read state we treat the channel as read, so servers you've never opened don't all light up.
         guard let read = readStates[channelID] else { return false }
@@ -388,11 +464,25 @@ public final class Store {
         message.mentions?.forEach { users[$0.id] = $0 }
     }
 
-    /// Whether a new message deserves a desktop notification.
+    /// Whether a new message deserves a desktop notification (honoring guild & channel mutes/overrides).
     public func shouldNotify(_ message: Message) -> Bool {
         guard let me, message.author.id != me.id else { return false }
+        if isChannelMuted(message.channelId) { return false }
         if channels[message.channelId]?.isPrivate == true { return true }
-        return mentionsMe(message)
+        let gid = channels[message.channelId]?.guildId
+        let settings = gid.flatMap { guildSettings[$0] }
+        let chOverride = settings?.channelOverrides.first(where: { $0.channelId == message.channelId })
+        let level = chOverride?.messageNotifications ?? settings?.messageNotifications ?? 1
+        if level == 2 { return false } // Nothing
+        if level == 0 { return true }  // All messages
+        // Only @mentions: also honor suppress_everyone / suppress_roles
+        if message.mentionEveryone == true && settings?.suppressEveryone != true { return true }
+        if message.mentions?.contains(where: { $0.id == me.id }) == true { return true }
+        if settings?.suppressRoles != true, let roleMentions = message.mentionRoles, !roleMentions.isEmpty, let gid {
+            let mine = Set(myRoles[gid] ?? [])
+            if roleMentions.contains(where: { mine.contains($0) }) { return true }
+        }
+        return false
     }
 
     // MARK: - Loading messages
@@ -464,6 +554,9 @@ public final class Store {
             }
             ready.presences.forEach(setPresence)
             for state in ready.readStates { readStates[state.id] = state }
+            for s in ready.userGuildSettings {
+                guildSettings[s.guildId ?? Self.directMessagesKey] = s
+            }
             // No change events: the session reports READY itself, and the UI reloads everything once then.
 
         case .resumed:
@@ -521,6 +614,20 @@ public final class Store {
                 if let presence = entry.presence { setPresence(presence) }
             }
             onChange?(.memberList(guildID: update.guildId))
+
+        case .guildEmojisUpdate(let ev):
+            if var guild = guilds[ev.guildId] {
+                guild.emojis = ev.emojis
+                guilds[ev.guildId] = guild
+                onChange?(.guilds)
+            }
+
+        case .userGuildSettingsUpdate(let s):
+            let key = s.guildId ?? Self.directMessagesKey
+            guildSettings[key] = s
+            if let gid = s.guildId { channelListCache[gid] = nil }
+            onChange?(.channels(guildID: s.guildId))
+            onChange?(.unread(channelID: key))
 
         case .channelCreate(let channel), .channelUpdate(let channel):
             var updated = channel
@@ -674,6 +781,36 @@ public final class Store {
             messageCache[ev.channelId]?[i].revision += 1
             onChange?(.messages(channelID: ev.channelId))
 
+        case .messagePollVoteAdd(let ev):
+            guard let i = messageCache[ev.channelId]?.firstIndex(where: { $0.id == ev.messageId }),
+                  var poll = messageCache[ev.channelId]?[i].poll else { return }
+            var results = poll.results ?? Poll.Results(isFinalized: false, answerCounts: [])
+            let isMe = ev.userId == me?.id
+            if let idx = results.answerCounts.firstIndex(where: { $0.id == ev.answerId }) {
+                results.answerCounts[idx].count += 1
+                if isMe { results.answerCounts[idx].meVoted = true }
+            } else {
+                results.answerCounts.append(Poll.AnswerCount(id: ev.answerId, count: 1, meVoted: isMe))
+            }
+            poll.results = results
+            messageCache[ev.channelId]?[i].poll = poll
+            messageCache[ev.channelId]?[i].revision += 1
+            onChange?(.messages(channelID: ev.channelId))
+
+        case .messagePollVoteRemove(let ev):
+            guard let i = messageCache[ev.channelId]?.firstIndex(where: { $0.id == ev.messageId }),
+                  var poll = messageCache[ev.channelId]?[i].poll,
+                  var results = poll.results else { return }
+            let isMe = ev.userId == me?.id
+            if let idx = results.answerCounts.firstIndex(where: { $0.id == ev.answerId }) {
+                results.answerCounts[idx].count = max(0, results.answerCounts[idx].count - 1)
+                if isMe { results.answerCounts[idx].meVoted = false }
+            }
+            poll.results = results
+            messageCache[ev.channelId]?[i].poll = poll
+            messageCache[ev.channelId]?[i].revision += 1
+            onChange?(.messages(channelID: ev.channelId))
+
         case .messageDelete(let deleted):
             onMessagesDeleted?(deleted.channelId, [deleted.id])
             guard messageCache[deleted.channelId] != nil else { return }
@@ -753,6 +890,7 @@ public final class Store {
         voiceByGuild = [:]
         knownMembers = [:]
         memberLists = [:]
+        guildSettings = [:]
         presences = [:]
         users = [:]
         cacheOrder = []

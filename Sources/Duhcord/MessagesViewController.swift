@@ -6,20 +6,23 @@ import UniformTypeIdentifiers
 /// The right column: channel title, message history and the input box.
 @MainActor
 final class MessagesViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuItemValidation {
-    private struct Row {
-        let message: Message
-        /// Same author shortly after the previous message, so the name/time line is skipped.
-        let grouped: Bool
-    }
+    private enum Row {
+        case dayDivider(String)
+        case unreadDivider
+        case message(Message, grouped: Bool)
 
-    private struct RebuildState {
-        let channelID: Snowflake
-        let filterText: String
-        let privateView: Bool
-        let messageCount: Int
-        let firstID: Snowflake?
-        let lastID: Snowflake?
-        let lastConsidered: Message?
+        var messageValue: Message? {
+            if case .message(let m, _) = self { return m }
+            return nil
+        }
+
+        var idKey: String {
+            switch self {
+            case .dayDivider(let label): return "day:\(label)"
+            case .unreadDivider: return "unread"
+            case .message(let m, _): return "msg:\(m.id)"
+            }
+        }
     }
 
     private let session: DiscordSession
@@ -27,6 +30,8 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     /// Someone's name or picture was clicked: show their profile card beside `rect` in `view`.
     var onShowProfile: ((_ userID: Snowflake, _ guildID: Snowflake?, _ rect: NSRect, _ view: NSView) -> Void)?
+    /// User clicked a `#channel` mention or created/opened a thread.
+    var onJumpToChannel: ((Snowflake) -> Void)?
 
     private let emptyLabel = NSTextField(labelWithString: "")
     private let loadingSpinner = NSProgressIndicator()
@@ -34,6 +39,13 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     private let table = NSTableView()
     private let input = ComposerView()
     private let attachButton = NSButton(title: "", target: nil, action: nil)
+    private let savedMediaButton = NSButton(title: "", target: nil, action: nil)
+    private let emojiButton = NSButton(title: "", target: nil, action: nil)
+    private let jumpToPresentButton = NSButton(title: "Jump to Present ↓", target: nil, action: nil)
+    private let autocomplete = ComposerAutocompleteController()
+    private var savedMediaPopover: NSPopover?
+    private var emojiPopover: NSPopover?
+    private var emojiRefreshTimer: Timer?
     private let typingTabs = TypingTabsView()
     private var typingTimer: Timer?
 
@@ -49,23 +61,23 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     private var slowmodeUntil: [Snowflake: Date] = [:]
     private var slowmodeTimer: Timer?
     private var reactionPopover: NSPopover?
+    /// Read boundary captured when opening a channel so the red "NEW" divider remains stable until switching away.
+    private var unreadBoundaryID: Snowflake?
 
     private var channelID: Snowflake?
     private var rows: [Row] = []
-    private var rebuildState: RebuildState?
 
     /// Text from the toolbar's search field: only messages containing it are shown (by text or author).
     /// Searches what's loaded, the way Find works in a document; scrolling up loads older messages to search too.
     var filterText = "" {
         didSet {
             guard filterText != oldValue else { return }
-            rebuildState = nil
             rebuildRows()
             table.reloadData()
             if filterText.isEmpty || !rows.isEmpty { scrollToBottom() }
             updateEmptyState()
             if !filterText.isEmpty {
-                let count = rows.count
+                let count = rows.filter { $0.messageValue != nil }.count
                 NSAccessibility.post(element: table, notification: .announcementRequested, userInfo: [
                     .announcement: count == 0 ? "No matches" : "\(count) matching message\(count == 1 ? "" : "s")",
                     .priority: NSAccessibilityPriorityLevel.medium.rawValue,
@@ -203,43 +215,86 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                                                name: Settings.didChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(backingPropertiesChanged(_:)),
                                                name: NSWindow.didChangeBackingPropertiesNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(customEmojiLoaded),
+                                               name: Theme.customEmojiDidLoad, object: nil)
 
         input.placeholder = "Message"
         input.font = Theme.messageFont
         input.onSend = { [weak self] text in self?.send(text) }
         input.onEscape = { [weak self] in self?.cancelComposerMode() }
         input.onUpArrowEmpty = { [weak self] in self?.editLastOwnMessage() }
+        input.onInterceptCommand = { [weak self] sel in self?.autocomplete.handleCommand(sel) ?? false }
+        input.onSelectionChange = { [weak self] in self?.updateAutocomplete() }
         input.acceptsImages = { [weak self] in self?.canAttachImages ?? false }
+        input.allowsArbitraryFiles = { [weak self] in !(self?.isPrivate ?? true) }
         input.onImages = { [weak self] pasteboard in
             guard let self, self.canAttachImages else { return false }
-            let sources = ImagePrep.sources(from: pasteboard)
+            let sources = ImagePrep.sources(from: pasteboard, allowArbitraryFiles: !self.isPrivate)
             if sources.isEmpty { NSSound.beep() }
             self.attach(sources)
             return true
         }
         input.canSendEmpty = { [weak self] in self.map { !$0.attached.isEmpty || $0.preparing > 0 } ?? false }
 
-        // Images dropped anywhere on the messages attach too, not just on the box.
+        autocomplete.onAccept = { [weak self] range, insertion in
+            self?.input.replaceRange(range, with: insertion)
+            self?.refreshComposerStatus()
+        }
+
+        // Files, images & videos dropped anywhere on the messages attach too, not just on the box.
         root.registerForDraggedTypes([.fileURL, .png, .tiff])
         root.acceptsImages = { [weak self] pasteboard in
-            (self?.canAttachImages ?? false) && ImagePrep.canRead(pasteboard)
+            guard let self, self.canAttachImages else { return false }
+            return ImagePrep.canRead(pasteboard, allowArbitraryFiles: !self.isPrivate)
         }
-        root.onDropImages = { [weak self] pasteboard in self?.attach(ImagePrep.sources(from: pasteboard)) }
+        root.onDropImages = { [weak self] pasteboard in
+            guard let self else { return }
+            self.attach(ImagePrep.sources(from: pasteboard, allowArbitraryFiles: !self.isPrivate))
+        }
         attachButton.bezelStyle = .recessed
         attachButton.showsBorderOnlyWhileMouseInside = true
         attachButton.imagePosition = .imageOnly
-        attachButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: "Attach Images or Videos")
-        attachButton.setAccessibilityLabel("Attach Images or Videos")
-        attachButton.toolTip = "Attach Images or Videos"
+        attachButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: "Attach Files")
+        attachButton.setAccessibilityLabel("Attach Files")
+        attachButton.toolTip = "Attach Files, Images, GIFs or Videos (⇧⌘A)"
         attachButton.target = self
         attachButton.action = #selector(attachFiles(_:))
+
+        savedMediaButton.bezelStyle = .recessed
+        savedMediaButton.showsBorderOnlyWhileMouseInside = true
+        savedMediaButton.imagePosition = .imageOnly
+        savedMediaButton.image = NSImage(systemSymbolName: "star.square.on.square", accessibilityDescription: "Saved GIFs & Images")
+        savedMediaButton.setAccessibilityLabel("Saved GIFs & Images")
+        savedMediaButton.toolTip = "Saved GIFs & Images (Local Library)"
+        savedMediaButton.target = self
+        savedMediaButton.action = #selector(showSavedMediaPopover(_:))
+
+        emojiButton.bezelStyle = .recessed
+        emojiButton.showsBorderOnlyWhileMouseInside = true
+        emojiButton.imagePosition = .imageOnly
+        emojiButton.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: "Insert Emoji")
+        emojiButton.setAccessibilityLabel("Insert Emoji")
+        emojiButton.toolTip = "Server & Standard Emojis"
+        emojiButton.target = self
+        emojiButton.action = #selector(showComposerEmojiPopover(_:))
+
+        jumpToPresentButton.bezelStyle = .rounded
+        jumpToPresentButton.controlSize = .small
+        jumpToPresentButton.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        jumpToPresentButton.wantsLayer = true
+        jumpToPresentButton.layer?.cornerRadius = 12
+        jumpToPresentButton.isHidden = true
+        jumpToPresentButton.target = self
+        jumpToPresentButton.action = #selector(jumpToPresentClicked)
+
         tray.orientation = .horizontal
         tray.alignment = .centerY
         tray.spacing = Theme.Spacing.tight
-        tray.setAccessibilityLabel("Attached images")
+        tray.setAccessibilityLabel("Attached files")
         input.onTextChange = { [weak self] text in
             guard let self else { return }
             self.refreshComposerStatus()
+            self.updateAutocomplete()
             guard !self.isPrivate, Settings.sendTypingIndicator, let channelID = self.channelID,
                   self.editingMessage == nil,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -298,7 +353,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         composerStatusLabel.alignment = .right
         composerStatusLabel.isHidden = true
 
-        [scrollView, typingTabs, modeBar, composerStatusLabel, input, attachButton, emptyLabel, loadingSpinner, privateBar, tray].forEach {
+        [scrollView, jumpToPresentButton, typingTabs, modeBar, composerStatusLabel, input, attachButton, savedMediaButton, emojiButton, emptyLabel, loadingSpinner, privateBar, tray].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
@@ -315,13 +370,13 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             trayHeight, trayGap, modeBarHeight,
             tray.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: Theme.Spacing.group),
             tray.leadingAnchor.constraint(equalTo: input.leadingAnchor),
-            tray.trailingAnchor.constraint(lessThanOrEqualTo: input.trailingAnchor),
+            tray.trailingAnchor.constraint(lessThanOrEqualTo: emojiButton.trailingAnchor),
 
             modeBar.leadingAnchor.constraint(equalTo: input.leadingAnchor),
-            modeBar.trailingAnchor.constraint(equalTo: input.trailingAnchor),
+            modeBar.trailingAnchor.constraint(equalTo: emojiButton.trailingAnchor),
             input.topAnchor.constraint(equalTo: modeBar.bottomAnchor, constant: 4),
 
-            composerStatusLabel.trailingAnchor.constraint(equalTo: input.trailingAnchor, constant: -4),
+            composerStatusLabel.trailingAnchor.constraint(equalTo: emojiButton.trailingAnchor, constant: -4),
             composerStatusLabel.bottomAnchor.constraint(equalTo: modeBar.topAnchor, constant: -2),
 
             attachButton.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: Self.sidePadding),
@@ -329,6 +384,21 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             attachButton.widthAnchor.constraint(equalToConstant: 30),
             attachButton.heightAnchor.constraint(equalToConstant: 30),
             attachButton.bottomAnchor.constraint(equalTo: input.bottomAnchor),
+
+            savedMediaButton.leadingAnchor.constraint(equalTo: input.trailingAnchor, constant: 4),
+            savedMediaButton.widthAnchor.constraint(equalToConstant: 28),
+            savedMediaButton.heightAnchor.constraint(equalToConstant: 30),
+            savedMediaButton.bottomAnchor.constraint(equalTo: input.bottomAnchor),
+
+            emojiButton.leadingAnchor.constraint(equalTo: savedMediaButton.trailingAnchor, constant: 2),
+            emojiButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -Self.sidePadding),
+            emojiButton.widthAnchor.constraint(equalToConstant: 28),
+            emojiButton.heightAnchor.constraint(equalToConstant: 30),
+            emojiButton.bottomAnchor.constraint(equalTo: input.bottomAnchor),
+
+            jumpToPresentButton.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: -16),
+            jumpToPresentButton.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: -12),
+
             // The channel's name is in the toolbar; messages start just below it.
             privateBar.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
             privateBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -340,7 +410,6 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             typingTabs.leadingAnchor.constraint(equalTo: input.leadingAnchor, constant: 14),
             typingTabs.heightAnchor.constraint(equalToConstant: TypingTabsView.tabSize.height),
             typingTabs.widthAnchor.constraint(equalToConstant: 7 * (TypingTabsView.tabSize.width + 4)),
-            input.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -Self.sidePadding),
             input.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -Theme.Spacing.group),
             loadingSpinner.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             loadingSpinner.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
@@ -354,9 +423,12 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     func show(channelID: Snowflake?) {
         guard channelID != self.channelID else { return }
+        autocomplete.dismiss()
+        savedMediaPopover?.close()
+        emojiPopover?.close()
         cancelComposerMode(clearEditText: false)
-        rebuildState = nil
         self.channelID = channelID
+        self.unreadBoundaryID = channelID.flatMap { store.isUnread($0) ? store.lastReadMessageID(in: $0) : nil }
         olderPagesForPrivate = 0
         layoutCache = [:]
         swapDraftIfNeeded()
@@ -367,6 +439,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         rebuildRows()
         table.reloadData()
         scrollToBottom()
+        updateJumpToPresentVisibility()
         updateEmptyState()
         findOlderPrivateMessages()
         input.focus()
@@ -378,18 +451,114 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     func jumpToMessage(_ messageID: Snowflake) {
-        if let idx = rows.firstIndex(where: { $0.message.id == messageID }) {
-            table.scrollRowToVisible(idx)
-            if let rowView = table.rowView(atRow: idx, makeIfNecessary: false) {
-                rowView.wantsLayer = true
-                rowView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                    rowView.layer?.backgroundColor = NSColor.clear.cgColor
-                }
+        if scrollAndHighlightMessage(messageID) { return }
+        guard let channelID else { NSSound.beep(); return }
+        session.loadAround(messageID: messageID, in: channelID) { [weak self] ok in
+            guard let self else { return }
+            if !ok || !self.scrollAndHighlightMessage(messageID) {
+                NSSound.beep()
             }
-        } else {
-            NSSound.beep()
         }
+    }
+
+    @discardableResult
+    private func scrollAndHighlightMessage(_ messageID: Snowflake) -> Bool {
+        guard let idx = rows.firstIndex(where: { $0.messageValue?.id == messageID }) else { return false }
+        table.scrollRowToVisible(idx)
+        if let rowView = table.rowView(atRow: idx, makeIfNecessary: false) {
+            rowView.wantsLayer = true
+            rowView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                rowView.layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+        return true
+    }
+
+    private func updateAutocomplete() {
+        guard input.isEnabled else {
+            autocomplete.dismiss()
+            return
+        }
+        autocomplete.update(textView: input.textView, anchorView: input, channelID: channelID, store: store)
+    }
+
+    @objc private func customEmojiLoaded() {
+        emojiRefreshTimer?.invalidate()
+        emojiRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.layoutCache = [:]
+                self.table.reloadData()
+            }
+        }
+    }
+
+    @objc private func showSavedMediaPopover(_ sender: NSButton) {
+        guard canAttachImages else { NSSound.beep(); return }
+        emojiPopover?.close()
+        if let pop = savedMediaPopover, pop.isShown {
+            pop.close()
+            return
+        }
+        let vc = SavedMediaPopoverController()
+        vc.onSelect = { [weak self] item in
+            self?.savedMediaPopover?.close()
+            self?.stageSavedMedia(item)
+        }
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = vc
+        savedMediaPopover = pop
+        pop.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    private func stageSavedMedia(_ item: SavedMediaItem) {
+        guard canAttachImages, !isUploading, !rejectAttachWhileFilmPending() else { return }
+        let limit = isPrivate ? PrivateMessaging.maxFiles : ImagePrep.maxStandardFiles
+        guard attached.count + preparing < limit else {
+            NSSound.beep()
+            return
+        }
+        guard let prepared = SavedMediaVault.shared.prepareForComposer(item, forPrivate: isPrivate) else {
+            showSendError("Couldn't stage media", detail: "The saved file could not be read from disk.")
+            return
+        }
+        attached.append(prepared)
+        refreshTray()
+        input.focus()
+    }
+
+    @objc private func showComposerEmojiPopover(_ sender: NSButton) {
+        guard input.isEnabled else { return }
+        savedMediaPopover?.close()
+        if let pop = emojiPopover, pop.isShown {
+            pop.close()
+            return
+        }
+        let guildID = channelID.flatMap { store.channel($0)?.guildId }
+        let vc = EmojiPickerPopoverController(store: store, preferredGuildID: guildID)
+        vc.onSelect = { [weak self] selection in
+            self?.emojiPopover?.close()
+            self?.input.insertText(selection.composerText + " ")
+            self?.refreshComposerStatus()
+        }
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = vc
+        emojiPopover = pop
+        pop.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    @objc private func jumpToPresentClicked() {
+        scrollToBottom()
+        updateJumpToPresentVisibility()
+    }
+
+    private func updateJumpToPresentVisibility() {
+        let clip = scrollView.contentView
+        let distanceFromBottom = table.bounds.height - clip.bounds.maxY
+        jumpToPresentButton.isHidden = rows.isEmpty || distanceFromBottom < 380
     }
 
     private func startReply(to message: Message) {
@@ -423,11 +592,11 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     private func editLastOwnMessage() {
         guard let meID = store.me?.id else { return }
-        guard let lastOwn = rows.reversed().first(where: {
-            $0.message.author.id == meID
-                && !PrivateV4Controller.isV4Carrier($0.message.content)
-                && PrivateMessaging.kind(of: $0.message.content) == .plain
-        })?.message else { return }
+        guard let lastOwn = rows.reversed().compactMap(\.messageValue).first(where: {
+            $0.author.id == meID
+                && !PrivateV4Controller.isV4Carrier($0.content)
+                && PrivateMessaging.kind(of: $0.content) == .plain
+        }) else { return }
         startEdit(lastOwn)
     }
 
@@ -540,16 +709,21 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             input.isEnabled = false
         }
         attachButton.isEnabled = canAttachImages
+        savedMediaButton.isEnabled = canAttachImages
+        emojiButton.isEnabled = input.isEnabled
     }
 
     @objc func attachFiles(_ sender: Any?) {
         guard canAttachImages, let window = view.window, let expectedDraftKey = draftKey else { return }
+        let allowAny = !isPrivate
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image, .movie]
+        if !allowAny {
+            panel.allowedContentTypes = [.image, .movie]
+        }
         panel.allowsMultipleSelection = true
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self, self.draftKey == expectedDraftKey, self.canAttachImages else { return }
-            let sources = ImagePrep.sources(from: panel.urls)
+            let sources = ImagePrep.sources(from: panel.urls, allowArbitraryFiles: allowAny)
             if sources.isEmpty { NSSound.beep() }
             self.attach(sources)
         }
@@ -606,8 +780,10 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     /// message can carry).
     private func attach(_ sources: [ImagePrep.Source]) {
         guard canAttachImages, !isUploading, !sources.isEmpty, !rejectAttachWhileFilmPending() else { return }
-        let room = PrivateMessaging.maxFiles - attached.count - preparing
+        let maxCount = isPrivate ? PrivateMessaging.maxFiles : ImagePrep.maxStandardFiles
+        let room = maxCount - attached.count - preparing
         if sources.count > room { NSSound.beep() }
+        let uploadLimit = store.uploadLimit
         for source in sources.prefix(max(0, room)) {
             let id = UUID()
             jobOrder.append(id)
@@ -622,6 +798,31 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                             ? "It isn't an image Duhcord can read, or it's too large." : nil, name: name)
                     }
                 }
+            case .gif(let data, let name):
+                jobs[id] = Job(progress: nil, video: nil)
+                let bytes = Handoff(value: data)
+                let priv = isPrivate
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let prepared: PreparedAttachment? = priv
+                        ? ImagePrep.prepare(bytes.value, name: name)
+                        : ImagePrep.prepareGIF(bytes.value, name: name, maxBytes: uploadLimit)
+                    let wrapped = Handoff(value: prepared)
+                    Task { @MainActor [weak self] in
+                        self?.finishJob(id, wrapped.value, failure: wrapped.value == nil
+                            ? "This GIF exceeds your upload limit or couldn't be read." : nil, name: name)
+                    }
+                }
+            case .file(let url, let name):
+                guard !isPrivate else {
+                    jobOrder.removeAll { $0 == id }
+                    showSendError("Couldn't attach “\(name)”", detail: "Arbitrary file uploads are currently available in Standard channels.")
+                    continue
+                }
+                jobs[id] = Job(progress: nil, video: nil)
+                let prepared = ImagePrep.prepareArbitraryFile(url, maxBytes: uploadLimit)
+                finishJob(id, prepared, failure: prepared == nil
+                    ? "This file exceeds your upload limit (\(ByteCountFormatter.string(fromByteCount: Int64(uploadLimit), countStyle: .binary))) or couldn't be read." : nil,
+                          name: name)
             case .video(let url, let name):
                 let prep = VideoPrep()
                 jobs[id] = Job(progress: 0, video: prep)
@@ -830,8 +1031,25 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         remove.tag = index
         remove.isEnabled = !isUploading
         remove.toolTip = "Remove"
-        var views: [NSView] = [picture, remove]
-        var badgeConstraints: [NSLayoutConstraint] = []
+
+        let spoilerBtn = NSButton(image: NSImage(systemSymbolName: image.isSpoiler ? "eye.slash.fill" : "eye",
+                                                 accessibilityDescription: "Toggle Spoiler")!,
+                                  target: self, action: #selector(toggleSpoilerAttachment(_:)))
+        spoilerBtn.isBordered = false
+        spoilerBtn.tag = index
+        spoilerBtn.isEnabled = !isUploading && !isPrivate
+        spoilerBtn.isHidden = isPrivate
+        spoilerBtn.contentTintColor = image.isSpoiler ? .systemOrange : .white
+        spoilerBtn.toolTip = image.isSpoiler ? "Spoiler enabled (click to unmark)" : "Mark as Spoiler"
+
+        var views: [NSView] = [picture, remove, spoilerBtn]
+        var badgeConstraints: [NSLayoutConstraint] = [
+            spoilerBtn.topAnchor.constraint(equalTo: item.topAnchor, constant: 2),
+            spoilerBtn.leadingAnchor.constraint(equalTo: item.leadingAnchor, constant: 2),
+        ]
+        if image.isSpoiler {
+            picture.alphaValue = 0.45
+        }
         if image.kind.isVideo {
             let seconds = Int(image.duration.rounded())
             let badge = NSTextField(labelWithString: String(format: " ▶ %d:%02d ", seconds / 60, seconds % 60))
@@ -841,7 +1059,19 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             badge.backgroundColor = NSColor.black.withAlphaComponent(0.55)
             badge.setAccessibilityLabel("Video, \(seconds) seconds")
             views.append(badge)
-            badgeConstraints = [
+            badgeConstraints += [
+                badge.leadingAnchor.constraint(equalTo: item.leadingAnchor, constant: 3),
+                badge.bottomAnchor.constraint(equalTo: item.bottomAnchor, constant: -3),
+            ]
+        } else if image.isAnimatedGIF || image.isArbitraryFile {
+            let text = image.isAnimatedGIF ? " GIF " : " \(URL(fileURLWithPath: image.name).pathExtension.uppercased()) "
+            let badge = NSTextField(labelWithString: text)
+            badge.font = .systemFont(ofSize: 9, weight: .bold)
+            badge.textColor = .white
+            badge.drawsBackground = true
+            badge.backgroundColor = NSColor.black.withAlphaComponent(0.6)
+            views.append(badge)
+            badgeConstraints += [
                 badge.leadingAnchor.constraint(equalTo: item.leadingAnchor, constant: 3),
                 badge.bottomAnchor.constraint(equalTo: item.bottomAnchor, constant: -3),
             ]
@@ -861,6 +1091,12 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             remove.trailingAnchor.constraint(equalTo: item.trailingAnchor, constant: -2),
         ] + badgeConstraints)
         return item
+    }
+
+    @objc private func toggleSpoilerAttachment(_ sender: NSButton) {
+        guard !isUploading, attached.indices.contains(sender.tag) else { return }
+        attached[sender.tag].isSpoiler.toggle()
+        refreshTray()
     }
 
     @objc private func removeAttachment(_ sender: NSButton) {
@@ -1326,7 +1562,6 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     /// A key arrived, the mode switched or a request came in: redraw for it.
     func privateChanged() {
-        rebuildState = nil
         swapDraftIfNeeded()
         olderPagesForPrivate = 0
         layoutCache = [:]
@@ -1597,7 +1832,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     func messagesChanged(in channelID: Snowflake) {
         guard channelID == self.channelID else { return }
-        let oldFirst = rows.first?.message.id
+        let oldFirst = rows.first?.idKey
         let wasAtBottom = isAtBottom
         let clip = scrollView.contentView
         let distanceFromBottom = table.bounds.height - clip.bounds.origin.y
@@ -1610,34 +1845,41 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
         if wasAtBottom || oldFirst == nil {
             scrollToBottom()
-        } else if rows.first?.message.id != oldFirst {
+        } else if rows.first?.idKey != oldFirst {
             // Older messages were added above: keep what the user was reading in place.
             table.layoutSubtreeIfNeeded()
             clip.scroll(to: NSPoint(x: 0, y: max(0, table.bounds.height - distanceFromBottom)))
             scrollView.reflectScrolledClipView(clip)
         }
+        updateJumpToPresentVisibility()
     }
 
-    /// Updates only the rows that changed: new messages are inserted, trimmed or deleted ones removed, and edited
-    /// ones redrawn. Rows that didn't change keep their views, so a text selection in them survives a new message.
-    /// Returns false when the change isn't a simple one (the caller reloads everything instead).
+    private func rowChanged(_ old: Row, _ new: Row) -> Bool {
+        switch (old, new) {
+        case (.message(let a, let gA), .message(let b, let gB)):
+            return a.revision != b.revision || gA != gB
+        case (.dayDivider(let a), .dayDivider(let b)):
+            return a != b
+        case (.unreadDivider, .unreadDivider):
+            return false
+        default:
+            return true
+        }
+    }
+
     private func applyChanges(from old: [Row]) -> Bool {
         let new = rows
         guard !old.isEmpty, !new.isEmpty else { return false }
-        let oldIDs = old.map(\.message.id), newIDs = new.map(\.message.id)
+        let oldIDs = old.map(\.idKey), newIDs = new.map(\.idKey)
         if oldIDs == newIDs {
-            let changed = IndexSet(new.indices.filter {
-                new[$0].message.revision != old[$0].message.revision || new[$0].grouped != old[$0].grouped
-            })
+            let changed = IndexSet(new.indices.filter { rowChanged(old[$0], new[$0]) })
             redraw(changed)
             return true
         }
-        // Rows dropped from the top (the cache keeps a fixed number), or older ones added there; then new ones at the bottom.
         let droppedFront = oldIDs.firstIndex(of: newIDs[0]) ?? 0
         let addedFront = newIDs.firstIndex(of: oldIDs[0]) ?? 0
         guard droppedFront == 0 || addedFront == 0 else { return false }
         let kept = old.count - droppedFront
-        // Everything still here must be in the same order, with nothing deleted from the middle.
         guard addedFront + kept <= new.count,
               Array(oldIDs[droppedFront...]) == Array(newIDs[addedFront..<(addedFront + kept)]) else { return false }
         let addedBack = new.count - addedFront - kept
@@ -1646,10 +1888,8 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         if addedFront > 0 { table.insertRows(at: IndexSet(integersIn: 0..<addedFront), withAnimation: []) }
         if addedBack > 0 { table.insertRows(at: IndexSet(integersIn: (new.count - addedBack)..<new.count), withAnimation: []) }
         table.endUpdates()
-        // Kept rows can still have been edited, or have lost the message above them they were grouped with.
         let changed = IndexSet((0..<kept).compactMap { i -> Int? in
-            let before = old[droppedFront + i], after = new[addedFront + i]
-            return before.message.revision != after.message.revision || before.grouped != after.grouped ? addedFront + i : nil
+            rowChanged(old[droppedFront + i], new[addedFront + i]) ? addedFront + i : nil
         })
         redraw(changed)
         return true
@@ -1664,63 +1904,64 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     private func rebuildRows() {
         guard let channelID, let messages = store.messages(in: channelID) else {
             rows = []
-            rebuildState = nil
             return
         }
         let privateView = isPrivate
-        if filterText.isEmpty,
-           let previous = rebuildState,
-           previous.channelID == channelID, previous.filterText == filterText, previous.privateView == privateView,
-           previous.messageCount > 0, messages.count > previous.messageCount,
-           messages.first?.id == previous.firstID,
-           messages[previous.messageCount - 1].id == previous.lastID {
-            var previousMessage = previous.lastConsidered
-            for message in messages.dropFirst(previous.messageCount) {
-                if privateView {
-                    guard case .encrypted = PrivateMessaging.kind(of: message.content) else { continue }
-                }
-                var grouped = false
-                if let previousMessage, previousMessage.author.id == message.author.id, message.referencedMessage == nil,
-                   let a = previousMessage.date, let b = message.date, b.timeIntervalSince(a) < Self.groupWindow {
-                    grouped = true
-                }
-                rows.append(Row(message: message, grouped: grouped))
-                previousMessage = message
-            }
-            rebuildState = RebuildState(channelID: channelID, filterText: filterText, privateView: privateView,
-                                        messageCount: messages.count, firstID: messages.first?.id, lastID: messages.last?.id,
-                                        lastConsidered: previousMessage)
-            return
-        }
-
         var result: [Row] = []
-        result.reserveCapacity(messages.count)
+        result.reserveCapacity(messages.count + 8)
         var previous: Message?
+        var previousDay: String?
+        var insertedUnread = false
+        let calendar = Calendar.current
         let query = filterText.trimmingCharacters(in: .whitespaces)
+
         for message in messages {
-            // The Private view lists only private messages; the standard view shows them folded away.
             if privateView {
                 guard case .encrypted = PrivateMessaging.kind(of: message.content) else { continue }
             }
-            // While searching, each match stands on its own, with its author line.
             if !query.isEmpty {
                 let text = displayed(message).content + " " + message.author.displayName + " " + message.author.username
                 guard text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil else { continue }
-                result.append(Row(message: message, grouped: false))
+                result.append(.message(message, grouped: false))
                 continue
             }
+
+            // Day / Date Divider (`M-11`)
+            var crossedDay = false
+            if let date = message.date {
+                let dayLabel: String
+                if calendar.isDateInToday(date) {
+                    dayLabel = "Today"
+                } else if calendar.isDateInYesterday(date) {
+                    dayLabel = "Yesterday"
+                } else {
+                    dayLabel = Theme.dayDividerFormatter.string(from: date)
+                }
+                if dayLabel != previousDay {
+                    result.append(.dayDivider(dayLabel))
+                    previousDay = dayLabel
+                    crossedDay = true
+                }
+            }
+
+            // Red "NEW" Unread Divider (`M-11`)
+            if !insertedUnread, let boundary = unreadBoundaryID, message.id.snowflakeValue > boundary.snowflakeValue {
+                result.append(.unreadDivider)
+                insertedUnread = true
+                crossedDay = true
+            }
+
+            let isSystem = Theme.systemText(for: message) != nil
             var grouped = false
-            if let previous, previous.author.id == message.author.id, message.referencedMessage == nil,
+            if !crossedDay, !isSystem, let previous, Theme.systemText(for: previous) == nil,
+               previous.author.id == message.author.id, message.referencedMessage == nil,
                let a = previous.date, let b = message.date, b.timeIntervalSince(a) < Self.groupWindow {
                 grouped = true
             }
-            result.append(Row(message: message, grouped: grouped))
+            result.append(.message(message, grouped: grouped))
             previous = message
         }
         rows = result
-        rebuildState = RebuildState(channelID: channelID, filterText: filterText, privateView: privateView,
-                                    messageCount: messages.count, firstID: messages.first?.id, lastID: messages.last?.id,
-                                    lastConsidered: previous)
     }
 
     private func updateEmptyState() {
@@ -1762,6 +2003,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     @objc private func didScroll() {
+        updateJumpToPresentVisibility()
         guard let channelID, !rows.isEmpty, scrollView.contentView.bounds.minY < 300,
               !session.isLoading(channelID) else { return }
         session.loadOlder(channelID: channelID)
@@ -1839,6 +2081,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     // MARK: - Sending
 
     private func send(_ text: String) {
+        autocomplete.dismiss()
         guard let channelID, let key = draftKey, !isUploading else { return }
         guard store.canSendMessages(in: channelID) else { return }
         guard privateChat?.mode(for: channelID) != .locked else { return }
@@ -1930,11 +2173,9 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     // MARK: - Rendering
 
-    private func layout(for row: Row) -> CachedLayout {
-        let message = row.message
-        // Edits, reactions, and late link previews bump the revision.
+    private func layout(for message: Message, grouped: Bool) -> CachedLayout {
         let shown = displayed(message)
-        let key = LayoutKey(id: message.id, revision: message.revision, grouped: row.grouped, shown: shown.content.hashValue)
+        let key = LayoutKey(id: message.id, revision: message.revision, grouped: grouped, shown: shown.content.hashValue)
         if let cached = layoutCache[key] { return cached }
         let resolver = store.resolver(for: message)
         let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
@@ -1947,14 +2188,14 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                                               pixels: Int(MessageLayoutBuilder.avatarSize * scale))
         }
         let built = MessageLayoutBuilder.build(
-            message: shown, grouped: row.grouped, cellWidth: table.bounds.width, sidePadding: Self.sidePadding,
+            message: shown, grouped: grouped, cellWidth: table.bounds.width, sidePadding: Self.sidePadding,
             headerHeight: Self.headerHeight, scale: scale,
-            topPadding: MessageCell.topPadding(grouped: row.grouped),
+            topPadding: MessageCell.topPadding(grouped: grouped),
             bottomPadding: MessageCell.bottomPadding, resolver: resolver,
             privateImages: isPrivate ? privateChat?.images(of: message) ?? [] : [],
             avatarURLOverride: serverAvatarURL)
-        let header = row.grouped ? nil : Theme.header(for: shown, displayName: displayName, roleColor: roleColor,
-                                                      appearance: view.effectiveAppearance)
+        let header = (grouped || built.isSystem) ? nil : Theme.header(for: shown, displayName: displayName, roleColor: roleColor,
+                                                                      appearance: view.effectiveAppearance)
         let cached = CachedLayout(layout: built, header: header)
         layoutCache[key] = cached
         return cached
@@ -1963,49 +2204,170 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        layout(for: rows[row]).layout.height
+        switch rows[row] {
+        case .dayDivider, .unreadDivider:
+            return 26
+        case .message(let message, let grouped):
+            return layout(for: message, grouped: grouped).layout.height
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let cell = tableView.makeView(withIdentifier: MessageCell.identifier, owner: nil) as? MessageCell ?? MessageCell()
-        let cached = layout(for: rows[row])
-        let message = rows[row].message
-        cell.filmResolver = { [weak self] video in
-            guard let self, let chat = self.privateChat else { return [] }
-            return chat.playbackQueue(forFilmOf: video, in: message.channelId)
+        switch rows[row] {
+        case .dayDivider(let title):
+            let cell = tableView.makeView(withIdentifier: DividerCell.identifier, owner: nil) as? DividerCell ?? DividerCell()
+            cell.configure(title: title, isUnread: false)
+            return cell
+        case .unreadDivider:
+            let cell = tableView.makeView(withIdentifier: DividerCell.identifier, owner: nil) as? DividerCell ?? DividerCell()
+            cell.configure(title: "NEW", isUnread: true)
+            return cell
+        case .message(let message, let grouped):
+            let cell = tableView.makeView(withIdentifier: MessageCell.identifier, owner: nil) as? MessageCell ?? MessageCell()
+            let cached = layout(for: message, grouped: grouped)
+            cell.filmResolver = { [weak self] video in
+                guard let self, let chat = self.privateChat else { return [] }
+                return chat.playbackQueue(forFilmOf: video, in: message.channelId)
+            }
+            cell.reelResolver = { [weak self] video in
+                guard let self, let chat = self.privateChat else { return nil }
+                return chat.reelChunks(for: video, in: message.channelId)
+            }
+            let shortTime = grouped ? message.date.map { Theme.shortTimeFormatter.string(from: $0) } : nil
+            let isMine = message.author.id == store.me?.id
+            let isPlain = !PrivateV4Controller.isV4Carrier(message.content) && PrivateMessaging.kind(of: message.content) == .plain
+            let canThread = store.channel(message.channelId)?.guildId != nil
+                && !(store.channel(message.channelId)?.isThread ?? true) && isPlain
+
+            cell.configure(cached.layout, header: cached.header, session: session, groupedTime: shortTime,
+                           canEdit: isMine && isPlain, canReply: store.canSendMessages(in: message.channelId),
+                           canForward: isPlain, canThread: canThread)
+            cell.setAccessibilityLabel(spokenText(for: message))
+            let guildID = store.channel(message.channelId)?.guildId
+            let displayName = guildID.flatMap { store.memberName(message.author.id, in: $0) } ?? message.author.displayName
+            cell.authorNameWidth = !grouped && !cached.layout.isSystem
+                ? ceil((displayName as NSString).size(withAttributes: [.font: Theme.messageBoldFont]).width) : 0
+            cell.onAuthorClicked = { [weak self, weak cell] rect in
+                guard let self, let cell else { return }
+                self.onShowProfile?(message.author.id, self.store.channel(message.channelId)?.guildId, rect, cell)
+            }
+            cell.onToggleReaction = { [weak self] emoji in
+                self?.session.toggleReaction(emoji, on: message)
+            }
+            cell.onShowReactionUsers = { [weak self] emoji, anchor in
+                self?.showReactionUsers(emoji: emoji, message: message, anchor: anchor)
+            }
+            cell.onVotePoll = { [weak self] answerID, _ in
+                self?.session.togglePollVote(answerID: answerID, on: message)
+            }
+            cell.onHoverReply = { [weak self] in self?.startReply(to: message) }
+            cell.onHoverEdit = { [weak self] in self?.startEdit(message) }
+            cell.onHoverForward = { [weak self] in self?.presentForwardSheet(for: message) }
+            cell.onHoverThread = { [weak self] in self?.promptCreateThread(from: message) }
+            cell.onHoverReact = { [weak self] anchor in self?.showReactionEmojiPicker(on: message, anchor: anchor) }
+            cell.onInternalLink = { [weak self, weak cell] url in
+                guard let self, let cell else { return }
+                self.handleInternalLink(url, message: message, cell: cell)
+            }
+            cell.contextItems = { [weak self, weak cell] in
+                guard let self, let cell else { return [] }
+                return self.menuItems(for: message, in: cell)
+            }
+            cell.setAccessibilityCustomActions([NSAccessibilityCustomAction(name: "Show \(message.author.displayName)'s Profile") {
+                [weak cell] in
+                guard let cell else { return false }
+                cell.onAuthorClicked?(cell.authorAnchor)
+                return true
+            }])
+            return cell
         }
-        cell.reelResolver = { [weak self] video in
-            guard let self, let chat = self.privateChat else { return nil }
-            return chat.reelChunks(for: video, in: message.channelId)
+    }
+
+    private func handleInternalLink(_ url: URL, message: Message, cell: MessageCell) {
+        switch url.scheme {
+        case "duhcord-spoiler":
+            let key = (url.host ?? "") + url.path
+            if Theme.revealedSpoilers.contains(key) {
+                Theme.revealedSpoilers.remove(key)
+            } else {
+                Theme.revealedSpoilers.insert(key)
+            }
+            layoutCache = layoutCache.filter { $0.key.id != message.id }
+            if let idx = rows.firstIndex(where: { $0.messageValue?.id == message.id }) {
+                redraw(IndexSet(integer: idx))
+            }
+        case "duhcord-user":
+            if let uid = url.host, !uid.isEmpty {
+                let gid = store.channel(message.channelId)?.guildId
+                onShowProfile?(uid, gid, cell.authorAnchor, cell)
+            }
+        case "duhcord-channel":
+            if let cid = url.host, !cid.isEmpty {
+                onJumpToChannel?(cid)
+            }
+        case "duhcord-jump":
+            if let mid = url.host, !mid.isEmpty {
+                jumpToMessage(mid)
+            }
+        case "duhcord-copy":
+            if let b64 = url.host {
+                var padded = b64.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                while padded.count % 4 != 0 { padded.append("=") }
+                if let data = Data(base64Encoded: padded), let text = String(data: data, encoding: .utf8) {
+                    Pasteboard.copy(text)
+                }
+            }
+        default:
+            break
         }
-        cell.configure(cached.layout, header: cached.header)
-        cell.setAccessibilityLabel(spokenText(for: message))
-        let guildID = store.channel(message.channelId)?.guildId
-        let displayName = guildID.flatMap { store.memberName(message.author.id, in: $0) } ?? message.author.displayName
-        cell.authorNameWidth = row < rows.count && !rows[row].grouped
-            ? ceil((displayName as NSString).size(withAttributes: [.font: Theme.messageBoldFont]).width) : 0
-        cell.onAuthorClicked = { [weak self, weak cell] rect in
-            guard let self, let cell else { return }
-            self.onShowProfile?(message.author.id, self.store.channel(message.channelId)?.guildId, rect, cell)
+    }
+
+    private func presentForwardSheet(for message: Message) {
+        let sheet = ForwardMessageSheetController(message: message, session: session)
+        presentAsSheet(sheet)
+    }
+
+    private func promptCreateThread(from message: Message) {
+        guard let window = view.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Create Thread"
+        alert.informativeText = "Start a discussion thread from this message."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        let suggested = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        field.stringValue = String(suggested.prefix(40))
+        field.placeholderString = "Thread name"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Create Thread")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let created = try await self.session.rest.createThread(fromMessage: message.id, in: message.channelId, name: name)
+                    self.onJumpToChannel?(created.id)
+                } catch {
+                    self.showSendError("Couldn't create thread", detail: error.localizedDescription)
+                }
+            }
         }
-        cell.onToggleReaction = { [weak self] emoji in
-            self?.session.toggleReaction(emoji, on: message)
+    }
+
+    private func showReactionEmojiPicker(on message: Message, anchor: NSView) {
+        reactionPopover?.close()
+        let gid = store.channel(message.channelId)?.guildId
+        let vc = EmojiPickerPopoverController(store: store, preferredGuildID: gid)
+        vc.onSelect = { [weak self] selection in
+            self?.reactionPopover?.close()
+            self?.session.toggleReaction(selection.reactionEmoji, on: message)
         }
-        cell.onShowReactionUsers = { [weak self] emoji, anchor in
-            self?.showReactionUsers(emoji: emoji, message: message, anchor: anchor)
-        }
-        cell.contextItems = { [weak self, weak cell] in
-            guard let self, let cell else { return [] }
-            return self.menuItems(for: message, in: cell)
-        }
-        // VoiceOver: VO-Command-Space on a message offers the author's profile.
-        cell.setAccessibilityCustomActions([NSAccessibilityCustomAction(name: "Show \(message.author.displayName)'s Profile") {
-            [weak cell] in
-            guard let cell else { return false }
-            cell.onAuthorClicked?(cell.authorAnchor)
-            return true
-        }])
-        return cell
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = vc
+        reactionPopover = pop
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
     }
 
     /// Full message context menu: Reply, Add Reaction, Edit, Pin/Unpin, Copy Text/Link/ID, Show Profile, Delete.
@@ -2029,8 +2391,9 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             })
         }
         reactMenu.addItem(.separator())
-        reactMenu.addItem(ActionMenuItem("Custom Emoji…", symbol: "face.smiling") { [weak self] in
-            self?.promptCustomReaction(on: message)
+        reactMenu.addItem(ActionMenuItem("More Emojis…", symbol: "face.smiling") { [weak self, weak cell] in
+            guard let self, let cell else { return }
+            self.showReactionEmojiPicker(on: message, anchor: cell)
         })
         let reactItem = NSMenuItem(title: "Add Reaction", action: nil, keyEquivalent: "")
         reactItem.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: nil)?
@@ -2043,6 +2406,25 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 self?.startEdit(message)
             })
         }
+
+        if isPlain {
+            items.append(ActionMenuItem("Forward Message…", symbol: "arrowshape.turn.up.right") { [weak self] in
+                self?.presentForwardSheet(for: message)
+            })
+            if guildID != nil, !(store.channel(message.channelId)?.isThread ?? true) {
+                items.append(ActionMenuItem("Create Thread…", symbol: "bubble.left.and.text.bubble.right") { [weak self] in
+                    self?.promptCreateThread(from: message)
+                })
+            }
+        }
+
+        items.append(ActionMenuItem("Mark as Unread", symbol: "envelope.badge") { [weak self] in
+            guard let self else { return }
+            self.unreadBoundaryID = message.id
+            self.session.markUnread(channelID: message.channelId, from: message.id)
+            self.rebuildRows()
+            self.table.reloadData()
+        })
 
         if store.canPinMessages(in: message.channelId) && !PrivateV4Controller.isV4Carrier(message.content) {
             let currentlyPinned = message.pinned == true
@@ -2260,6 +2642,76 @@ private final class LiveResizeView: NSView {
     }
 }
 
+/// Date divider or crimson "NEW" unread divider (`M-11`).
+@MainActor
+private final class DividerCell: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("DividerCell")
+
+    private let leftLine = NSView()
+    private let rightLine = NSView()
+    private let pill = NSTextField(labelWithString: "")
+    private var isUnread = false
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.identifier
+        leftLine.wantsLayer = true
+        rightLine.wantsLayer = true
+        pill.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        pill.alignment = .center
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 8
+        pill.layer?.masksToBounds = true
+        [leftLine, rightLine, pill].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            addSubview($0)
+        }
+        NSLayoutConstraint.activate([
+            pill.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pill.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            leftLine.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.edge),
+            leftLine.trailingAnchor.constraint(equalTo: pill.leadingAnchor, constant: -8),
+            leftLine.centerYAnchor.constraint(equalTo: centerYAnchor),
+            leftLine.heightAnchor.constraint(equalToConstant: 1),
+
+            rightLine.leadingAnchor.constraint(equalTo: pill.trailingAnchor, constant: 8),
+            rightLine.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.edge),
+            rightLine.centerYAnchor.constraint(equalTo: centerYAnchor),
+            rightLine.heightAnchor.constraint(equalToConstant: 1),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func configure(title: String, isUnread: Bool) {
+        self.isUnread = isUnread
+        pill.stringValue = isUnread ? "  NEW  " : "  \(title)  "
+        refreshColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshColors()
+    }
+
+    private func refreshColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if isUnread {
+                leftLine.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.7).cgColor
+                rightLine.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.7).cgColor
+                pill.textColor = .white
+                pill.layer?.backgroundColor = NSColor.systemRed.cgColor
+            } else {
+                leftLine.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+                rightLine.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+                pill.textColor = .secondaryLabelColor
+                pill.layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+    }
+}
+
 /// One message. Laid out by hand from a precomputed MessageLayout: no Auto Layout, so scrolling stays cheap.
 @MainActor
 private final class MessageCell: NSTableCellView, NSTextViewDelegate {
@@ -2269,7 +2721,18 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
 
     private let headerField = NSTextField(labelWithString: "")
     private let avatarView = RemoteImageView()
+    private let gutterTimeField = NSTextField(labelWithString: "")
     private let bodyView = NSTextView()
+    private let hoverBar = NSVisualEffectView()
+    private let hoverReactBtn = HoverIconButton(symbol: "face.smiling", label: "Add Reaction", pointSize: 12)
+    private let hoverReplyBtn = HoverIconButton(symbol: "arrowshape.turn.up.left", label: "Reply", pointSize: 12)
+    private let hoverEditBtn = HoverIconButton(symbol: "pencil", label: "Edit", pointSize: 12)
+    private let hoverForwardBtn = HoverIconButton(symbol: "arrowshape.turn.up.right", label: "Forward", pointSize: 12)
+    private let hoverThreadBtn = HoverIconButton(symbol: "bubble.left.and.text.bubble.right", label: "Create Thread", pointSize: 12)
+    private let hoverMoreBtn = HoverIconButton(symbol: "ellipsis", label: "More", pointSize: 12)
+    private var tracking: NSTrackingArea?
+    private var isHovered = false { didSet { refreshHoverUI() } }
+
     /// The author's picture or name was clicked; the rect is what was clicked, in this cell.
     var onAuthorClicked: ((NSRect) -> Void)?
     /// Rebuilds a private film from the messages loaded now, for the video view in this row.
@@ -2279,13 +2742,25 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
     var contextItems: (() -> [NSMenuItem])?
     var onToggleReaction: ((ReactionEmoji) -> Void)?
     var onShowReactionUsers: ((ReactionEmoji, NSView) -> Void)?
+    var onVotePoll: ((_ answerID: Int, _ currentlyVoted: Bool) -> Void)?
+    var onHoverReply: (() -> Void)?
+    var onHoverEdit: (() -> Void)?
+    var onHoverForward: (() -> Void)?
+    var onHoverThread: (() -> Void)?
+    var onHoverReact: ((NSView) -> Void)?
+    var onInternalLink: ((URL) -> Void)?
     /// How much of the header line is the author's name, which opens their profile like the picture does.
     var authorNameWidth: CGFloat = 0
     /// Reused between rows; only as many as the busiest message needed are ever created.
     private var embedTexts: [NSTextView] = []
     private var mediaViews: [MediaView] = []
+    private var fileViews: [FileAttachmentCardView] = []
+    private var audioViews: [AudioAttachmentView] = []
+    private var pollView: PollCardView?
+    private var inviteView: InviteCardView?
     private var reactionViews: [ReactionPillView] = []
     private var current = MessageLayout()
+    private var hasGroupedTime = false
 
     override var isFlipped: Bool { true }
 
@@ -2293,14 +2768,62 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
         super.init(frame: .zero)
         identifier = Self.identifier
         headerField.lineBreakMode = .byTruncatingTail
+        gutterTimeField.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        gutterTimeField.textColor = .tertiaryLabelColor
+        gutterTimeField.alignment = .right
+        gutterTimeField.isHidden = true
         setUpText(bodyView)
         avatarView.cornerRadius = MessageLayoutBuilder.avatarSize / 2
         addSubview(avatarView)
+        addSubview(gutterTimeField)
         addSubview(headerField)
         addSubview(bodyView)
+        setupHoverBar()
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func setupHoverBar() {
+        hoverBar.material = .popover
+        hoverBar.blendingMode = .withinWindow
+        hoverBar.state = .active
+        hoverBar.wantsLayer = true
+        hoverBar.layer?.cornerRadius = 7
+        hoverBar.layer?.borderWidth = 1
+        hoverBar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        hoverBar.isHidden = true
+
+        hoverReactBtn.onClick = { [weak self] btn in self?.onHoverReact?(btn) }
+        hoverReplyBtn.onClick = { [weak self] _ in self?.onHoverReply?() }
+        hoverEditBtn.onClick = { [weak self] _ in self?.onHoverEdit?() }
+        hoverForwardBtn.onClick = { [weak self] _ in self?.onHoverForward?() }
+        hoverThreadBtn.onClick = { [weak self] _ in self?.onHoverThread?() }
+        hoverMoreBtn.onClick = { [weak self] btn in
+            guard let self, let items = self.contextItems?(), !items.isEmpty else { return }
+            let menu = NSMenu()
+            items.forEach { menu.addItem($0) }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 2), in: btn)
+        }
+
+        let stack = NSStackView(views: [hoverReactBtn, hoverReplyBtn, hoverEditBtn, hoverForwardBtn, hoverThreadBtn, hoverMoreBtn])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 2
+        stack.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 4)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        hoverBar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: hoverBar.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: hoverBar.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: hoverBar.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: hoverBar.trailingAnchor),
+        ])
+        for btn in [hoverReactBtn, hoverReplyBtn, hoverEditBtn, hoverForwardBtn, hoverThreadBtn, hoverMoreBtn] {
+            btn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        }
+        addSubview(hoverBar)
+    }
 
     private func setUpText(_ view: NSTextView) {
         view.isEditable = false
@@ -2314,7 +2837,8 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
         view.delegate = self
     }
 
-    func configure(_ layout: MessageLayout, header: NSAttributedString?) {
+    func configure(_ layout: MessageLayout, header: NSAttributedString?, session: DiscordSession,
+                   groupedTime: String?, canEdit: Bool, canReply: Bool, canForward: Bool, canThread: Bool) {
         current = layout
         headerField.isHidden = header == nil
         if let header { headerField.attributedStringValue = header }
@@ -2323,6 +2847,16 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
             avatarView.frame = avatar.frame
             avatarView.setImage(avatar.url, pointSize: avatar.frame.size)
         }
+        hasGroupedTime = groupedTime != nil && !layout.isSystem
+        gutterTimeField.stringValue = groupedTime ?? ""
+        gutterTimeField.isHidden = true
+
+        hoverReplyBtn.isHidden = !canReply || layout.isSystem
+        hoverEditBtn.isHidden = !canEdit || layout.isSystem
+        hoverForwardBtn.isHidden = !canForward || layout.isSystem
+        hoverThreadBtn.isHidden = !canThread || layout.isSystem
+        hoverReactBtn.isHidden = layout.isSystem
+
         bodyView.textStorage?.setAttributedString(layout.body.text)
         bodyView.isHidden = layout.body.text.length == 0
 
@@ -2354,6 +2888,69 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
                 view.isHidden = true
             }
         }
+
+        while fileViews.count < layout.files.count {
+            let card = FileAttachmentCardView()
+            addSubview(card)
+            fileViews.append(card)
+        }
+        for (i, card) in fileViews.enumerated() {
+            if i < layout.files.count {
+                card.isHidden = false
+                card.frame = layout.files[i].frame
+                card.configure(layout.files[i].attachment)
+            } else {
+                card.isHidden = true
+            }
+        }
+
+        while audioViews.count < layout.audio.count {
+            let card = AudioAttachmentView()
+            addSubview(card)
+            audioViews.append(card)
+        }
+        for (i, card) in audioViews.enumerated() {
+            if i < layout.audio.count {
+                card.isHidden = false
+                card.frame = layout.audio[i].frame
+                card.configure(layout.audio[i].attachment)
+            } else {
+                card.stopPlayback()
+                card.isHidden = true
+            }
+        }
+
+        if let pollCard = layout.poll {
+            let v = pollView ?? {
+                let p = PollCardView()
+                addSubview(p)
+                pollView = p
+                return p
+            }()
+            v.isHidden = false
+            v.frame = pollCard.frame
+            v.configure(pollCard.poll)
+            v.onVoteAnswer = { [weak self] answerID, voted in
+                self?.onVotePoll?(answerID, voted)
+            }
+        } else {
+            pollView?.isHidden = true
+        }
+
+        if let inviteCard = layout.invite {
+            let v = inviteView ?? {
+                let iv = InviteCardView()
+                addSubview(iv)
+                inviteView = iv
+                return iv
+            }()
+            v.isHidden = false
+            v.frame = inviteCard.frame
+            v.configure(code: inviteCard.code, session: session)
+        } else {
+            inviteView?.isHidden = true
+        }
+
         while reactionViews.count < layout.reactions.count {
             let pill = ReactionPillView()
             addSubview(pill)
@@ -2376,6 +2973,10 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
                 pill.onInspect = nil
             }
         }
+        // Keep hover bar above all subviews.
+        hoverBar.removeFromSuperview()
+        addSubview(hoverBar)
+        refreshHoverUI()
         needsLayout = true
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
@@ -2383,7 +2984,25 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
 
     func cancelMedia() {
         mediaViews.forEach { $0.cancel() }
+        audioViews.forEach { $0.stopPlayback() }
         avatarView.cancel()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    private func refreshHoverUI() {
+        hoverBar.isHidden = !isHovered || current.isSystem
+        gutterTimeField.isHidden = !(isHovered && hasGroupedTime)
+        needsDisplay = true
     }
 
     // MARK: Author clicks
@@ -2429,12 +3048,20 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
     override func prepareForReuse() {
         super.prepareForReuse()
         cancelMedia()
+        isHovered = false
         onAuthorClicked = nil
         filmResolver = nil
         reelResolver = nil
         contextItems = nil
         onToggleReaction = nil
         onShowReactionUsers = nil
+        onVotePoll = nil
+        onHoverReply = nil
+        onHoverEdit = nil
+        onHoverForward = nil
+        onHoverThread = nil
+        onHoverReact = nil
+        onInternalLink = nil
     }
 
     /// Right-click anywhere on the message.
@@ -2453,9 +3080,13 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
         return menu
     }
 
-    /// Every link goes through LinkOpener's checks instead of opening directly.
+    /// Intercepts internal Duhcord links (spoilers, mentions, reply jump, code copy); all external URLs go to LinkOpener.
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         guard let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:)) else { return true }
+        if let scheme = url.scheme, scheme.hasPrefix("duhcord-") {
+            onInternalLink?(url)
+            return true
+        }
         var range = NSRange()
         let storage = textView.textStorage
         _ = storage?.attribute(.link, at: charIndex, effectiveRange: &range)
@@ -2469,19 +3100,34 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
         if let header = current.header { headerField.frame = header }
         if let avatar = current.avatar { avatarView.frame = avatar.frame }
         bodyView.frame = current.body.frame
+        gutterTimeField.frame = NSRect(x: 4, y: current.body.frame.minY + 3, width: Theme.Spacing.edge + MessageLayoutBuilder.avatarColumn - 12, height: 14)
         for (i, text) in current.texts.enumerated() where i < embedTexts.count {
             embedTexts[i].frame = text.frame
         }
         for (i, media) in current.media.enumerated() where i < mediaViews.count {
             mediaViews[i].frame = media.frame
         }
+        for (i, file) in current.files.enumerated() where i < fileViews.count {
+            fileViews[i].frame = file.frame
+        }
+        for (i, audio) in current.audio.enumerated() where i < audioViews.count {
+            audioViews[i].frame = audio.frame
+        }
+        if let poll = current.poll { pollView?.frame = poll.frame }
+        if let invite = current.invite { inviteView?.frame = invite.frame }
         for (i, pill) in current.reactions.enumerated() where i < reactionViews.count {
             reactionViews[i].frame = pill.frame
         }
+        let barSize = hoverBar.fittingSize
+        hoverBar.frame = NSRect(x: max(8, bounds.width - barSize.width - 16), y: 2, width: barSize.width, height: max(26, barSize.height))
     }
 
-    /// Embed cards: a faint background and a coloured bar on the left, drawn with dynamic colours.
+    /// Hover tint + embed cards drawn with dynamic colours.
     override func draw(_ dirtyRect: NSRect) {
+        if isHovered && !current.isSystem {
+            NSColor.labelColor.withAlphaComponent(0.035).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 6, dy: 0), xRadius: 6, yRadius: 6).fill()
+        }
         for box in current.boxes {
             NSColor.labelColor.withAlphaComponent(0.05).setFill()
             NSBezierPath(roundedRect: box.frame, xRadius: 4, yRadius: 4).fill()

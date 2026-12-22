@@ -42,11 +42,33 @@ struct MessageLayout {
         let kind: Kind
         /// A video that can't be played inline (YouTube and the like): clicking opens it in the browser.
         let externalVideo: Bool
+        /// Original filename for lightbox title / Saved Media Library naming.
+        var filename: String? = nil
     }
 
     struct ReactionPill {
         let frame: NSRect
         let reaction: Reaction
+    }
+
+    struct FileCard {
+        let frame: NSRect
+        let attachment: Attachment
+    }
+
+    struct AudioCard {
+        let frame: NSRect
+        let attachment: Attachment
+    }
+
+    struct PollCard {
+        let frame: NSRect
+        let poll: Poll
+    }
+
+    struct InviteCard {
+        let frame: NSRect
+        let code: String
     }
 
     var height: CGFloat = 0
@@ -55,7 +77,12 @@ struct MessageLayout {
     var boxes: [Box] = []
     var texts: [Text] = []
     var media: [Media] = []
+    var files: [FileCard] = []
+    var audio: [AudioCard] = []
+    var poll: PollCard?
+    var invite: InviteCard?
     var reactions: [ReactionPill] = []
+    var isSystem = false
     /// The author's profile picture, beside the name line (not on grouped follow-up messages).
     var avatar: (frame: NSRect, url: URL?)?
 }
@@ -82,6 +109,14 @@ enum MessageLayoutBuilder {
         var layout = MessageLayout()
         var y = topPadding
 
+        if let system = Theme.systemText(for: message) {
+            layout.isSystem = true
+            let h = measure(system, width: width)
+            layout.body = MessageLayout.Text(frame: NSRect(x: x, y: y + 2, width: width, height: h), text: system)
+            layout.height = y + h + bottomPadding + 6
+            return layout
+        }
+
         if !grouped {
             let avatarURL = avatarURLOverride ?? MediaRequest.avatarURL(for: message.author, pixels: Int(avatarSize * scale))
             layout.avatar = (NSRect(x: sidePadding, y: y + 2, width: avatarSize, height: avatarSize), avatarURL)
@@ -90,9 +125,17 @@ enum MessageLayoutBuilder {
         }
 
         let inline = showMedia ? message.attachments.filter { $0.isImage || $0.isPlayableVideo } : []
+        let audioAttachments = message.attachments.filter { $0.isPlayableAudio }
+        let fileAttachments = message.attachments.filter { a in
+            !inline.contains(where: { $0.id == a.id }) && !audioAttachments.contains(where: { $0.id == a.id })
+        }
+        let handledAttachmentIDs = Set(inline.map(\.id) + audioAttachments.map(\.id) + fileAttachments.map(\.id))
         let visibleEmbeds = message.embeds.filter { $0.hasText || (showMedia && picture(of: $0) != nil) }
-        let bodyText = Theme.body(for: message, resolver: resolver, inlineAttachments: Set(inline.map(\.id)),
-                                  hasVisuals: !inline.isEmpty || !visibleEmbeds.isEmpty || !privateImages.isEmpty)
+        let inviteCode = InviteCardView.extractInviteCode(from: message.content)
+        let hasVisuals = !inline.isEmpty || !audioAttachments.isEmpty || !fileAttachments.isEmpty
+            || !visibleEmbeds.isEmpty || !privateImages.isEmpty || message.poll != nil || inviteCode != nil
+        let bodyText = Theme.body(for: message, resolver: resolver, inlineAttachments: handledAttachmentIDs,
+                                  hasVisuals: hasVisuals)
         let bodyHeight = bodyText.length > 0 ? measure(bodyText, width: width) : 0
         layout.body = MessageLayout.Text(frame: NSRect(x: x, y: y, width: width, height: bodyHeight), text: bodyText)
         y += bodyHeight
@@ -102,7 +145,6 @@ enum MessageLayoutBuilder {
             y += 6
             let kind: MessageLayout.Media.Kind
             if attachment.isPlayableVideo {
-                // Proxy first; some uploads are only served from Discord's file CDN.
                 kind = .video([attachment.proxyUrl, attachment.url].compactMap { $0.flatMap(URL.init(string:)) })
             } else if attachment.isGIF {
                 kind = .gif(request(attachment.proxyUrl, size: size, scale: scale, format: nil))
@@ -114,8 +156,30 @@ enum MessageLayoutBuilder {
                 request: request(attachment.proxyUrl, size: size, scale: scale),
                 open: URL(string: attachment.url), gated: mode == .onClick || attachment.isSpoiler,
                 label: attachment.isSpoiler ? "Spoiler · click to show" : (mode == .onClick ? "Click to load" : nil),
-                kind: kind, externalVideo: false))
+                kind: kind, externalVideo: false, filename: attachment.filename))
             y += size.height
+        }
+
+        for audioAtt in audioAttachments {
+            y += 6
+            let cardW = min(width, 340)
+            let cardH: CGFloat = 62
+            layout.audio.append(MessageLayout.AudioCard(
+                frame: NSRect(x: x, y: y, width: cardW, height: cardH),
+                attachment: audioAtt
+            ))
+            y += cardH
+        }
+
+        for fileAtt in fileAttachments {
+            y += 6
+            let cardW = min(width, 380)
+            let cardH: CGFloat = 54
+            layout.files.append(MessageLayout.FileCard(
+                frame: NSRect(x: x, y: y, width: cardW, height: cardH),
+                attachment: fileAtt
+            ))
+            y += cardH
         }
 
         // Encrypted images: their size comes inside the message, so space is reserved before they're decrypted.
@@ -203,7 +267,25 @@ enum MessageLayoutBuilder {
             y = boxBottom
         }
 
-        // Reaction pills row(s) below text, media, and embeds (`M-03`).
+        // Interactive Poll Card (`M-16`)
+        if let poll = message.poll {
+            y += 6
+            let cardW = min(width, 400)
+            let cardH = PollCardView.estimatedHeight(for: poll)
+            layout.poll = MessageLayout.PollCard(frame: NSRect(x: x, y: y, width: cardW, height: cardH), poll: poll)
+            y += cardH
+        }
+
+        // Interactive Server Invite Card (`M-14`)
+        if let inviteCode {
+            y += 6
+            let cardW = min(width, 380)
+            let cardH: CGFloat = 82
+            layout.invite = MessageLayout.InviteCard(frame: NSRect(x: x, y: y, width: cardW, height: cardH), code: inviteCode)
+            y += cardH
+        }
+
+        // Reaction pills row(s) below text, media, embeds, polls & invites (`M-03`).
         if !message.reactions.isEmpty {
             let pillHeight: CGFloat = 22
             let pillGap: CGFloat = 5
@@ -1436,8 +1518,113 @@ final class MediaView: NSView, Playable {
             }
         } else if case .privateImage(let image) = item.kind, still != nil {
             PrivateImagePreview.show(image, from: window)
+        } else if !item.externalVideo, still != nil {
+            let isGIF: Bool
+            switch item.kind {
+            case .gif, .loopingVideo: isGIF = true
+            default: isGIF = false
+            }
+            StandardImagePreviewWindow.show(
+                still: still,
+                proxyURL: item.request,
+                openURL: item.open,
+                name: item.filename,
+                isGIF: isGIF,
+                from: window
+            )
         } else if let open = item.open {
             LinkOpener.open(open, shownText: nil, from: window)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let item else { return super.menu(for: event) }
+        let menu = NSMenu()
+        switch item.kind {
+        case .image:
+            menu.addItem(ActionMenuItem("Open Preview", symbol: "magnifyingglass") { [weak self] in
+                guard let self else { return }
+                StandardImagePreviewWindow.show(still: self.still, proxyURL: item.request, openURL: item.open,
+                                                name: item.filename, isGIF: false, from: self.window)
+            })
+            menu.addItem(ActionMenuItem("Save Image to Library", symbol: "star.square.on.square") { [weak self] in
+                self?.saveCurrentMediaToVault(isGIF: false, isVideoLoop: false)
+            })
+        case .gif(let gifURL):
+            menu.addItem(ActionMenuItem("Open Preview", symbol: "magnifyingglass") { [weak self] in
+                guard let self else { return }
+                StandardImagePreviewWindow.show(still: self.still, proxyURL: gifURL ?? item.request, openURL: item.open,
+                                                name: item.filename, isGIF: true, from: self.window)
+            })
+            menu.addItem(ActionMenuItem("Save GIF to Library", symbol: "star.square.on.square") { [weak self] in
+                self?.saveCurrentMediaToVault(isGIF: true, isVideoLoop: false, overrideURL: gifURL)
+            })
+        case .loopingVideo(let urls):
+            menu.addItem(ActionMenuItem("Save GIF to Library", symbol: "star.square.on.square") { [weak self] in
+                self?.saveCurrentMediaToVault(isGIF: true, isVideoLoop: true, overrideURL: urls.first)
+            })
+        case .privateImage(let image):
+            menu.addItem(ActionMenuItem("Open Preview", symbol: "magnifyingglass") { [weak self] in
+                PrivateImagePreview.show(image, from: self?.window)
+            })
+            menu.addItem(ActionMenuItem("Save Image to Library", symbol: "star.square.on.square") { [weak self] in
+                self?.savePrivateImageToVault(image)
+            })
+        case .video, .privateVideo:
+            break
+        }
+        if let open = item.open {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(ActionMenuItem("Copy Link", symbol: "link") { Pasteboard.copy(open.absoluteString) })
+            menu.addItem(ActionMenuItem("Open in Browser", symbol: "arrow.up.right.square") { [weak self] in
+                LinkOpener.open(open, shownText: nil, from: self?.window)
+            })
+        }
+        return menu.items.isEmpty ? super.menu(for: event) : menu
+    }
+
+    private func saveCurrentMediaToVault(isGIF: Bool, isVideoLoop: Bool, overrideURL: URL? = nil) {
+        guard let item else { return }
+        let target = overrideURL ?? item.open ?? item.request
+        guard let target else { return }
+        showSavedFeedback("Saving…")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await SavedMediaVault.shared.saveFromRemoteURL(
+                    target, suggestedName: item.filename, isGIF: isGIF, isVideoLoop: isVideoLoop
+                )
+                self.showSavedFeedback("Saved ✓")
+            } catch {
+                self.showSavedFeedback("Failed")
+            }
+        }
+    }
+
+    private func savePrivateImageToVault(_ image: PrivateImage) {
+        showSavedFeedback("Saving…")
+        PrivateImageLoader.shared.data(for: image) { [weak self] data in
+            guard let self, let data else {
+                self?.showSavedFeedback("Failed")
+                return
+            }
+            Task { @MainActor [weak self] in
+                do {
+                    _ = try await SavedMediaVault.shared.saveFromData(data, suggestedName: "Private Image", isGIF: false)
+                    self?.showSavedFeedback("Saved ✓")
+                } catch {
+                    self?.showSavedFeedback("Failed")
+                }
+            }
+        }
+    }
+
+    private func showSavedFeedback(_ text: String) {
+        badge.stringValue = " \(text) "
+        badge.isHidden = false
+        needsLayout = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            self?.refreshOverlays()
         }
     }
 

@@ -203,6 +203,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         guildList.onInviteToGuild = { [weak self] gid in self?.presentInviteForGuild(gid) }
         guildList.onEditNickname = { [weak self] gid in self?.presentEditNicknameSheet(guildID: gid) }
         guildList.onLeaveGuild = { [weak self] gid in self?.confirmLeaveGuild(gid) }
+        guildList.onAddServer = { [weak self] in self?.showCreateOrJoinServer(nil) }
+        guildList.onMuteGuild = { [weak self] gid, muted, seconds in
+            self?.session.setGuildMuted(gid, muted: muted, durationSeconds: seconds)
+        }
+        guildList.onSetGuildNotifications = { [weak self] gid, level in
+            self?.session.setGuildNotificationLevel(gid, level: level)
+        }
 
         // Channel list callbacks
         channelList.onSelect = { [weak self] channelID in self?.select(channelID: channelID) }
@@ -229,6 +236,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelList.onEditServerNickname = { [weak self] gid in self?.presentEditNicknameSheet(guildID: gid) }
         channelList.onLeaveGuild = { [weak self] gid in self?.confirmLeaveGuild(gid) }
         channelList.onReorderChannels = { [weak self] gid, updates in self?.reorderChannels(guildID: gid, updates: updates) }
+        channelList.onOpenVoiceChat = { [weak self] chID in self?.select(channelID: chID) }
+        channelList.onMuteGuild = { [weak self] gid, muted, seconds in
+            self?.session.setGuildMuted(gid, muted: muted, durationSeconds: seconds)
+        }
+        channelList.onSetGuildNotifications = { [weak self] gid, level in
+            self?.session.setGuildNotificationLevel(gid, level: level)
+        }
+        channelList.onMuteChannel = { [weak self] chID, gid, muted, seconds in
+            self?.session.setChannelMuted(chID, in: gid, muted: muted, durationSeconds: seconds)
+        }
+        channelList.onSetChannelNotifications = { [weak self] chID, gid, level in
+            self?.session.setChannelNotificationLevel(chID, in: gid, level: level)
+        }
         channelList.isPrivateE2EEChannel = { [weak self] chID in
             self?.privateV4.isChannelPrivate(chID) == true
         }
@@ -240,12 +260,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         inspector.onMessageUser = { [weak self] userID in self?.openDM(with: userID) }
         inspector.onMentionUser = { [weak self] userID in self?.messages.insertMention(userID: userID) }
         inspector.onJumpToMessage = { [weak self] msgID in self?.messages.jumpToMessage(msgID) }
+        inspector.onOpenChannel = { [weak self] chID in self?.jump(to: chID) }
+        inspector.onJumpToSearchResult = { [weak self] chID, msgID in
+            guard let self else { return }
+            self.jump(to: chID)
+            self.messages.jumpToMessage(msgID)
+        }
 
         // Own status & Profiles
         ownStatus.onChange = { [weak self] in self?.refreshAccount() }
         messages.onShowProfile = { [weak self] userID, guildID, rect, view in
             self?.profiles.showCard(userID: userID, guildID: guildID, relativeTo: rect, of: view)
         }
+        messages.onJumpToChannel = { [weak self] chID in self?.jump(to: chID) }
         profiles.isLocked = { [weak self] in self?.isLocked ?? false }
         profiles.isDirectMessagePrivateOrLocked = { [weak self] userID in
             guard let self else { return false }
@@ -526,7 +553,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     @objc func toggleMembersInspector(_ sender: Any?) { toggleInspector(mode: .members) }
     @objc func togglePinsInspector(_ sender: Any?) { toggleInspector(mode: .pins) }
+    @objc func toggleThreadsInspector(_ sender: Any?) { toggleInspector(mode: .threads) }
     @objc func showPrivateGovernance(_ sender: Any?) { toggleInspector(mode: .privateSecurity) }
+
+    @objc func showCreateOrJoinServer(_ sender: Any?) {
+        guard let parentVC = window?.contentViewController else { return }
+        let sheet = CreateOrJoinServerSheetController(session: session)
+        parentVC.presentAsSheet(sheet)
+    }
 
     // MARK: - Lock / Teardown
 
@@ -543,6 +577,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelSettingsWindows.values.forEach { $0.close() }
         PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
+        StandardImagePreviewWindow.closeAll()
+        Theme.resetRevealedSpoilers()
         PrivateImageLoader.shared.reset()
         privateChat.clearOpened()
         privateV4.lock()
@@ -565,6 +601,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         connectionLock.hide()
         PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
+        StandardImagePreviewWindow.closeAll()
+        Theme.resetRevealedSpoilers()
         PrivateImageLoader.shared.reset()
         privateChat.clearOpened()
         privateV4.lock()
@@ -587,6 +625,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             return true
         case #selector(togglePinsInspector(_:)):
             menuItem.state = (!inspectorItem.isCollapsed && inspector.mode == .pins) ? .on : .off
+            return session.store.focusedChannelID != nil
+        case #selector(toggleThreadsInspector(_:)):
+            menuItem.state = (!inspectorItem.isCollapsed && inspector.mode == .threads) ? .on : .off
             return session.store.focusedChannelID != nil
         case #selector(toggleMute(_:)):
             menuItem.title = voice.muted ? "Unmute" : "Mute"
@@ -768,8 +809,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     @objc func showQuickSwitcher(_ sender: Any?) {
         guard let window else { return }
-        let switcher = QuickSwitcher(store: session.store) { [weak self] channelID in
-            self?.jump(to: channelID)
+        let switcher = QuickSwitcher(store: session.store) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .channel(let channelID):
+                self.jump(to: channelID)
+            case .voiceChannel(let channel):
+                if let gid = channel.guildId { self.select(place: .guild(gid)) }
+                self.voice.join(channel)
+            case .guild(let guildID):
+                self.select(place: .guild(guildID))
+            case .user(let userID):
+                self.openDM(with: userID)
+            }
         }
         self.switcher = switcher
         switcher.present(over: window)
@@ -838,6 +890,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     func controlTextDidChange(_ notification: Notification) {
         guard (notification.object as? NSSearchField) === searchItem.searchField else { return }
         messages.filterText = searchItem.searchField.stringValue
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === searchItem.searchField, commandSelector == #selector(NSResponder.insertNewline(_:)) else {
+            return false
+        }
+        let q = searchItem.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return false }
+        messages.filterText = ""
+        openInspector(mode: .search)
+        inspector.runServerSearch(query: q)
+        return true
     }
 
     func searchFieldDidEndSearching(_ sender: NSSearchField) {
@@ -925,7 +989,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         [
             .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace,
             .privateMode, .jumpTo, .search,
-            .pins, .privateSecurity, .members,
+            .threads, .pins, .privateSecurity, .members,
         ]
     }
 
@@ -951,10 +1015,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             return group
         }
         if id == .search {
-            searchItem.searchField.placeholderString = "Search Conversation"
+            searchItem.searchField.placeholderString = "Search (Return for Server)"
             searchItem.searchField.delegate = self
             searchItem.searchField.sendsSearchStringImmediately = true
-            searchItem.toolTip = "Find messages in this conversation (⌘F)"
+            searchItem.toolTip = "Type to filter this channel, press Return for full Server/DM search (⌘F)"
             searchItem.label = "Search"
             return searchItem
         }
@@ -962,6 +1026,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         item.target = self
         item.isBordered = true
         switch id {
+        case .threads:
+            item.label = "Threads"
+            item.toolTip = "Active & Archived Threads (⇧⌘T)"
+            item.image = NSImage(systemSymbolName: "bubble.left.and.text.bubble.right", accessibilityDescription: "Threads")
+            item.action = #selector(toggleThreadsInspector(_:))
         case .pins:
             item.label = "Pinned Messages"
             item.toolTip = "Pinned Messages (⇧⌘P)"
@@ -1009,6 +1078,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 extension NSToolbarItem.Identifier {
     static let jumpTo = Self("jumpTo")
     static let search = Self("search")
+    static let threads = Self("threads")
     static let pins = Self("pins")
     static let members = Self("members")
     static let privateMode = Self("privateMode")

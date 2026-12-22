@@ -70,6 +70,85 @@ enum Theme {
     /// The row size lists use: the system's sidebar setting, or small in compact layout.
     static var listRowSize: NSTableView.RowSizeStyle { Settings.compactLayout ? .small : .default }
 
+    static let customEmojiDidLoad = Notification.Name("DuhcordCustomEmojiDidLoad")
+    /// Revealed inline text spoilers keyed by `"messageID/index"`. Cleared on account switch/logout.
+    static var revealedSpoilers: Set<String> = []
+    private static var requestedEmojiURLs: Set<URL> = []
+
+    static func resetRevealedSpoilers() {
+        revealedSpoilers.removeAll()
+    }
+
+    static let heading1Font = NSFont.systemFont(ofSize: bodyFont.pointSize + 6, weight: .bold)
+    static let heading2Font = NSFont.systemFont(ofSize: bodyFont.pointSize + 3.5, weight: .bold)
+    static let heading3Font = NSFont.systemFont(ofSize: bodyFont.pointSize + 1.5, weight: .semibold)
+    static let subtextFont = NSFont.systemFont(ofSize: max(10, bodyFont.pointSize - 2), weight: .regular)
+
+    static let shortTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+
+    static let dayDividerFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .long
+        f.timeStyle = .none
+        return f
+    }()
+
+    /// Formats a Discord system message (`Message.type != 0 && != 19 && != 20 && != 21`) cleanly (`M-14`).
+    static func systemText(for message: Message, displayName: String? = nil) -> NSAttributedString? {
+        let author = displayName ?? message.author.displayName
+        let text: String
+        switch message.type ?? 0 {
+        case 0, 19, 20, 21, 23:
+            return nil
+        case 1:
+            let names = (message.mentions ?? []).map(\.displayName).joined(separator: ", ")
+            text = "➕ \(author) added \(names.isEmpty ? "someone" : names) to the group."
+        case 2:
+            let names = (message.mentions ?? []).map(\.displayName).joined(separator: ", ")
+            text = names == author || names.isEmpty
+                ? "➖ \(author) left the group."
+                : "➖ \(author) removed \(names) from the group."
+        case 3:
+            if message.call?.endedTimestamp != nil {
+                text = "📞 \(author) started a call (ended)."
+            } else {
+                text = "📞 \(author) started a call."
+            }
+        case 4:
+            text = "✏️ \(author) changed the channel name: \(message.content)"
+        case 5:
+            text = "🖼️ \(author) changed the group icon."
+        case 6:
+            text = "📌 \(author) pinned a message to this channel."
+        case 7:
+            text = "👋 \(author) joined the server."
+        case 8, 9, 10, 11:
+            text = "✨ \(author) just boosted the server!"
+        case 12:
+            text = "📣 \(author) added \(message.content) to this channel."
+        case 18:
+            text = "🧵 \(author) started a thread: \(message.content)"
+        default:
+            return nil
+        }
+        let out = NSMutableAttributedString(string: text, attributes: [
+            .font: messageSmallFont,
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        if let date = message.date {
+            out.append(NSAttributedString(string: "  " + timeFormatter.string(from: date), attributes: [
+                .font: captionFont,
+                .foregroundColor: NSColor.tertiaryLabelColor,
+            ]))
+        }
+        return out
+    }
+
     static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.doesRelativeDateFormatting = true
@@ -130,9 +209,7 @@ enum Theme {
         return s
     }
 
-    /// Message body: reply line, markdown content, edited marker and attachment links.
-    /// `inlineAttachments` are shown as images, so they're left out of the text. `hasVisuals` suppresses
-    /// "(no text)" when the message is just an image or a link preview.
+    /// Message body: clickable reply line, forwarded snapshot, rich markdown content, edited marker and attachment links.
     static func body(for message: Message, resolver: Markdown.Resolver, inlineAttachments: Set<Snowflake> = [],
                      hasVisuals: Bool = false) -> NSAttributedString {
         let out = NSMutableAttributedString()
@@ -141,10 +218,27 @@ enum Theme {
         if let reply = message.referencedMessage {
             let preview = reply.content.replacingOccurrences(of: "\n", with: " ")
             let clipped = preview.count > 80 ? String(preview.prefix(80)) + "…" : preview
-            out.append(NSAttributedString(string: "↪ \(reply.author.displayName): \(clipped)\n", attributes: secondary))
+            var replyAttrs = secondary
+            if let jumpURL = URL(string: "duhcord-jump://\(reply.id)") {
+                replyAttrs[.link] = jumpURL
+            }
+            out.append(NSAttributedString(string: "↪ \(reply.author.displayName): \(clipped.isEmpty ? "(attachment)" : clipped)\n", attributes: replyAttrs))
         }
 
-        out.append(render(Markdown.parse(message.content, resolver: resolver)))
+        if message.isForwarded, let snap = message.messageSnapshots?.first?.message {
+            out.append(NSAttributedString(string: "↪ Forwarded\n", attributes: [
+                .font: NSFont.systemFont(ofSize: captionFont.pointSize, weight: .semibold),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+            if let content = snap.content, !content.isEmpty {
+                out.append(render(Markdown.parse(content, resolver: resolver, rich: true), messageID: message.id))
+            }
+        }
+
+        if !message.content.isEmpty {
+            if out.length > 0 && !out.string.hasSuffix("\n") { out.append(NSAttributedString(string: "\n")) }
+            out.append(render(Markdown.parse(message.content, resolver: resolver, rich: true), messageID: message.id))
+        }
 
         if message.editedTimestamp != nil {
             out.append(NSAttributedString(string: " (edited)", attributes: secondary))
@@ -152,7 +246,6 @@ enum Theme {
 
         for attachment in message.attachments where !inlineAttachments.contains(attachment.id) {
             if out.length > 0 { out.append(NSAttributedString(string: "\n")) }
-            // Attachments open in the browser rather than loading inline, so nothing downloads unless asked.
             var attrs: [NSAttributedString.Key: Any] = [.font: messageFont, .foregroundColor: NSColor.linkColor]
             if let url = URL(string: attachment.url) { attrs[.link] = url }
             let kind = (attachment.contentType ?? "").hasPrefix("image/") ? "image" : "file"
@@ -165,7 +258,7 @@ enum Theme {
         return out
     }
 
-    /// The text of a link preview or rich card: site, author, title, description, fields and footer.
+    /// The text of a link preview or rich card: site, author, title, description, fields (grouping inline fields) and footer.
     static func embedText(_ embed: Embed, resolver: Markdown.Resolver) -> NSAttributedString {
         let out = NSMutableAttributedString()
         func line(_ text: NSAttributedString) {
@@ -190,11 +283,30 @@ enum Theme {
             line(plain(title, font: messageBoldFont, color: embed.url == nil ? .labelColor : .linkColor, link: embed.url))
         }
         if let description = embed.description, !description.isEmpty {
-            line(render(Markdown.parse(description, resolver: resolver)))
+            line(render(Markdown.parse(description, resolver: resolver, rich: true)))
         }
-        for field in embed.fields ?? [] {
-            line(plain(field.name, font: NSFont.boldSystemFont(ofSize: messageSmallFont.pointSize), color: .labelColor))
-            line(render(Markdown.parse(field.value, resolver: resolver)))
+        let fields = embed.fields ?? []
+        var idx = 0
+        while idx < fields.count {
+            if fields[idx].inline == true {
+                var group: [EmbedField] = []
+                while idx < fields.count, fields[idx].inline == true, group.count < 3 {
+                    group.append(fields[idx])
+                    idx += 1
+                }
+                let row = NSMutableAttributedString()
+                for (col, f) in group.enumerated() {
+                    if col > 0 { row.append(NSAttributedString(string: "   ·   ", attributes: [.font: messageSmallFont, .foregroundColor: NSColor.tertiaryLabelColor])) }
+                    row.append(plain(f.name + ": ", font: NSFont.boldSystemFont(ofSize: messageSmallFont.pointSize), color: .labelColor))
+                    row.append(render(Markdown.parse(f.value, resolver: resolver, rich: true)))
+                }
+                line(row)
+            } else {
+                let field = fields[idx]
+                line(plain(field.name, font: NSFont.boldSystemFont(ofSize: messageSmallFont.pointSize), color: .labelColor))
+                line(render(Markdown.parse(field.value, resolver: resolver, rich: true)))
+                idx += 1
+            }
         }
         if let footer = embed.footer?.text, !footer.isEmpty {
             line(plain(footer, font: messageSmallFont, color: .secondaryLabelColor))
@@ -202,14 +314,49 @@ enum Theme {
         return out
     }
 
-    static func render(_ spans: [Markdown.Span]) -> NSAttributedString {
+    static func render(_ spans: [Markdown.Span], messageID: Snowflake? = nil) -> NSAttributedString {
         let out = NSMutableAttributedString()
+        var spoilerIndex = 0
         for span in spans {
-            var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.labelColor]
             let style = span.style
 
+            // Inline custom emoji rendering via Discord CDN (`M-06`)
+            if style.contains(.customEmoji), let emojiID = span.emojiID,
+               let url = MediaRequest.emojiURL(id: emojiID, animated: false, pixels: 48) {
+                if let img = MediaLoader.shared.cachedImage(for: url) {
+                    let attachment = NSTextAttachment()
+                    let iconImg = NSImage(size: NSSize(width: 18, height: 18))
+                    iconImg.lockFocus()
+                    img.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
+                    iconImg.unlockFocus()
+                    attachment.image = iconImg
+                    attachment.bounds = NSRect(x: 0, y: -4, width: 18, height: 18)
+                    let emojiAttr = NSMutableAttributedString(attachment: attachment)
+                    emojiAttr.addAttribute(.toolTip, value: span.text, range: NSRange(location: 0, length: emojiAttr.length))
+                    out.append(emojiAttr)
+                    continue
+                } else if !requestedEmojiURLs.contains(url) {
+                    requestedEmojiURLs.insert(url)
+                    MediaLoader.shared.load(url, pointSize: NSSize(width: 18, height: 18), scale: 2) { loaded in
+                        guard loaded != nil else { return }
+                        NotificationCenter.default.post(name: Self.customEmojiDidLoad, object: nil)
+                    }
+                }
+            }
+
+            var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.labelColor]
+
             var font = messageFont
-            if style.contains(.code) || style.contains(.codeBlock) {
+            if style.contains(.heading1) {
+                font = heading1Font
+            } else if style.contains(.heading2) {
+                font = heading2Font
+            } else if style.contains(.heading3) {
+                font = heading3Font
+            } else if style.contains(.subtext) {
+                font = subtextFont
+                attrs[.foregroundColor] = NSColor.secondaryLabelColor
+            } else if style.contains(.code) || style.contains(.codeBlock) {
                 font = monoFont
                 attrs[.backgroundColor] = NSColor.quaternaryLabelColor
             }
@@ -228,12 +375,27 @@ enum Theme {
             if style.contains(.mention) {
                 attrs[.foregroundColor] = NSColor.controlAccentColor
                 attrs[.font] = NSFont.boldSystemFont(ofSize: font.pointSize)
+                if let uid = span.mentionUserID, let url = URL(string: "duhcord-user://\(uid)") {
+                    attrs[.link] = url
+                } else if let cid = span.mentionChannelID, let url = URL(string: "duhcord-channel://\(cid)") {
+                    attrs[.link] = url
+                }
             }
             if style.contains(.spoiler) {
-                // Hidden until hovered: same colour for text and background.
-                attrs[.foregroundColor] = NSColor.tertiaryLabelColor
-                attrs[.backgroundColor] = NSColor.tertiaryLabelColor
-                attrs[.toolTip] = span.text
+                let key = "\(messageID ?? "embed")/\(spoilerIndex)"
+                spoilerIndex += 1
+                let revealed = revealedSpoilers.contains(key)
+                if revealed {
+                    attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.08)
+                    attrs[.foregroundColor] = NSColor.labelColor
+                } else {
+                    attrs[.foregroundColor] = NSColor.tertiaryLabelColor
+                    attrs[.backgroundColor] = NSColor.tertiaryLabelColor
+                    attrs[.toolTip] = "Click to reveal spoiler"
+                }
+                if let url = URL(string: "duhcord-spoiler://\(key)") {
+                    attrs[.link] = url
+                }
             }
             if style.contains(.linkHost) {
                 attrs[.foregroundColor] = NSColor.secondaryLabelColor
@@ -247,11 +409,23 @@ enum Theme {
             if style.contains(.quote), out.length == 0 || out.string.hasSuffix("\n") { text = "▎ " + text }
             if style.contains(.codeBlock) {
                 if out.length > 0, !out.string.hasSuffix("\n") { out.append(NSAttributedString(string: "\n")) }
+                let headerLang = span.codeLanguage?.isEmpty == false ? span.codeLanguage! : "code"
+                let b64 = Data(span.text.utf8).base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+                var copyAttrs: [NSAttributedString.Key: Any] = [
+                    .font: captionFont,
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+                if b64.count < 8000, let copyURL = URL(string: "duhcord-copy://\(b64)") {
+                    copyAttrs[.link] = copyURL
+                }
+                out.append(NSAttributedString(string: " \(headerLang) · Copy \n", attributes: copyAttrs))
                 text += "\n"
             }
             out.append(NSAttributedString(string: text, attributes: attrs))
         }
-        // Drop a trailing newline left by a code block.
         if out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
         return out
     }

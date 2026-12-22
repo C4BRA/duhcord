@@ -149,7 +149,7 @@ final class PrivateImageLoader {
     }
 }
 
-/// An image or video ready to send: re-encoded, with what the message list and the encrypted message need.
+/// An image, GIF, video, or arbitrary file ready to send.
 struct PreparedAttachment {
     let data: Data
     let width: Int
@@ -162,14 +162,34 @@ struct PreparedAttachment {
     var duration: Double = 0
     /// Set when a private video is too long for one file and will be split when the message is sent.
     var sourceURL: URL? = nil
+    /// Mark as Discord spoiler (`SPOILER_` filename prefix).
+    var isSpoiler: Bool = false
+    /// Original sanitized filename for arbitrary files and animated GIFs in Standard chat.
+    var rawUploadName: String? = nil
+    /// MIME type for arbitrary files and animated GIFs in Standard chat.
+    var rawContentType: String? = nil
+    /// True for non-image/non-video attachments (PDF, ZIP, audio, code, docs) uploaded in Standard chat.
+    var isArbitraryFile: Bool = false
+    /// True for animated GIFs uploaded directly in Standard chat without flattening to a static frame.
+    var isAnimatedGIF: Bool = false
 
-    /// The file as uploaded outside Private: a plain name, so the original's doesn't go to Discord either.
+    /// The file as uploaded outside Private.
     var upload: UploadFile {
+        let prefix = isSpoiler ? "SPOILER_" : ""
+        if isArbitraryFile || isAnimatedGIF {
+            let base = (rawUploadName ?? name)
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: ":", with: "-")
+            let clean = base.isEmpty ? (isAnimatedGIF ? "animation.gif" : "file.bin") : base
+            let finalName = clean.hasPrefix("SPOILER_") ? clean : prefix + clean
+            return UploadFile(name: finalName, data: data,
+                              contentType: rawContentType ?? (isAnimatedGIF ? "image/gif" : "application/octet-stream"))
+        }
         switch kind {
-        case .png: return UploadFile(name: "image.png", data: data, contentType: "image/png")
-        case .jpeg: return UploadFile(name: "image.jpg", data: data, contentType: "image/jpeg")
-        case .mp4: return UploadFile(name: "video.mp4", data: data, contentType: "video/mp4")
-        case .reelChunk: return UploadFile(name: "video.mp4", data: data, contentType: "video/mp4")
+        case .png: return UploadFile(name: "\(prefix)image.png", data: data, contentType: "image/png")
+        case .jpeg: return UploadFile(name: "\(prefix)image.jpg", data: data, contentType: "image/jpeg")
+        case .mp4: return UploadFile(name: "\(prefix)video.mp4", data: data, contentType: "video/mp4")
+        case .reelChunk: return UploadFile(name: "\(prefix)video.mp4", data: data, contentType: "video/mp4")
         }
     }
 }
@@ -178,6 +198,8 @@ struct PreparedAttachment {
 /// its pixels, so nothing else in the file (location, camera, edits, other frames) goes with it, turned upright,
 /// and made small enough that the most images a message can carry fit Discord's upload limit together.
 enum ImagePrep {
+    /// Discord allows up to 10 attachments per standard message.
+    static let maxStandardFiles = 10
     /// Each image's share of the upload limit, leaving room for padding.
     static let budget = PrivateMessaging.maxUploadBytes / PrivateMessaging.maxFiles * 8 / 9
     /// Files bigger than this aren't read at all.
@@ -247,23 +269,77 @@ enum ImagePrep {
         return data as Data
     }
 
-    /// Something dropped or pasted to attach: an image's bytes, or a video file (read later, as it's encoded).
-    enum Source {
-        case image(Data, name: String)
-        case video(URL, name: String)
+    /// Preserves an animated GIF for Standard chat while stripping EXIF/comments if possible.
+    static func prepareGIF(_ source: Data, name: String, maxBytes: Int) -> PreparedAttachment? {
+        guard source.count <= maxBytes,
+              let image = CGImageSourceCreateWithData(source as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(image) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              let small = thumbnail(image, maxPixel: 128) else { return nil }
+        return PreparedAttachment(
+            data: source,
+            width: width,
+            height: height,
+            kind: .png,
+            thumbnail: NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height)),
+            name: name,
+            rawUploadName: name.lowercased().hasSuffix(".gif") ? name : "\(name).gif",
+            rawContentType: "image/gif",
+            isAnimatedGIF: true
+        )
     }
 
-    private static var fileOptions: [NSPasteboard.ReadingOptionKey: Any] {
+    /// Reads an arbitrary file (PDF, ZIP, audio, code, docs) for Standard chat upload (`M-04`).
+    @MainActor
+    static func prepareArbitraryFile(_ url: URL, maxBytes: Int) -> PreparedAttachment? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]),
+              values.isDirectory != true,
+              let size = values.fileSize, size > 0, size <= maxBytes,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 48, height: 48)
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        return PreparedAttachment(
+            data: data,
+            width: 0,
+            height: 0,
+            kind: .png,
+            thumbnail: icon,
+            name: url.lastPathComponent,
+            rawUploadName: url.lastPathComponent,
+            rawContentType: mime,
+            isArbitraryFile: true
+        )
+    }
+
+    /// Something dropped or pasted to attach: an image's bytes, an animated GIF, a video file, or an arbitrary file.
+    enum Source {
+        case image(Data, name: String)
+        case gif(Data, name: String)
+        case video(URL, name: String)
+        case file(URL, name: String)
+    }
+
+    private static var mediaFileOptions: [NSPasteboard.ReadingOptionKey: Any] {
         [
             .urlReadingFileURLsOnly: true,
             .urlReadingContentsConformToTypes: [UTType.image.identifier, UTType.movie.identifier],
         ]
     }
 
-    /// Images and videos from the pasteboard (pasted or dropped): files, or a picture copied from another app.
-    static func sources(from pasteboard: NSPasteboard) -> [Source] {
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: fileOptions) as? [URL], !urls.isEmpty {
-            return sources(from: urls)
+    private static var anyFileOptions: [NSPasteboard.ReadingOptionKey: Any] {
+        [
+            .urlReadingFileURLsOnly: true,
+        ]
+    }
+
+    /// Files, images, GIFs, or videos from the pasteboard (pasted or dropped).
+    static func sources(from pasteboard: NSPasteboard, allowArbitraryFiles: Bool = false) -> [Source] {
+        let opts = allowArbitraryFiles ? anyFileOptions : mediaFileOptions
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: opts) as? [URL], !urls.isEmpty {
+            return sources(from: urls, allowArbitraryFiles: allowArbitraryFiles)
         }
         for type in [NSPasteboard.PasteboardType.png, .tiff] {
             if let data = pasteboard.data(forType: type) { return [.image(data, name: "Pasted image")] }
@@ -271,19 +347,31 @@ enum ImagePrep {
         return []
     }
 
-    static func sources(from urls: [URL]) -> [Source] {
+    static func sources(from urls: [URL], allowArbitraryFiles: Bool = false) -> [Source] {
         urls.compactMap { url in
-            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true {
+            if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return nil }
+            let ext = url.pathExtension.lowercased()
+            let utType = UTType(filenameExtension: ext)
+            if utType?.conforms(to: .movie) == true {
                 return .video(url, name: url.lastPathComponent)
             }
-            return read(url).map { .image($0.data, name: $0.name) }
+            if ext == "gif", let loaded = read(url) {
+                return .gif(loaded.data, name: loaded.name)
+            }
+            if utType?.conforms(to: .image) == true {
+                return read(url).map { .image($0.data, name: $0.name) }
+            }
+            if allowArbitraryFiles {
+                return .file(url, name: url.lastPathComponent)
+            }
+            return nil
         }
     }
 
-    /// Image or video files, or a copied picture that isn't also text (copied web page text can carry a picture
-    /// of itself).
-    static func canRead(_ pasteboard: NSPasteboard) -> Bool {
-        pasteboard.canReadObject(forClasses: [NSURL.self], options: fileOptions)
+    /// Files, images or videos, or a copied picture that isn't also text.
+    static func canRead(_ pasteboard: NSPasteboard, allowArbitraryFiles: Bool = false) -> Bool {
+        let opts = allowArbitraryFiles ? anyFileOptions : mediaFileOptions
+        return pasteboard.canReadObject(forClasses: [NSURL.self], options: opts)
             || (pasteboard.availableType(from: [.png, .tiff]) != nil && pasteboard.availableType(from: [.string]) == nil)
     }
 
@@ -352,9 +440,27 @@ final class PrivateImagePreview: NSWindowController, NSWindowDelegate, NSMenuIte
         copy.target = self
         let save = NSMenuItem(title: "Save Image…", action: #selector(saveImage(_:)), keyEquivalent: "")
         save.target = self
+        let saveVault = NSMenuItem(title: "Save to Library", action: #selector(saveToVault), keyEquivalent: "")
+        saveVault.target = self
         imageView.menu = NSMenu()
         imageView.menu?.addItem(copy)
         imageView.menu?.addItem(save)
+        imageView.menu?.addItem(saveVault)
+    }
+
+    @objc private func saveToVault() {
+        guard let data else { return }
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await SavedMediaVault.shared.saveFromData(data, suggestedName: "Private Image", isGIF: false)
+            } catch {
+                guard let window = self?.window else { return }
+                let alert = NSAlert()
+                alert.messageText = "Couldn't save to library"
+                alert.informativeText = error.localizedDescription
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -383,7 +489,7 @@ final class PrivateImagePreview: NSWindowController, NSWindowDelegate, NSMenuIte
                 let alert = NSAlert()
                 alert.messageText = "Couldn't save image"
                 alert.informativeText = error.localizedDescription
-                alert.beginSheetModal(for: window)
+                alert.beginSheetModal(for: window, completionHandler: nil)
             }
         }
     }

@@ -1,12 +1,25 @@
 import AppKit
 import DuhcordCore
 
-/// ⌘K: type part of a channel, server or person's name and press Return. Styled like Spotlight: a floating,
-/// translucent panel with a large search field and the matches underneath.
+/// ⌘K: type part of a channel, voice channel, thread, server, or person's name and press Return (`C-07`).
+/// Supports prefix filters: `@` users/DMs, `#` text/threads, `!` voice channels, `*` servers.
 @MainActor
 final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
+    enum Result {
+        case channel(Snowflake)
+        case voiceChannel(Channel)
+        case guild(Snowflake)
+        case user(Snowflake)
+    }
+
+    private enum FilterKind {
+        case all, user, text, voice, server
+    }
+
     private struct Entry {
-        let channelID: Snowflake
+        let result: Result
+        let unreadChannelID: Snowflake?
+        let kind: FilterKind
         let title: String
         let subtitle: String
         let symbol: String
@@ -22,10 +35,10 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private static let width: CGFloat = 560
     private static let fieldHeight: CGFloat = 52
     private static let rowHeight: CGFloat = 36
-    private static let maxRows = 8
+    private static let maxRows = 9
 
     private let store: Store
-    private let onPick: (Snowflake) -> Void
+    private let onPick: (Result) -> Void
     private let panel: Panel
     private let field = NSTextField()
     private let table = NSTableView()
@@ -33,21 +46,87 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let allEntries: [Entry]
     private var entries: [Entry] = []
 
-    init(store: Store, onPick: @escaping (Snowflake) -> Void) {
+    init(store: Store, onPick: @escaping (Result) -> Void) {
         self.store = store
         self.onPick = onPick
         panel = Panel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: Self.fieldHeight),
                       styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
 
-        var list: [Entry] = store.privateChannels.map {
-            Entry(channelID: $0.id, title: $0.displayName, subtitle: "Direct Message", symbol: "person.fill",
-                  searchText: $0.displayName.lowercased())
+        var list: [Entry] = []
+        var seenUsers = Set<Snowflake>()
+
+        for dm in store.privateChannels {
+            if let u = dm.recipients?.first, dm.kind == .dm { seenUsers.insert(u.id) }
+            list.append(Entry(
+                result: .channel(dm.id),
+                unreadChannelID: dm.id,
+                kind: .user,
+                title: dm.displayName,
+                subtitle: dm.kind == .groupDM ? "Group DM" : "Direct Message",
+                symbol: dm.kind == .groupDM ? "person.2.fill" : "person.fill",
+                searchText: dm.displayName.lowercased()
+            ))
         }
+
         for guild in store.orderedGuilds {
-            for case .channel(let c) in store.channelList(guildID: guild.id) {
-                list.append(Entry(channelID: c.id, title: c.displayName, subtitle: guild.name,
-                                  symbol: c.kind == .announcement ? "megaphone" : "number",
-                                  searchText: (c.displayName + " " + guild.name).lowercased()))
+            list.append(Entry(
+                result: .guild(guild.id),
+                unreadChannelID: nil,
+                kind: .server,
+                title: guild.name,
+                subtitle: "Server",
+                symbol: "server.rack",
+                searchText: guild.name.lowercased()
+            ))
+            for item in store.channelList(guildID: guild.id) {
+                switch item {
+                case .channel(let c):
+                    list.append(Entry(
+                        result: .channel(c.id),
+                        unreadChannelID: c.id,
+                        kind: .text,
+                        title: c.displayName,
+                        subtitle: guild.name,
+                        symbol: c.kind == .announcement ? "megaphone" : "number",
+                        searchText: (c.displayName + " " + guild.name).lowercased()
+                    ))
+                case .voiceChannel(let c):
+                    list.append(Entry(
+                        result: .voiceChannel(c),
+                        unreadChannelID: nil,
+                        kind: .voice,
+                        title: c.displayName,
+                        subtitle: "\(guild.name) · Voice",
+                        symbol: "speaker.wave.2.fill",
+                        searchText: (c.displayName + " " + guild.name + " voice").lowercased()
+                    ))
+                case .category:
+                    break
+                }
+            }
+            for thread in store.activeThreads(in: guild.id) {
+                list.append(Entry(
+                    result: .channel(thread.id),
+                    unreadChannelID: thread.id,
+                    kind: .text,
+                    title: thread.displayName,
+                    subtitle: "\(guild.name) · Thread",
+                    symbol: "bubble.left.and.text.bubble.right",
+                    searchText: (thread.displayName + " " + guild.name + " thread").lowercased()
+                ))
+            }
+            for member in store.cachedMembers(in: guild.id) {
+                guard let user = member.user, user.id != store.me?.id, seenUsers.insert(user.id).inserted else { continue }
+                let shownName = member.displayName ?? user.displayName
+                list.append(Entry(
+                    result: .user(user.id),
+                    unreadChannelID: nil,
+                    kind: .user,
+                    title: shownName,
+                    subtitle: "@\(user.username) · Open DM",
+                    symbol: "at",
+                    searchText: (shownName + " " + user.username).lowercased()
+                ))
             }
         }
         allEntries = list
@@ -76,13 +155,13 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         glass.symbolConfiguration = .init(pointSize: Theme.searchFont.pointSize - 2, weight: .regular)
         glass.contentTintColor = .secondaryLabelColor
 
-        field.placeholderString = "Jump to a channel or person"
+        field.placeholderString = "Jump to channel, voice, server or person (@ # ! *)"
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = Theme.searchFont
         field.delegate = self
-        field.setAccessibilityLabel("Jump to a channel or person")
+        field.setAccessibilityLabel("Jump to channel, voice, server or person")
 
         separator.boxType = .separator
 
@@ -125,7 +204,6 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private weak var parent: NSWindow?
 
-    /// Centred over the window, in its upper third, like Spotlight over the screen.
     func present(over window: NSWindow) {
         parent = window
         resize()
@@ -134,7 +212,6 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         panel.makeFirstResponder(field)
     }
 
-    /// The panel grows with the number of matches, up to a limit, and keeps its top edge in place.
     private func resize() {
         let rows = min(entries.count, Self.maxRows)
         let height = Self.fieldHeight + (rows == 0 ? 0 : CGFloat(rows) * Self.rowHeight + Theme.Spacing.tight + Theme.Spacing.related + 1)
@@ -158,11 +235,28 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         panel.orderOut(nil)
     }
 
-    private func filter(_ query: String) {
-        let terms = query.lowercased().split(separator: " ")
-        entries = terms.isEmpty ? allEntries : allEntries.filter { entry in terms.allSatisfy { entry.searchText.contains($0) } }
-        // Channels with unread messages float to the top.
-        entries = entries.filter { store.isUnread($0.channelID) } + entries.filter { !store.isUnread($0.channelID) }
+    private func filter(_ rawQuery: String) {
+        var trimmed = rawQuery.trimmingCharacters(in: .whitespaces)
+        var kindFilter: FilterKind = .all
+        if trimmed.hasPrefix("@") {
+            kindFilter = .user
+            trimmed.removeFirst()
+        } else if trimmed.hasPrefix("#") {
+            kindFilter = .text
+            trimmed.removeFirst()
+        } else if trimmed.hasPrefix("!") {
+            kindFilter = .voice
+            trimmed.removeFirst()
+        } else if trimmed.hasPrefix("*") {
+            kindFilter = .server
+            trimmed.removeFirst()
+        }
+        let terms = trimmed.lowercased().split(separator: " ")
+        let pool = kindFilter == .all ? allEntries : allEntries.filter { $0.kind == kindFilter }
+        let matched = terms.isEmpty ? pool : pool.filter { entry in terms.allSatisfy { entry.searchText.contains($0) } }
+        let unread = matched.filter { $0.unreadChannelID.map { store.isUnread($0) } ?? false }
+        let rest = matched.filter { !($0.unreadChannelID.map { store.isUnread($0) } ?? false) }
+        entries = Array((unread + rest).prefix(60))
         table.reloadData()
         if !entries.isEmpty { table.selectRowIndexes([0], byExtendingSelection: false) }
         resize()
@@ -171,9 +265,9 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func pickSelected() {
         let row = table.selectedRow
         guard row >= 0, row < entries.count else { return }
-        let id = entries[row].channelID
+        let res = entries[row].result
         close()
-        onPick(id)
+        onPick(res)
     }
 
     // MARK: - Delegates
@@ -210,7 +304,8 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: SwitcherCell.identifier, owner: nil) as? SwitcherCell ?? SwitcherCell()
         let entry = entries[row]
-        cell.configure(title: entry.title, subtitle: entry.subtitle, symbol: entry.symbol, unread: store.isUnread(entry.channelID))
+        let isUnread = entry.unreadChannelID.map { store.isUnread($0) } ?? false
+        cell.configure(title: entry.title, subtitle: entry.subtitle, symbol: entry.symbol, unread: isUnread)
         return cell
     }
 }

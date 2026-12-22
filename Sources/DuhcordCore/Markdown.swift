@@ -19,17 +19,37 @@ public enum Markdown {
         public static let link = Style(rawValue: 1 << 9)
         /// The real destination shown after a masked link's text, e.g. "(example.com)".
         public static let linkHost = Style(rawValue: 1 << 10)
+        public static let heading1 = Style(rawValue: 1 << 11)
+        public static let heading2 = Style(rawValue: 1 << 12)
+        public static let heading3 = Style(rawValue: 1 << 13)
+        public static let subtext = Style(rawValue: 1 << 14)
+        public static let customEmoji = Style(rawValue: 1 << 15)
     }
 
     public struct Span: Equatable {
         public var text: String
         public var style: Style
         public var url: String?
+        public var emojiID: Snowflake?
+        public var emojiAnimated: Bool
+        public var mentionUserID: Snowflake?
+        public var mentionChannelID: Snowflake?
+        public var mentionRoleID: Snowflake?
+        public var codeLanguage: String?
 
-        public init(_ text: String, _ style: Style = [], url: String? = nil) {
+        public init(_ text: String, _ style: Style = [], url: String? = nil,
+                    emojiID: Snowflake? = nil, emojiAnimated: Bool = false,
+                    mentionUserID: Snowflake? = nil, mentionChannelID: Snowflake? = nil,
+                    mentionRoleID: Snowflake? = nil, codeLanguage: String? = nil) {
             self.text = text
             self.style = style
             self.url = url
+            self.emojiID = emojiID
+            self.emojiAnimated = emojiAnimated
+            self.mentionUserID = mentionUserID
+            self.mentionChannelID = mentionChannelID
+            self.mentionRoleID = mentionRoleID
+            self.codeLanguage = codeLanguage
         }
     }
 
@@ -74,17 +94,47 @@ public enum Markdown {
         return f
     }()
 
-    public static func parse(_ source: String, resolver: Resolver = Resolver()) -> [Span] {
-        var parser = Parser(chars: Array(source), resolver: resolver)
+    static func formatTimestamp(_ seconds: TimeInterval, style: Character?) -> String {
+        let date = Date(timeIntervalSince1970: seconds)
+        guard let style else { return timestampFormatter.string(from: date) }
+        switch style {
+        case "t":
+            return DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
+        case "T":
+            return DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .medium)
+        case "d":
+            return DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .none)
+        case "D":
+            return DateFormatter.localizedString(from: date, dateStyle: .long, timeStyle: .none)
+        case "F":
+            return DateFormatter.localizedString(from: date, dateStyle: .full, timeStyle: .short)
+        case "R":
+            let rel = RelativeDateTimeFormatter()
+            rel.unitsStyle = .full
+            return rel.localizedString(for: date, relativeTo: Date())
+        default:
+            return timestampFormatter.string(from: date)
+        }
+    }
+
+    public static func parse(_ source: String, resolver: Resolver = Resolver(), rich: Bool = false) -> [Span] {
+        var parser = Parser(chars: Array(source), resolver: resolver, rich: rich)
         parser.parseBlocks()
         return merge(parser.spans)
     }
 
-    /// Joins neighbouring spans with identical styling.
+    /// Joins neighbouring spans with identical styling and entity metadata.
     static func merge(_ spans: [Span]) -> [Span] {
         var out: [Span] = []
         for span in spans where !span.text.isEmpty {
-            if var last = out.last, last.style == span.style, last.url == span.url {
+            if var last = out.last,
+               last.style == span.style,
+               last.url == span.url,
+               last.emojiID == nil && span.emojiID == nil,
+               last.mentionUserID == nil && span.mentionUserID == nil,
+               last.mentionChannelID == nil && span.mentionChannelID == nil,
+               last.mentionRoleID == nil && span.mentionRoleID == nil,
+               last.codeLanguage == span.codeLanguage {
                 last.text += span.text
                 out[out.count - 1] = last
             } else {
@@ -97,14 +147,16 @@ public enum Markdown {
     private struct Parser {
         let chars: [Character]
         let resolver: Resolver
+        let rich: Bool
         var spans: [Span] = []
 
-        init(chars: [Character], resolver: Resolver) {
+        init(chars: [Character], resolver: Resolver, rich: Bool) {
             self.chars = chars
             self.resolver = resolver
+            self.rich = rich
         }
 
-        /// Splits out code blocks and quote lines, then parses inline markup in what's left.
+        /// Splits out code blocks, headings, subtext, lists, and quote lines, then parses inline markup in what's left.
         mutating func parseBlocks() {
             var i = 0
             var lineStart = true
@@ -120,18 +172,29 @@ public enum Markdown {
                 if matches("```", at: i), let close = find("```", from: i + 3, before: chars.count, absent: &fenceAbsent) {
                     flushInline(i, into: &self)
                     var bodyStart = i + 3
-                    // A language tag runs to the first newline; we drop it.
+                    var lang: String?
                     if let nl = chars[bodyStart..<close].firstIndex(of: "\n"),
                        chars[bodyStart..<nl].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" }) {
+                        let rawLang = String(chars[bodyStart..<nl])
+                        if rich && !rawLang.isEmpty { lang = rawLang }
                         bodyStart = nl + 1
                     }
                     var body = String(chars[bodyStart..<close])
                     if body.hasSuffix("\n") { body.removeLast() }
-                    spans.append(Span(body, .codeBlock))
+                    spans.append(Span(body, .codeBlock, codeLanguage: lang))
                     i = close + 3
                     textStart = i
                     lineStart = false
                     continue
+                }
+
+                if rich && lineStart && matches(">>> ", at: i) {
+                    flushInline(i, into: &self)
+                    parseInline(i + 4, chars.count, base: .quote)
+                    i = chars.count
+                    textStart = i
+                    lineStart = false
+                    break
                 }
 
                 if lineStart, matches("> ", at: i) {
@@ -143,6 +206,38 @@ public enum Markdown {
                     textStart = i
                     lineStart = true
                     continue
+                }
+
+                if rich && lineStart {
+                    let headingPrefix: (String, Style)?
+                    if matches("### ", at: i) { headingPrefix = ("### ", .heading3) }
+                    else if matches("## ", at: i) { headingPrefix = ("## ", .heading2) }
+                    else if matches("# ", at: i) { headingPrefix = ("# ", .heading1) }
+                    else if matches("-# ", at: i) { headingPrefix = ("-# ", .subtext) }
+                    else { headingPrefix = nil }
+
+                    if let (prefix, style) = headingPrefix {
+                        flushInline(i, into: &self)
+                        let end = chars[i...].firstIndex(of: "\n") ?? chars.count
+                        parseInline(i + prefix.count, end, base: style)
+                        if end < chars.count { spans.append(Span("\n")) }
+                        i = end + 1
+                        textStart = i
+                        lineStart = true
+                        continue
+                    }
+
+                    if matches("- ", at: i) || matches("* ", at: i) {
+                        flushInline(i, into: &self)
+                        let end = chars[i...].firstIndex(of: "\n") ?? chars.count
+                        spans.append(Span("• "))
+                        parseInline(i + 2, end, base: [])
+                        if end < chars.count { spans.append(Span("\n")) }
+                        i = end + 1
+                        textStart = i
+                        lineStart = true
+                        continue
+                    }
                 }
 
                 lineStart = chars[i] == "\n"
@@ -254,26 +349,36 @@ public enum Markdown {
             func digits(_ s: Substring) -> Bool { !s.isEmpty && s.allSatisfy(\.isNumber) }
 
             if inner.hasPrefix("@&"), digits(inner.dropFirst(2)) {
-                return Span("@" + (resolver.role(String(inner.dropFirst(2))) ?? "role"), base.union(.mention))
+                let id = String(inner.dropFirst(2))
+                return Span("@" + (resolver.role(id) ?? "role"), base.union(.mention),
+                            mentionRoleID: rich ? id : nil)
             }
             if inner.hasPrefix("@") {
-                let id = inner.dropFirst(inner.hasPrefix("@!") ? 2 : 1)
-                guard digits(id) else { return nil }
-                return Span("@" + (resolver.user(String(id)) ?? "unknown-user"), base.union(.mention))
+                let idSub = inner.dropFirst(inner.hasPrefix("@!") ? 2 : 1)
+                guard digits(idSub) else { return nil }
+                let id = String(idSub)
+                return Span("@" + (resolver.user(id) ?? "unknown-user"), base.union(.mention),
+                            mentionUserID: rich ? id : nil)
             }
             if inner.hasPrefix("#"), digits(inner.dropFirst()) {
                 let id = String(inner.dropFirst())
-                return Span("#" + (resolver.channel(id) ?? "unknown-channel"), base.union(.mention))
+                return Span("#" + (resolver.channel(id) ?? "unknown-channel"), base.union(.mention),
+                            mentionChannelID: rich ? id : nil)
             }
-            // Custom emoji: <:name:id> or <a:name:id>. Shown as text to avoid fetching images.
+            // Custom emoji: <:name:id> or <a:name:id>.
             let parts = inner.split(separator: ":", omittingEmptySubsequences: false)
             if parts.count == 3, parts[0].isEmpty || parts[0] == "a", !parts[1].isEmpty, digits(parts[2]) {
+                if rich {
+                    return Span(":\(parts[1]):", base.union(.customEmoji),
+                                emojiID: String(parts[2]), emojiAnimated: parts[0] == "a")
+                }
                 return Span(":\(parts[1]):", base)
             }
             // Timestamps: <t:1700000000> or <t:1700000000:R>.
             if parts.count >= 2, parts[0] == "t", let seconds = TimeInterval(parts[1]) {
                 guard seconds.isFinite, abs(seconds) < 1e11 else { return nil }
-                return Span(Markdown.timestampFormatter.string(from: Date(timeIntervalSince1970: seconds)), base.union(.code))
+                let styleChar = (rich && parts.count >= 3) ? parts[2].first : nil
+                return Span(Markdown.formatTimestamp(seconds, style: styleChar), base.union(.code))
             }
             // Links wrapped in <> to suppress embeds.
             if inner.hasPrefix("http://") || inner.hasPrefix("https://"), !inner.contains(" ") {

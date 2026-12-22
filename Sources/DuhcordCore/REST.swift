@@ -31,14 +31,169 @@ public actor RESTClient {
         self.session = session
     }
 
-    /// Up to `limit` messages, newest first, optionally older than `before` or newer than `after`.
+    /// Up to `limit` messages, newest first, optionally older than `before`, newer than `after`, or centered `around`.
     public func messages(in channelID: Snowflake, before: Snowflake? = nil, after: Snowflake? = nil,
-                         limit: Int = 50) async throws -> [Message] {
+                         around: Snowflake? = nil, limit: Int = 50) async throws -> [Message] {
         var query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
         if let before { query.append(URLQueryItem(name: "before", value: before)) }
         if let after { query.append(URLQueryItem(name: "after", value: after)) }
+        if let around { query.append(URLQueryItem(name: "around", value: around)) }
         let data = try await request("GET", "/channels/\(channelID)/messages", query: query)
         return try decoder.decode(LossyArray<Message>.self, from: data).elements
+    }
+
+    /// Marks a channel manually unread starting from `messageID`.
+    public func markUnread(channelID: Snowflake, messageID: Snowflake) async throws {
+        _ = try await request("POST", "/channels/\(channelID)/messages/\(messageID)/ack",
+                              body: ["manual": true, "mention_count": 1] as [String: Any])
+    }
+
+    /// Forwards `sourceMessageID` from `sourceChannelID` into `targetChannelID` (`message_reference.type = 1`).
+    public func forwardMessage(_ sourceMessageID: Snowflake, from sourceChannelID: Snowflake,
+                               to targetChannelID: Snowflake, nonce: String) async throws {
+        let body: [String: Any] = [
+            "content": "",
+            "nonce": nonce,
+            "tts": false,
+            "flags": 0,
+            "message_reference": [
+                "type": 1,
+                "message_id": sourceMessageID,
+                "channel_id": sourceChannelID,
+            ] as [String: Any],
+        ]
+        _ = try await request("POST", "/channels/\(targetChannelID)/messages", body: body)
+    }
+
+    // MARK: - Polls (`M-16`)
+
+    public func votePollAnswer(_ answerID: Int, on messageID: Snowflake, in channelID: Snowflake) async throws {
+        _ = try await request("PUT", "/channels/\(channelID)/polls/\(messageID)/answers/\(answerID)")
+    }
+
+    public func unvotePollAnswer(_ answerID: Int, on messageID: Snowflake, in channelID: Snowflake) async throws {
+        _ = try await request("DELETE", "/channels/\(channelID)/polls/\(messageID)/answers/\(answerID)")
+    }
+
+    // MARK: - Server & DM Search (`M-07`)
+
+    public func searchMessages(guildID: Snowflake?, channelID: Snowflake?, content: String?,
+                               authorID: Snowflake? = nil, inChannelID: Snowflake? = nil,
+                               has: String? = nil, pinned: Bool? = nil,
+                               offset: Int = 0) async throws -> MessageSearchResult {
+        var query: [URLQueryItem] = []
+        if let content, !content.isEmpty { query.append(URLQueryItem(name: "content", value: content)) }
+        if let authorID, !authorID.isEmpty { query.append(URLQueryItem(name: "author_id", value: authorID)) }
+        if let inChannelID, !inChannelID.isEmpty { query.append(URLQueryItem(name: "channel_id", value: inChannelID)) }
+        if let has, !has.isEmpty { query.append(URLQueryItem(name: "has", value: has)) }
+        if let pinned { query.append(URLQueryItem(name: "pinned", value: pinned ? "true" : "false")) }
+        if offset > 0 { query.append(URLQueryItem(name: "offset", value: String(offset))) }
+        let path: String
+        if let guildID {
+            path = "/guilds/\(guildID)/messages/search"
+        } else if let channelID {
+            path = "/channels/\(channelID)/messages/search"
+        } else {
+            throw RESTError.invalidResponse
+        }
+        let data = try await request("GET", path, query: query)
+        return try decoder.decode(MessageSearchResult.self, from: data)
+    }
+
+    // MARK: - Threads (`C-02`)
+
+    public func createThread(fromMessage messageID: Snowflake, in channelID: Snowflake, name: String,
+                             autoArchiveDuration: Int = 1440) async throws -> Channel {
+        let body: [String: Any] = ["name": name, "auto_archive_duration": autoArchiveDuration]
+        let data = try await request("POST", "/channels/\(channelID)/messages/\(messageID)/threads", body: body)
+        return try decoder.decode(Channel.self, from: data)
+    }
+
+    public func createThread(in channelID: Snowflake, name: String, isPrivate: Bool = false,
+                             autoArchiveDuration: Int = 1440) async throws -> Channel {
+        let body: [String: Any] = [
+            "name": name,
+            "type": isPrivate ? ChannelKind.privateThread.rawValue : ChannelKind.publicThread.rawValue,
+            "auto_archive_duration": autoArchiveDuration,
+        ]
+        let data = try await request("POST", "/channels/\(channelID)/threads", body: body)
+        return try decoder.decode(Channel.self, from: data)
+    }
+
+    public func joinThread(_ threadID: Snowflake) async throws {
+        _ = try await request("PUT", "/channels/\(threadID)/thread-members/@me")
+    }
+
+    public func leaveThread(_ threadID: Snowflake) async throws {
+        _ = try await request("DELETE", "/channels/\(threadID)/thread-members/@me")
+    }
+
+    public func archivedThreads(in channelID: Snowflake, isPrivate: Bool = false) async throws -> [Channel] {
+        struct Response: Decodable { let threads: [Channel] }
+        let segment = isPrivate ? "private" : "public"
+        let data = try await request("GET", "/channels/\(channelID)/threads/archived/\(segment)")
+        return (try? decoder.decode(Response.self, from: data).threads) ?? []
+    }
+
+    // MARK: - Server Create / Join Invites (`C-03`) & Mutes (`C-01`)
+
+    public func createGuild(name: String, iconDataURI: String? = nil) async throws -> Guild {
+        var body: [String: Any] = ["name": name]
+        if let iconDataURI { body["icon"] = iconDataURI }
+        let data = try await request("POST", "/guilds", body: body)
+        return try decoder.decode(Guild.self, from: data)
+    }
+
+    public func fetchInvite(code: String) async throws -> InvitePreview {
+        let encoded = Self.encodeEmojiPath(code)
+        let query = [
+            URLQueryItem(name: "with_counts", value: "true"),
+            URLQueryItem(name: "with_expiration", value: "true"),
+        ]
+        let data = try await request("GET", "/invites/\(encoded)", query: query)
+        return try decoder.decode(InvitePreview.self, from: data)
+    }
+
+    public func acceptInvite(code: String) async throws -> InvitePreview {
+        let encoded = Self.encodeEmojiPath(code)
+        let data = try await request("POST", "/invites/\(encoded)", body: [:] as [String: Any])
+        return try decoder.decode(InvitePreview.self, from: data)
+    }
+
+    /// Updates mute / notification overrides for a server (`guildID`) or specific channel override (`C-01`).
+    public func updateUserGuildSettings(guildID: Snowflake, muted: Bool? = nil, muteUntil: String?? = nil,
+                                        messageNotifications: Int? = nil, suppressEveryone: Bool? = nil,
+                                        suppressRoles: Bool? = nil, hideMutedChannels: Bool? = nil,
+                                        channelOverride: (id: Snowflake, muted: Bool?, muteUntil: String??,
+                                                          messageNotifications: Int?)? = nil) async throws -> UserGuildSettings {
+        var body: [String: Any] = [:]
+        if let muted { body["muted"] = muted }
+        if let muteUntil {
+            if let iso = muteUntil {
+                body["mute_config"] = ["end_time": iso, "selected_time_window": -1] as [String: Any]
+            } else {
+                body["mute_config"] = NSNull()
+            }
+        }
+        if let messageNotifications { body["message_notifications"] = messageNotifications }
+        if let suppressEveryone { body["suppress_everyone"] = suppressEveryone }
+        if let suppressRoles { body["suppress_roles"] = suppressRoles }
+        if let hideMutedChannels { body["hide_muted_channels"] = hideMutedChannels }
+        if let ch = channelOverride {
+            var ov: [String: Any] = [:]
+            if let m = ch.muted { ov["muted"] = m }
+            if let mu = ch.muteUntil {
+                if let iso = mu {
+                    ov["mute_config"] = ["end_time": iso, "selected_time_window": -1] as [String: Any]
+                } else {
+                    ov["mute_config"] = NSNull()
+                }
+            }
+            if let notif = ch.messageNotifications { ov["message_notifications"] = notif }
+            body["channel_overrides"] = [ch.id: ov]
+        }
+        let data = try await request("PATCH", "/users/@me/guilds/\(guildID)/settings", body: body)
+        return try decoder.decode(UserGuildSettings.self, from: data)
     }
 
     /// Pinned messages in `channelID` (up to 50).

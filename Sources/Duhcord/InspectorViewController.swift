@@ -9,12 +9,16 @@ final class InspectorViewController: NSViewController {
     enum Mode: String {
         case members
         case pins
+        case threads
+        case search
         case privateSecurity
 
         var title: String {
             switch self {
             case .members: return "Members"
             case .pins: return "Pinned Messages"
+            case .threads: return "Threads"
+            case .search: return "Search"
             case .privateSecurity: return "Private Security"
             }
         }
@@ -24,6 +28,8 @@ final class InspectorViewController: NSViewController {
     var onMessageUser: ((Snowflake) -> Void)?
     var onMentionUser: ((Snowflake) -> Void)?
     var onJumpToMessage: ((Snowflake) -> Void)?
+    var onOpenChannel: ((Snowflake) -> Void)?
+    var onJumpToSearchResult: ((_ channelID: Snowflake, _ messageID: Snowflake) -> Void)?
 
     private let session: DiscordSession
     private let privateV4: PrivateV4Controller
@@ -34,6 +40,8 @@ final class InspectorViewController: NSViewController {
     private let contentContainer = NSView()
     private let membersVC: MembersListViewController
     private let pinsVC: PinsViewController
+    private let threadsVC: ThreadsInspectorViewController
+    private let searchVC: SearchResultsViewController
     private var governanceVC: PrivateGovernanceViewController?
     private var activeChild: NSViewController?
 
@@ -47,6 +55,8 @@ final class InspectorViewController: NSViewController {
         self.uploadManager = uploadManager
         self.membersVC = MembersListViewController(session: session)
         self.pinsVC = PinsViewController(session: session)
+        self.threadsVC = ThreadsInspectorViewController(session: session)
+        self.searchVC = SearchResultsViewController(session: session)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -100,6 +110,18 @@ final class InspectorViewController: NSViewController {
             self.countLabel.stringValue = text
         }
 
+        threadsVC.onOpenThread = { [weak self] tid in self?.onOpenChannel?(tid) }
+        threadsVC.onCountChanged = { [weak self] text in
+            guard let self, self.mode == .threads else { return }
+            self.countLabel.stringValue = text
+        }
+
+        searchVC.onJumpToResult = { [weak self] cid, mid in self?.onJumpToSearchResult?(cid, mid) }
+        searchVC.onCountChanged = { [weak self] text in
+            guard let self, self.mode == .search else { return }
+            self.countLabel.stringValue = text
+        }
+
         view = root
         showMode(mode)
     }
@@ -109,6 +131,8 @@ final class InspectorViewController: NSViewController {
         membersVC.setActive(visible && mode == .members)
         if visible && mode == .pins {
             pinsVC.reloadIfNeeded()
+        } else if visible && mode == .threads {
+            threadsVC.reloadIfNeeded()
         } else if visible && mode == .privateSecurity {
             refreshGovernance()
         }
@@ -118,9 +142,16 @@ final class InspectorViewController: NSViewController {
         self.channelID = channelID
         membersVC.setChannel(channelID, active: isVisible && mode == .members)
         pinsVC.setChannel(channelID, loadImmediately: isVisible && mode == .pins)
+        threadsVC.setChannel(channelID, loadImmediately: isVisible && mode == .threads)
+        searchVC.setChannel(channelID)
         if mode == .privateSecurity {
             refreshGovernance()
         }
+    }
+
+    func runServerSearch(query: String) {
+        showMode(.search)
+        searchVC.runSearch(query: query)
     }
 
     func showMode(_ newMode: Mode) {
@@ -137,6 +168,13 @@ final class InspectorViewController: NSViewController {
             membersVC.setActive(false)
             embed(pinsVC)
             if isVisible { pinsVC.reloadIfNeeded() }
+        case .threads:
+            membersVC.setActive(false)
+            embed(threadsVC)
+            if isVisible { threadsVC.reloadIfNeeded() }
+        case .search:
+            membersVC.setActive(false)
+            embed(searchVC)
         case .privateSecurity:
             membersVC.setActive(false)
             refreshGovernance()
@@ -1079,6 +1117,513 @@ final class PinsViewController: NSViewController {
 @MainActor
 private final class InspectorFlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+// MARK: - Threads Inspector Panel (`C-02`)
+
+@MainActor
+final class ThreadsInspectorViewController: NSViewController {
+    var onOpenThread: ((Snowflake) -> Void)?
+    var onCountChanged: ((String) -> Void)?
+
+    private let session: DiscordSession
+    private var store: Store { session.store }
+    private let segmented = NSSegmentedControl(labels: ["Active", "Archived"], trackingMode: .selectOne, target: nil, action: nil)
+    private let newButton = NSButton(title: "New…", target: nil, action: nil)
+    private let scroll = VerticalScrollView()
+    private let stack = NSStackView()
+    private let emptyLabel = NSTextField(labelWithString: "No threads in this channel.")
+
+    private var channelID: Snowflake?
+    private var archivedThreads: [Channel] = []
+    private var archivedLoadedFor: Snowflake?
+    private var isLoadingArchived = false
+
+    init(session: DiscordSession) {
+        self.session = session
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        segmented.selectedSegment = 0
+        segmented.controlSize = .small
+        segmented.target = self
+        segmented.action = #selector(tabChanged)
+
+        newButton.bezelStyle = .rounded
+        newButton.controlSize = .small
+        newButton.target = self
+        newButton.action = #selector(createThreadClicked)
+
+        let topBar = NSStackView(views: [segmented, NSView(), newButton])
+        topBar.orientation = .horizontal
+        topBar.alignment = .centerY
+        topBar.spacing = 6
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 16, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let doc = InspectorFlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(stack)
+        scroll.documentView = doc
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+
+        emptyLabel.font = Theme.smallFont
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.isHidden = true
+
+        let root = NSView()
+        [topBar, scroll, emptyLabel].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview($0)
+        }
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+
+            scroll.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            stack.topAnchor.constraint(equalTo: doc.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+            doc.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            emptyLabel.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -24),
+        ])
+        view = root
+    }
+
+    func setChannel(_ channelID: Snowflake?, loadImmediately: Bool) {
+        if self.channelID != channelID {
+            self.channelID = channelID
+            self.archivedLoadedFor = nil
+            self.archivedThreads = []
+        }
+        if loadImmediately { reloadIfNeeded() }
+    }
+
+    func reloadIfNeeded() {
+        let ch = channelID.flatMap { store.channel($0) }
+        newButton.isEnabled = ch?.guildId != nil && !(ch?.isThread ?? true)
+        if segmented.selectedSegment == 1 {
+            loadArchivedIfNeeded()
+        } else {
+            render()
+        }
+    }
+
+    @objc private func tabChanged() {
+        reloadIfNeeded()
+    }
+
+    private func loadArchivedIfNeeded() {
+        guard let cid = channelID, let ch = store.channel(cid), !ch.isPrivate else {
+            archivedThreads = []
+            render()
+            return
+        }
+        let parentID = ch.isThread ? (ch.parentId ?? ch.id) : ch.id
+        guard archivedLoadedFor != parentID, !isLoadingArchived else {
+            render()
+            return
+        }
+        isLoadingArchived = true
+        emptyLabel.stringValue = "Loading archived threads…"
+        emptyLabel.isHidden = false
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let list = try await self.session.rest.archivedThreads(in: parentID, isPrivate: false)
+                self.archivedThreads = list
+                self.archivedLoadedFor = parentID
+                self.isLoadingArchived = false
+                self.render()
+            } catch {
+                self.isLoadingArchived = false
+                self.emptyLabel.stringValue = error.localizedDescription
+                self.emptyLabel.isHidden = false
+            }
+        }
+    }
+
+    private func render() {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard let cid = channelID, let ch = store.channel(cid), let gid = ch.guildId else {
+            onCountChanged?("")
+            emptyLabel.stringValue = "Threads are available in server channels."
+            emptyLabel.isHidden = false
+            return
+        }
+        let parentID = ch.isThread ? ch.parentId : ch.id
+        let list: [Channel]
+        if segmented.selectedSegment == 0 {
+            let all = store.activeThreads(in: gid)
+            let scoped = parentID.map { pid in all.filter { $0.parentId == pid } } ?? []
+            list = scoped.isEmpty ? all : scoped
+        } else {
+            list = archivedThreads
+        }
+        onCountChanged?(list.isEmpty ? "" : "\(list.count)")
+        emptyLabel.stringValue = segmented.selectedSegment == 0 ? "No active threads." : "No archived threads."
+        emptyLabel.isHidden = !list.isEmpty
+
+        for thread in list {
+            let card = SettingsSectionCard()
+            let name = NSTextField(labelWithString: "🧵 \(thread.displayName)")
+            name.font = Theme.smallFont.withWeight(.semibold)
+            name.lineBreakMode = .byTruncatingTail
+
+            let parentName = thread.parentId.flatMap { store.channel($0)?.displayName }
+            let countPart = thread.messageCount.map { "\($0) msg\($0 == 1 ? "" : "s")" }
+            let metaText = [parentName.map { "#\($0)" }, countPart].compactMap { $0 }.joined(separator: " · ")
+            let meta = NSTextField(labelWithString: metaText.isEmpty ? "Thread" : metaText)
+            meta.font = Theme.captionFont
+            meta.textColor = .secondaryLabelColor
+
+            let openBtn = ClosureActionButton(title: "Open") { [weak self] in
+                self?.onOpenThread?(thread.id)
+            }
+            openBtn.bezelStyle = .rounded
+            openBtn.controlSize = .mini
+
+            let joinBtn = ClosureActionButton(title: "Join") { [weak self] in
+                Task { @MainActor in
+                    try? await self?.session.rest.joinThread(thread.id)
+                    self?.onOpenThread?(thread.id)
+                }
+            }
+            joinBtn.bezelStyle = .rounded
+            joinBtn.controlSize = .mini
+
+            let leaveBtn = ClosureActionButton(title: "Leave") { [weak self] in
+                Task { @MainActor in
+                    try? await self?.session.rest.leaveThread(thread.id)
+                }
+            }
+            leaveBtn.bezelStyle = .rounded
+            leaveBtn.controlSize = .mini
+
+            let actions = NSStackView(views: [openBtn, joinBtn, leaveBtn, NSView()])
+            actions.orientation = .horizontal
+            actions.spacing = 6
+
+            let inner = NSStackView(views: [name, meta, actions])
+            inner.orientation = .vertical
+            inner.alignment = .leading
+            inner.spacing = 4
+            card.setRows([inner])
+            stack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+        }
+    }
+
+    @objc private func createThreadClicked() {
+        guard let cid = channelID, let window = view.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Create Thread"
+        alert.informativeText = "Start a new public thread in this channel."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "Thread name"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let created = try? await self.session.rest.createThread(in: cid, name: name) {
+                    self.onOpenThread?(created.id)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Server / DM Full Message Search Panel (`M-07`)
+
+@MainActor
+final class SearchResultsViewController: NSViewController, NSSearchFieldDelegate {
+    var onJumpToResult: ((_ channelID: Snowflake, _ messageID: Snowflake) -> Void)?
+    var onCountChanged: ((String) -> Void)?
+
+    private let session: DiscordSession
+    private var store: Store { session.store }
+    private let queryField = NSSearchField()
+    private let hasPopup = NSPopUpButton()
+    private let scopePopup = NSPopUpButton()
+    private let pinnedCheck = NSButton(checkboxWithTitle: "Pinned", target: nil, action: nil)
+    private let scroll = VerticalScrollView()
+    private let stack = NSStackView()
+    private let statusLabel = NSTextField(wrappingLabelWithString: "Press Return to search server history.")
+    private let prevBtn = NSButton(title: "‹ Prev", target: nil, action: nil)
+    private let nextBtn = NSButton(title: "Next ›", target: nil, action: nil)
+    private let pageLabel = NSTextField(labelWithString: "")
+
+    private var channelID: Snowflake?
+    private var offset = 0
+    private var totalResults = 0
+    private var results: [Message] = []
+    private var searchTask: Task<Void, Never>?
+
+    init(session: DiscordSession) {
+        self.session = session
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        queryField.controlSize = .small
+        queryField.placeholderString = "Search messages… (Return)"
+        queryField.delegate = self
+        queryField.target = self
+        queryField.action = #selector(submitSearch)
+
+        hasPopup.controlSize = .small
+        hasPopup.addItems(withTitles: ["Any type", "Has image", "Has file", "Has link", "Has embed", "Has video"])
+        hasPopup.target = self
+        hasPopup.action = #selector(submitSearch)
+
+        scopePopup.controlSize = .small
+        scopePopup.addItems(withTitles: ["Entire Server", "This Channel"])
+        scopePopup.target = self
+        scopePopup.action = #selector(submitSearch)
+
+        pinnedCheck.controlSize = .small
+        pinnedCheck.target = self
+        pinnedCheck.action = #selector(submitSearch)
+
+        let filterRow = NSStackView(views: [scopePopup, hasPopup, pinnedCheck])
+        filterRow.orientation = .horizontal
+        filterRow.alignment = .centerY
+        filterRow.spacing = 4
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 14, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let doc = InspectorFlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(stack)
+        scroll.documentView = doc
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+
+        statusLabel.font = Theme.smallFont
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
+
+        prevBtn.bezelStyle = .rounded
+        prevBtn.controlSize = .mini
+        prevBtn.target = self
+        prevBtn.action = #selector(prevPage)
+        prevBtn.isEnabled = false
+        nextBtn.bezelStyle = .rounded
+        nextBtn.controlSize = .mini
+        nextBtn.target = self
+        nextBtn.action = #selector(nextPage)
+        nextBtn.isEnabled = false
+        pageLabel.font = Theme.captionFont
+        pageLabel.textColor = .secondaryLabelColor
+
+        let pager = NSStackView(views: [prevBtn, NSView(), pageLabel, NSView(), nextBtn])
+        pager.orientation = .horizontal
+        pager.alignment = .centerY
+
+        let root = NSView()
+        [queryField, filterRow, scroll, statusLabel, pager].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview($0)
+        }
+        NSLayoutConstraint.activate([
+            queryField.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            queryField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            queryField.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+
+            filterRow.topAnchor.constraint(equalTo: queryField.bottomAnchor, constant: 6),
+            filterRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            filterRow.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -10),
+
+            scroll.topAnchor.constraint(equalTo: filterRow.bottomAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: pager.topAnchor, constant: -6),
+
+            stack.topAnchor.constraint(equalTo: doc.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+            doc.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+
+            statusLabel.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            statusLabel.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            statusLabel.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -24),
+
+            pager.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            pager.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            pager.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
+        ])
+        view = root
+    }
+
+    func setChannel(_ channelID: Snowflake?) {
+        self.channelID = channelID
+        let isGuild = channelID.flatMap { store.channel($0)?.guildId } != nil
+        scopePopup.isEnabled = isGuild
+        if !isGuild { scopePopup.selectItem(at: 1) }
+    }
+
+    func runSearch(query: String) {
+        queryField.stringValue = query
+        offset = 0
+        executeSearch()
+    }
+
+    @objc private func submitSearch() {
+        offset = 0
+        executeSearch()
+    }
+
+    @objc private func prevPage() {
+        offset = max(0, offset - 25)
+        executeSearch()
+    }
+
+    @objc private func nextPage() {
+        if offset + 25 < totalResults {
+            offset += 25
+            executeSearch()
+        }
+    }
+
+    private func executeSearch() {
+        searchTask?.cancel()
+        guard let cid = channelID, let ch = store.channel(cid) else {
+            statusLabel.stringValue = "Select a channel or server to search."
+            statusLabel.isHidden = false
+            return
+        }
+        let rawQuery = queryField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValues: [String?] = [nil, "image", "file", "link", "embed", "video"]
+        let hasVal = hasPopup.indexOfSelectedItem < hasValues.count ? hasValues[hasPopup.indexOfSelectedItem] : nil
+        let pinnedVal: Bool? = pinnedCheck.state == .on ? true : nil
+        guard !rawQuery.isEmpty || hasVal != nil || pinnedVal != nil else {
+            results = []
+            render()
+            return
+        }
+
+        let guildID = ch.guildId
+        let inChannelFilter: Snowflake? = (guildID != nil && scopePopup.indexOfSelectedItem == 1) ? cid : nil
+        let targetChannelForDM: Snowflake? = guildID == nil ? cid : nil
+
+        statusLabel.stringValue = "Searching Discord…"
+        statusLabel.isHidden = false
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        searchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await self.session.rest.searchMessages(
+                    guildID: guildID,
+                    channelID: targetChannelForDM,
+                    content: rawQuery.isEmpty ? nil : rawQuery,
+                    inChannelID: inChannelFilter,
+                    has: hasVal,
+                    pinned: pinnedVal,
+                    offset: self.offset
+                )
+                guard !Task.isCancelled else { return }
+                self.totalResults = res.totalResults
+                self.results = res.messages.compactMap(\.first)
+                self.render()
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.statusLabel.stringValue = error.localizedDescription
+                self.statusLabel.isHidden = false
+                self.onCountChanged?("")
+            }
+        }
+    }
+
+    private func render() {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        onCountChanged?(totalResults > 0 ? "\(totalResults)" : "")
+        statusLabel.stringValue = results.isEmpty ? "No matching messages." : ""
+        statusLabel.isHidden = !results.isEmpty
+        prevBtn.isEnabled = offset > 0
+        nextBtn.isEnabled = offset + 25 < totalResults
+        let page = (offset / 25) + 1
+        let pages = max(1, (totalResults + 24) / 25)
+        pageLabel.stringValue = totalResults > 0 ? "Page \(page) of \(pages)" : ""
+
+        for msg in results {
+            let card = SettingsSectionCard()
+            let chName = store.channel(msg.channelId).map { $0.isPrivate ? "@\($0.displayName)" : "#\($0.displayName)" } ?? ""
+            let gid = store.channel(msg.channelId)?.guildId
+            let authorName = gid.flatMap { store.memberName(msg.author.id, in: $0) } ?? msg.author.displayName
+            let timeStr = msg.date.map { Theme.timeFormatter.string(from: $0) } ?? ""
+
+            let head = NSTextField(labelWithString: "\(authorName) · \(chName)")
+            head.font = Theme.smallFont.withWeight(.semibold)
+            head.lineBreakMode = .byTruncatingTail
+
+            let sub = NSTextField(labelWithString: timeStr)
+            sub.font = Theme.captionFont
+            sub.textColor = .secondaryLabelColor
+
+            let snippet: String
+            if PrivateV4Controller.isV4Carrier(msg.content) || PrivateMessaging.kind(of: msg.content) != .plain {
+                snippet = "🔒 Encrypted message"
+            } else if !msg.content.isEmpty {
+                snippet = Markdown.plainText(msg.content, resolver: store.resolver(for: msg))
+            } else if !msg.attachments.isEmpty {
+                snippet = "[\(msg.attachments.count) attachment\(msg.attachments.count == 1 ? "" : "s")]"
+            } else {
+                snippet = "(embed)"
+            }
+            let body = NSTextField(wrappingLabelWithString: snippet)
+            body.font = Theme.smallFont
+            body.maximumNumberOfLines = 4
+            body.lineBreakMode = .byTruncatingTail
+
+            let jump = ClosureActionButton(title: "Jump") { [weak self] in
+                self?.onJumpToResult?(msg.channelId, msg.id)
+            }
+            jump.bezelStyle = .rounded
+            jump.controlSize = .mini
+
+            let inner = NSStackView(views: [head, sub, body, jump])
+            inner.orientation = .vertical
+            inner.alignment = .leading
+            inner.spacing = 4
+            card.setRows([inner])
+            stack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+        }
+    }
 }
 
 private extension String {

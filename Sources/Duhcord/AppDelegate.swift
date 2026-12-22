@@ -515,6 +515,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         main.addItem(submenu: appMenu, title: "Duhcord")
 
         let file = NSMenu(title: "File")
+        let addServer = file.addItem(withTitle: "Add or Join Server…", action: #selector(MainWindowController.showCreateOrJoinServer(_:)),
+                                     keyEquivalent: "n")
+        addServer.keyEquivalentModifierMask = [.command, .shift]
         let attach = file.addItem(withTitle: "Attach Files…", action: #selector(MessagesViewController.attachFiles(_:)),
                                   keyEquivalent: "a")
         attach.keyEquivalentModifierMask = [.command, .shift]
@@ -545,6 +548,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         sidebar.keyEquivalentModifierMask = [.control, .command]
         let membersItem = view.addItem(withTitle: "Toggle Members List", action: #selector(MainWindowController.toggleMembersInspector(_:)), keyEquivalent: "m")
         membersItem.keyEquivalentModifierMask = [.option, .command]
+        let threadsItem = view.addItem(withTitle: "Threads", action: #selector(MainWindowController.toggleThreadsInspector(_:)), keyEquivalent: "t")
+        threadsItem.keyEquivalentModifierMask = [.shift, .command]
         let pinsItem = view.addItem(withTitle: "Pinned Messages", action: #selector(MainWindowController.togglePinsInspector(_:)), keyEquivalent: "p")
         pinsItem.keyEquivalentModifierMask = [.shift, .command]
         let privateItem = view.addItem(withTitle: "Private Messages", action: #selector(MainWindowController.togglePrivateMessages(_:)), keyEquivalent: "p")

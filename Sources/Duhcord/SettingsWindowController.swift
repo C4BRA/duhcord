@@ -29,6 +29,7 @@ final class SettingsWindowController: NSWindowController {
     private let limitData = NSButton(checkboxWithTitle: "Limit what Discord collects", target: nil, action: nil)
     private let animateGIFs = NSPopUpButton()
     private let compressVideos = NSButton(checkboxWithTitle: "Compress to fit my upload limit", target: nil, action: nil)
+    private let savedMediaSummary = NSTextField(labelWithString: "")
     private let checkForUpdates = NSButton(checkboxWithTitle: "Check for updates automatically", target: nil, action: nil)
     private let tabs = SettingsTabViewController()
     private static let lastPaneKey = "Settings.lastPane"
@@ -42,6 +43,8 @@ final class SettingsWindowController: NSWindowController {
         window.center()
         NotificationCenter.default.addObserver(self, selector: #selector(devicesChanged),
                                                name: PrivateChatController.devicesDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(savedMediaChanged),
+                                               name: SavedMediaVault.didChange, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -73,6 +76,7 @@ final class SettingsWindowController: NSWindowController {
         add.toolTip = add.isEnabled ? nil : "Duhcord keeps up to \(AccountStore.maxAccounts) accounts"
         accountList.addArrangedSubview(add)
         syncFromSettings()
+        refreshSavedMediaSummary()
         fitWindow()
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
@@ -90,6 +94,33 @@ final class SettingsWindowController: NSWindowController {
         guard window?.isVisible == true else { return }
         rebuildDevices()
         fitWindow()
+    }
+
+    @objc private func savedMediaChanged() {
+        refreshSavedMediaSummary()
+    }
+
+    private func refreshSavedMediaSummary() {
+        let vault = SavedMediaVault.shared
+        let count = vault.items.count
+        let size = ByteCountFormatter.string(fromByteCount: vault.totalByteSize, countStyle: .file)
+        savedMediaSummary.stringValue = "\(count) item\(count == 1 ? "" : "s") · \(size)"
+    }
+
+    private func confirmClearSavedMedia() {
+        let count = SavedMediaVault.shared.items.count
+        guard count > 0, let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Clear Saved Media Library?"
+        alert.informativeText = "This removes all \(count) saved GIF\(count == 1 ? "" : "s") and image\(count == 1 ? "" : "s") from your Mac."
+        alert.addButton(withTitle: "Clear Library").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn {
+                SavedMediaVault.shared.clearAll()
+            }
+        }
     }
 
     // MARK: - Private messaging Macs
@@ -250,6 +281,19 @@ final class SettingsWindowController: NSWindowController {
         deviceList.alignment = .leading
         deviceList.spacing = Theme.Spacing.tight
 
+        savedMediaSummary.font = Theme.smallFont
+        savedMediaSummary.textColor = .secondaryLabelColor
+        let savedMediaControls = stack([
+            savedMediaSummary,
+            button("Open Folder") {
+                NSWorkspace.shared.open(SavedMediaVault.shared.directoryURL)
+            },
+            button("Clear…") { [weak self] in
+                self?.confirmClearSavedMedia()
+            },
+        ])
+        savedMediaControls.alignment = .centerY
+
         let general = grid([
             [label("Notifications:"), notifications],
             [NSGridCell.emptyContentView, sound],
@@ -260,6 +304,7 @@ final class SettingsWindowController: NSWindowController {
             [label("Images:"), mediaPreviews],
             [label("Animate GIFs:"), animateGIFs],
             [label("Videos:"), compressVideos],
+            [label("Saved Media:"), savedMediaControls],
         ])
         general.row(at: 3).topPadding = Theme.Spacing.group
 

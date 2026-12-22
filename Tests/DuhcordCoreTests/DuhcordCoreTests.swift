@@ -1762,3 +1762,134 @@ final class Wave1ParityTests: XCTestCase {
         XCTAssertEqual(store.messages(in: "101")?.first?.reactions.count, 0)
     }
 }
+
+final class Wave2ParityTests: XCTestCase {
+    func testRichMarkdownHeadingsSubtextEmojiMentionsAndLegacyCompat() {
+        let resolver = Markdown.Resolver(
+            user: { $0 == "42" ? "Alice" : nil },
+            channel: { $0 == "99" ? "general" : nil },
+            role: { _ in nil }
+        )
+        // Legacy mode (rich: false) preserves exact historical behavior.
+        let legacy = Markdown.parse("# Heading", resolver: resolver)
+        XCTAssertEqual(legacy.map(\.text).joined(), "# Heading")
+        XCTAssertFalse(legacy.contains { $0.style.contains(.heading1) })
+
+        // Rich mode parses headings, subtext, custom emoji metadata, timestamps, and clickable mention IDs.
+        let rich = Markdown.parse("# Title\n-# foot\nHi <@42> in <#99> <:wave:777> <t:1700000000:f>", resolver: resolver, rich: true)
+        XCTAssertTrue(rich.contains { $0.style.contains(.heading1) && $0.text.contains("Title") })
+        XCTAssertTrue(rich.contains { $0.style.contains(.subtext) && $0.text.contains("foot") })
+        XCTAssertTrue(rich.contains { $0.mentionUserID == "42" && $0.text == "@Alice" })
+        XCTAssertTrue(rich.contains { $0.mentionChannelID == "99" && $0.text == "#general" })
+        XCTAssertTrue(rich.contains { $0.style.contains(.customEmoji) && $0.emojiID == "777" })
+        XCTAssertFalse(rich.map(\.text).joined().contains("<t:1700000000:f>"))
+    }
+
+    func testPollDecodingAndLiveVoteUpdates() throws {
+        let msgJSON = """
+        {
+          "id": "900",
+          "channel_id": "101",
+          "author": {"id": "2", "username": "bob"},
+          "content": "",
+          "timestamp": "2024-01-01T12:00:00Z",
+          "poll": {
+            "question": {"text": "Best OS?"},
+            "answers": [
+              {"answer_id": 1, "poll_media": {"text": "macOS"}},
+              {"answer_id": 2, "poll_media": {"text": "Linux"}}
+            ],
+            "allow_multiselect": false,
+            "results": {
+              "is_finalized": false,
+              "answer_counts": [{"id": 1, "count": 1, "me_voted": false}]
+            }
+          }
+        }
+        """
+        let decoder = makeDiscordDecoder()
+        let store = Store()
+        let ready = """
+        {"user": {"id": "1", "username": "me"}, "session_id": "s", "private_channels": [], "read_state": [], "guilds": []}
+        """
+        store.apply(.ready(try decoder.decode(ReadyEvent.self, from: Data(ready.utf8))))
+        let msg = try decoder.decode(Message.self, from: Data(msgJSON.utf8))
+        XCTAssertEqual(msg.poll?.question.text, "Best OS?")
+        XCTAssertEqual(msg.poll?.answers.count, 2)
+        store.addHistory([msg], for: "101", requestedLimit: 50)
+
+        let voteJSON = """
+        {"user_id": "1", "channel_id": "101", "message_id": "900", "answer_id": 1}
+        """
+        let voteEvt = try decoder.decode(PollVoteEvent.self, from: Data(voteJSON.utf8))
+        store.apply(.messagePollVoteAdd(voteEvt))
+        let afterAdd = store.messages(in: "101")?.first?.poll?.results?.answerCounts.first { $0.id == 1 }
+        XCTAssertEqual(afterAdd?.count, 2)
+        XCTAssertEqual(afterAdd?.meVoted, true)
+
+        store.apply(.messagePollVoteRemove(voteEvt))
+        let afterRemove = store.messages(in: "101")?.first?.poll?.results?.answerCounts.first { $0.id == 1 }
+        XCTAssertEqual(afterRemove?.count, 1)
+        XCTAssertEqual(afterRemove?.meVoted, false)
+    }
+
+    func testForwardedSnapshotSearchInviteAndMutes() throws {
+        let decoder = makeDiscordDecoder()
+        let fwdJSON = """
+        {
+          "id": "901",
+          "channel_id": "101",
+          "author": {"id": "2", "username": "bob"},
+          "content": "",
+          "timestamp": "2024-01-01T12:00:00Z",
+          "message_reference": {"type": 1, "message_id": "800", "channel_id": "100"},
+          "message_snapshots": [{"message": {"content": "Forwarded hello!"}}]
+        }
+        """
+        let fwd = try decoder.decode(Message.self, from: Data(fwdJSON.utf8))
+        XCTAssertTrue(fwd.isForwarded)
+        XCTAssertEqual(fwd.messageSnapshots?.first?.message.content, "Forwarded hello!")
+
+        let inviteJSON = """
+        {"code": "duhcord", "approximate_member_count": 42, "approximate_presence_count": 10, "guild": {"id": "100", "name": "Duhcord HQ"}}
+        """
+        let invite = try decoder.decode(InvitePreview.self, from: Data(inviteJSON.utf8))
+        XCTAssertEqual(invite.code, "duhcord")
+        XCTAssertEqual(invite.guild?.name, "Duhcord HQ")
+
+        let searchJSON = """
+        {"total_results": 1, "messages": [[{"id": "901", "channel_id": "101", "author": {"id": "2", "username": "bob"}, "content": "hello", "timestamp": "2024-01-01T12:00:00Z"}]]}
+        """
+        let search = try decoder.decode(MessageSearchResult.self, from: Data(searchJSON.utf8))
+        XCTAssertEqual(search.totalResults, 1)
+        XCTAssertEqual(search.messages.first?.first?.id, "901")
+
+        let readyJSON = """
+        {
+          "user": {"id": "1", "username": "me"},
+          "session_id": "s",
+          "private_channels": [],
+          "read_state": [{"id": "101", "last_message_id": "10", "mention_count": 0}],
+          "user_guild_settings": [
+            {"guild_id": "100", "muted": false, "message_notifications": 1, "channel_overrides": [
+              {"channel_id": "101", "muted": true, "message_notifications": 2}
+            ]}
+          ],
+          "guilds": [{
+            "id": "100",
+            "name": "Server",
+            "emojis": [{"id": "555", "name": "party", "animated": false}],
+            "roles": [{"id": "100", "name": "@everyone", "permissions": "1024", "position": 0, "color": 0}],
+            "channels": [{"id": "101", "type": 0, "name": "general", "last_message_id": "20"}],
+            "members": []
+          }]
+        }
+        """
+        let store = Store()
+        store.apply(.ready(try decoder.decode(ReadyEvent.self, from: Data(readyJSON.utf8))))
+        XCTAssertFalse(store.isGuildMuted("100"))
+        XCTAssertTrue(store.isChannelMuted("101"))
+        XCTAssertFalse(store.isUnread("101"))
+        XCTAssertEqual(store.customEmojis(preferring: "100").first?.emojis.first?.name, "party")
+    }
+}

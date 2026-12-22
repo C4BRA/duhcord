@@ -124,13 +124,22 @@ public struct Channel: Decodable, Hashable, Sendable {
     public let userLimit: Int?
     public let defaultAutoArchiveDuration: Int?
     public let icon: String?
+    public let messageCount: Int?
+    public let threadMetadata: ThreadMetadata?
+
+    public struct ThreadMetadata: Decodable, Hashable, Sendable {
+        public let archived: Bool?
+        public let locked: Bool?
+        public let autoArchiveDuration: Int?
+        public let archiveTimestamp: String?
+    }
 
     public init(id: Snowflake, type: Int, guildId: Snowflake? = nil, name: String? = nil, position: Int? = nil,
                 parentId: Snowflake? = nil, lastMessageId: Snowflake? = nil, recipients: [User]? = nil,
                 permissionOverwrites: [PermissionOverwrite]? = nil, topic: String? = nil,
                 ownerId: Snowflake? = nil, rateLimitPerUser: Int? = nil, nsfw: Bool? = nil,
                 bitrate: Int? = nil, userLimit: Int? = nil, defaultAutoArchiveDuration: Int? = nil,
-                icon: String? = nil) {
+                icon: String? = nil, messageCount: Int? = nil, threadMetadata: ThreadMetadata? = nil) {
         self.id = id
         self.type = type
         self.guildId = guildId
@@ -148,6 +157,8 @@ public struct Channel: Decodable, Hashable, Sendable {
         self.userLimit = userLimit
         self.defaultAutoArchiveDuration = defaultAutoArchiveDuration
         self.icon = icon
+        self.messageCount = messageCount
+        self.threadMetadata = threadMetadata
     }
 
     public var kind: ChannelKind? { ChannelKind(rawValue: type) }
@@ -252,6 +263,31 @@ public struct Member: Decodable, Hashable, Sendable {
     public var resolvedUserId: Snowflake? { user?.id ?? userId }
 }
 
+public struct GuildEmoji: Decodable, Hashable, Sendable {
+    public let id: Snowflake
+    public let name: String
+    public let animated: Bool?
+    public let available: Bool?
+    public let requireColons: Bool?
+
+    public init(id: Snowflake, name: String, animated: Bool? = nil, available: Bool? = true, requireColons: Bool? = true) {
+        self.id = id
+        self.name = name
+        self.animated = animated
+        self.available = available
+        self.requireColons = requireColons
+    }
+
+    /// Markup string inserted into chat messages (`<:name:id>` or `<a:name:id>`).
+    public var markup: String {
+        animated == true ? "<a:\(name):\(id)>" : "<:\(name):\(id)>"
+    }
+
+    public var asReactionEmoji: ReactionEmoji {
+        ReactionEmoji(id: id, name: name, animated: animated)
+    }
+}
+
 public struct Guild: Decodable, Hashable, Sendable {
     public let id: Snowflake
     public var name: String
@@ -269,6 +305,7 @@ public struct Guild: Decodable, Hashable, Sendable {
     public var premiumSubscriptionCount: Int?
     public var vanityUrlCode: String?
     public var roles: [Role]
+    public var emojis: [GuildEmoji]
     public var channels: [Channel]
     public var threads: [Channel]
     public let members: [Member]
@@ -282,7 +319,7 @@ public struct Guild: Decodable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, icon, banner, description, ownerId, verificationLevel, defaultMessageNotifications,
              explicitContentFilter, afkChannelId, afkTimeout, systemChannelId, premiumTier,
-             premiumSubscriptionCount, vanityUrlCode, roles, channels, threads, members, unavailable,
+             premiumSubscriptionCount, vanityUrlCode, roles, emojis, channels, threads, members, unavailable,
              properties, voiceStates, presences
     }
 
@@ -296,8 +333,8 @@ public struct Guild: Decodable, Hashable, Sendable {
                 ownerId: Snowflake? = nil, verificationLevel: Int? = nil, defaultMessageNotifications: Int? = nil,
                 explicitContentFilter: Int? = nil, afkChannelId: Snowflake? = nil, afkTimeout: Int? = nil,
                 systemChannelId: Snowflake? = nil, premiumTier: Int? = nil, premiumSubscriptionCount: Int? = nil,
-                vanityUrlCode: String? = nil, roles: [Role] = [], channels: [Channel] = [], threads: [Channel] = [],
-                members: [Member] = [], unavailable: Bool = false, voiceStates: [VoiceState] = [],
+                vanityUrlCode: String? = nil, roles: [Role] = [], emojis: [GuildEmoji] = [], channels: [Channel] = [],
+                threads: [Channel] = [], members: [Member] = [], unavailable: Bool = false, voiceStates: [VoiceState] = [],
                 presences: [Presence] = []) {
         self.id = id
         self.name = name
@@ -315,6 +352,7 @@ public struct Guild: Decodable, Hashable, Sendable {
         self.premiumSubscriptionCount = premiumSubscriptionCount
         self.vanityUrlCode = vanityUrlCode
         self.roles = roles
+        self.emojis = emojis
         self.channels = channels
         self.threads = threads
         self.members = members
@@ -343,6 +381,7 @@ public struct Guild: Decodable, Hashable, Sendable {
         premiumSubscriptionCount = (try? props?.decodeIfPresent(Int.self, forKey: .premiumSubscriptionCount)) ?? (try? c.decodeIfPresent(Int.self, forKey: .premiumSubscriptionCount))
         vanityUrlCode = (try? props?.decodeIfPresent(String.self, forKey: .vanityUrlCode)) ?? (try? c.decodeIfPresent(String.self, forKey: .vanityUrlCode))
         roles = try c.decodeIfPresent([Role].self, forKey: .roles) ?? []
+        emojis = (try? c.decodeIfPresent(LossyArray<GuildEmoji>.self, forKey: .emojis))?.elements ?? []
         members = try c.decodeIfPresent([Member].self, forKey: .members) ?? []
         unavailable = try c.decodeIfPresent(Bool.self, forKey: .unavailable) ?? false
         let decodedChannels = (try? c.decodeIfPresent(LossyArray<Channel>.self, forKey: .channels))?.elements ?? []
@@ -420,9 +459,13 @@ public struct Attachment: Decodable, Hashable, Sendable {
     public let contentType: String?
     public let width: Int?
     public let height: Int?
+    public let description: String?
+    public let durationSecs: Double?
+    public let waveform: String?
 
     public init(id: Snowflake, filename: String, url: String, proxyUrl: String? = nil, size: Int? = nil,
-                contentType: String? = nil, width: Int? = nil, height: Int? = nil) {
+                contentType: String? = nil, width: Int? = nil, height: Int? = nil,
+                description: String? = nil, durationSecs: Double? = nil, waveform: String? = nil) {
         self.id = id
         self.filename = filename
         self.url = url
@@ -431,6 +474,9 @@ public struct Attachment: Decodable, Hashable, Sendable {
         self.contentType = contentType
         self.width = width
         self.height = height
+        self.description = description
+        self.durationSecs = durationSecs
+        self.waveform = waveform
     }
 
     public var isImage: Bool { (contentType ?? "").hasPrefix("image/") && width != nil && height != nil }
@@ -439,6 +485,14 @@ public struct Attachment: Decodable, Hashable, Sendable {
     public var isPlayableVideo: Bool {
         ["video/mp4", "video/quicktime", "video/x-m4v"].contains(contentType ?? "") && width != nil && height != nil
     }
+    /// Playable audio clips or Discord voice messages.
+    public var isPlayableAudio: Bool {
+        let ct = (contentType ?? "").lowercased()
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if ct.hasPrefix("audio/") { return true }
+        return ["mp3", "m4a", "wav", "aac", "ogg", "flac", "aiff"].contains(ext)
+    }
+    public var isVoiceMessage: Bool { waveform != nil && durationSecs != nil }
     /// Discord hides attachments named SPOILER_… until clicked.
     public var isSpoiler: Bool { filename.hasPrefix("SPOILER_") }
 }
@@ -595,10 +649,74 @@ public struct Reaction: Decodable, Hashable, Sendable {
     }
 }
 
+public struct Poll: Decodable, Equatable, Sendable {
+    public struct Media: Decodable, Equatable, Sendable {
+        public let text: String?
+        public let emoji: ReactionEmoji?
+    }
+
+    public struct Answer: Decodable, Equatable, Sendable {
+        public let answerId: Int
+        public let pollMedia: Media
+    }
+
+    public struct AnswerCount: Decodable, Equatable, Sendable {
+        public let id: Int
+        public var count: Int
+        public var meVoted: Bool
+
+        public init(id: Int, count: Int, meVoted: Bool) {
+            self.id = id
+            self.count = count
+            self.meVoted = meVoted
+        }
+    }
+
+    public struct Results: Decodable, Equatable, Sendable {
+        public let isFinalized: Bool?
+        public var answerCounts: [AnswerCount]
+    }
+
+    public let question: Media
+    public let answers: [Answer]
+    public let expiry: String?
+    public let allowMultiselect: Bool?
+    public var results: Results?
+
+    public var totalVotes: Int {
+        (results?.answerCounts ?? []).reduce(0) { $0 + $1.count }
+    }
+
+    public var isExpired: Bool {
+        if results?.isFinalized == true { return true }
+        if let expiry, let date = DiscordDate.parse(expiry) { return date < Date() }
+        return false
+    }
+}
+
+public struct MessageSnapshot: Decodable, Equatable, Sendable {
+    public struct Inner: Decodable, Equatable, Sendable {
+        public let type: Int?
+        public let content: String?
+        public let timestamp: String?
+        public let editedTimestamp: String?
+        public let attachments: [Attachment]?
+        public let embeds: [Embed]?
+    }
+
+    public let message: Inner
+}
+
+public struct MessageCall: Decodable, Equatable, Sendable {
+    public let participants: [Snowflake]?
+    public let endedTimestamp: String?
+}
+
 public struct Message: Decodable, Equatable, Sendable {
     public let id: Snowflake
     public let channelId: Snowflake
     public let type: Int?
+    public let flags: Int?
     public let author: User
     public var content: String
     /// When it was sent, parsed once at decode time rather than every time rows are grouped.
@@ -608,25 +726,38 @@ public struct Message: Decodable, Equatable, Sendable {
     public var attachments: [Attachment]
     public var embeds: [Embed]
     public var reactions: [Reaction]
+    public var poll: Poll?
+    public let messageSnapshots: [MessageSnapshot]?
+    public let thread: Channel?
+    public let call: MessageCall?
     public let mentions: [User]?
     public let mentionRoles: [Snowflake]?
     public let mentionEveryone: Bool?
     public let messageReference: MessageReference?
     public var referencedMessage: ReferencedMessage?
     public let member: Member?
-    /// Bumped by the store whenever an edit, reaction or late link preview changes the message, so the UI can key its
-    /// layout cache on (id, revision) instead of hashing the content.
+    /// Bumped by the store whenever an edit, reaction, poll vote or late link preview changes the message.
     public internal(set) var revision = 0
 
-    public init(id: Snowflake, channelId: Snowflake, type: Int? = 0, author: User, content: String, timestamp: String,
-                editedTimestamp: String? = nil, pinned: Bool? = nil, attachments: [Attachment] = [],
-                embeds: [Embed] = [], reactions: [Reaction] = [], mentions: [User]? = nil,
-                mentionRoles: [Snowflake]? = nil, mentionEveryone: Bool? = nil,
+    public var isVoiceMessage: Bool {
+        ((flags ?? 0) & (1 << 13)) != 0 || attachments.contains(where: \.isVoiceMessage)
+    }
+
+    public var isForwarded: Bool {
+        messageReference?.type == 1 || !(messageSnapshots ?? []).isEmpty
+    }
+
+    public init(id: Snowflake, channelId: Snowflake, type: Int? = 0, flags: Int? = nil, author: User, content: String,
+                timestamp: String, editedTimestamp: String? = nil, pinned: Bool? = nil, attachments: [Attachment] = [],
+                embeds: [Embed] = [], reactions: [Reaction] = [], poll: Poll? = nil,
+                messageSnapshots: [MessageSnapshot]? = nil, thread: Channel? = nil, call: MessageCall? = nil,
+                mentions: [User]? = nil, mentionRoles: [Snowflake]? = nil, mentionEveryone: Bool? = nil,
                 messageReference: MessageReference? = nil, referencedMessage: ReferencedMessage? = nil,
                 member: Member? = nil) {
         self.id = id
         self.channelId = channelId
         self.type = type
+        self.flags = flags
         self.author = author
         self.content = content
         date = DiscordDate.parse(timestamp)
@@ -635,6 +766,10 @@ public struct Message: Decodable, Equatable, Sendable {
         self.attachments = attachments
         self.embeds = embeds
         self.reactions = reactions
+        self.poll = poll
+        self.messageSnapshots = messageSnapshots
+        self.thread = thread
+        self.call = call
         self.mentions = mentions
         self.mentionRoles = mentionRoles
         self.mentionEveryone = mentionEveryone
@@ -644,8 +779,9 @@ public struct Message: Decodable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, channelId, type, author, content, timestamp, editedTimestamp, pinned, attachments, embeds, reactions
-        case mentions, mentionRoles, mentionEveryone, messageReference, referencedMessage, member
+        case id, channelId, type, flags, author, content, timestamp, editedTimestamp, pinned, attachments, embeds,
+             reactions, poll, messageSnapshots, thread, call, mentions, mentionRoles, mentionEveryone,
+             messageReference, referencedMessage, member
     }
 
     public init(from decoder: Decoder) throws {
@@ -653,20 +789,23 @@ public struct Message: Decodable, Equatable, Sendable {
         id = try c.decode(Snowflake.self, forKey: .id)
         channelId = try c.decode(Snowflake.self, forKey: .channelId)
         type = try? c.decodeIfPresent(Int.self, forKey: .type)
+        flags = try? c.decodeIfPresent(Int.self, forKey: .flags)
         author = try c.decode(User.self, forKey: .author)
         content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
         date = try c.decodeIfPresent(String.self, forKey: .timestamp).flatMap(DiscordDate.parse)
         editedTimestamp = try c.decodeIfPresent(String.self, forKey: .editedTimestamp)
         pinned = try? c.decodeIfPresent(Bool.self, forKey: .pinned)
         attachments = (try? c.decodeIfPresent(LossyArray<Attachment>.self, forKey: .attachments))?.elements ?? []
-        // A malformed embed is skipped rather than dropping the whole message.
         embeds = (try? c.decodeIfPresent(LossyArray<Embed>.self, forKey: .embeds))?.elements ?? []
         reactions = (try? c.decodeIfPresent(LossyArray<Reaction>.self, forKey: .reactions))?.elements ?? []
+        poll = try? c.decodeIfPresent(Poll.self, forKey: .poll)
+        messageSnapshots = (try? c.decodeIfPresent(LossyArray<MessageSnapshot>.self, forKey: .messageSnapshots))?.elements
+        thread = try? c.decodeIfPresent(Channel.self, forKey: .thread)
+        call = try? c.decodeIfPresent(MessageCall.self, forKey: .call)
         mentions = try c.decodeIfPresent([User].self, forKey: .mentions)
         mentionRoles = try? c.decodeIfPresent([Snowflake].self, forKey: .mentionRoles)
         mentionEveryone = try c.decodeIfPresent(Bool.self, forKey: .mentionEveryone)
         messageReference = try? c.decodeIfPresent(MessageReference.self, forKey: .messageReference)
-        // A reply's target can be null (deleted) or fail to decode; neither should drop the message.
         referencedMessage = try? c.decodeIfPresent(ReferencedMessage.self, forKey: .referencedMessage)
         member = try? c.decodeIfPresent(Member.self, forKey: .member)
     }
@@ -789,12 +928,16 @@ public struct ReadyEvent: Decodable, Sendable {
     public let mergedMembers: [[Member]]?
     /// Friends who are online and what they're doing.
     public let presences: [Presence]
+    /// Per-server & per-channel mute and notification overrides.
+    public let userGuildSettings: [UserGuildSettings]
 
     private enum CodingKeys: String, CodingKey {
-        case user, sessionId, resumeGatewayUrl, guilds, privateChannels, readState, mergedMembers, users, presences
+        case user, sessionId, resumeGatewayUrl, guilds, privateChannels, readState, mergedMembers, users, presences,
+             userGuildSettings
     }
 
     private struct ReadStateContainer: Decodable { let entries: [ReadState] }
+    private struct UserGuildSettingsContainer: Decodable { let entries: [UserGuildSettings] }
     private struct PremiumUser: Decodable { let premiumType: Int? }
 
     /// DM channels sometimes list recipients only by ID.
@@ -834,6 +977,121 @@ public struct ReadyEvent: Decodable, Sendable {
         } else {
             readStates = []
         }
+
+        if let list = try? c.decodeIfPresent(LossyArray<UserGuildSettings>.self, forKey: .userGuildSettings)?.elements {
+            userGuildSettings = list
+        } else if let container = try? c.decodeIfPresent(UserGuildSettingsContainer.self, forKey: .userGuildSettings) {
+            userGuildSettings = container.entries
+        } else {
+            userGuildSettings = []
+        }
+    }
+}
+
+public struct MuteConfig: Decodable, Hashable, Sendable {
+    public let endTime: String?
+    public let selectedTimeWindow: Int?
+
+    public var isCurrentlyMuted: Bool {
+        guard let endTime, !endTime.isEmpty else { return true }
+        if let date = DiscordDate.parse(endTime) { return date > Date() }
+        return true
+    }
+}
+
+public struct ChannelNotificationOverride: Decodable, Hashable, Sendable {
+    public let channelId: Snowflake
+    /// 0 = all messages, 1 = only @mentions, 2 = nothing, 3 = inherit guild default.
+    public let messageNotifications: Int?
+    public let muted: Bool?
+    public let muteConfig: MuteConfig?
+
+    public var isCurrentlyMuted: Bool {
+        guard muted == true else { return false }
+        return muteConfig?.isCurrentlyMuted ?? true
+    }
+}
+
+public struct UserGuildSettings: Decodable, Hashable, Sendable {
+    /// Guild ID, or nil for global DM overrides.
+    public let guildId: Snowflake?
+    public let muted: Bool?
+    public let muteConfig: MuteConfig?
+    public let messageNotifications: Int?
+    public let suppressEveryone: Bool?
+    public let suppressRoles: Bool?
+    public let hideMutedChannels: Bool?
+    public let channelOverrides: [ChannelNotificationOverride]
+
+    private enum CodingKeys: String, CodingKey {
+        case guildId, muted, muteConfig, messageNotifications, suppressEveryone, suppressRoles,
+             hideMutedChannels, channelOverrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guildId = try? c.decodeIfPresent(Snowflake.self, forKey: .guildId)
+        muted = try? c.decodeIfPresent(Bool.self, forKey: .muted)
+        muteConfig = try? c.decodeIfPresent(MuteConfig.self, forKey: .muteConfig)
+        messageNotifications = try? c.decodeIfPresent(Int.self, forKey: .messageNotifications)
+        suppressEveryone = try? c.decodeIfPresent(Bool.self, forKey: .suppressEveryone)
+        suppressRoles = try? c.decodeIfPresent(Bool.self, forKey: .suppressRoles)
+        hideMutedChannels = try? c.decodeIfPresent(Bool.self, forKey: .hideMutedChannels)
+        channelOverrides = (try? c.decodeIfPresent(LossyArray<ChannelNotificationOverride>.self, forKey: .channelOverrides))?.elements ?? []
+    }
+
+    public var isCurrentlyMuted: Bool {
+        guard muted == true else { return false }
+        return muteConfig?.isCurrentlyMuted ?? true
+    }
+}
+
+public struct GuildEmojisUpdateEvent: Decodable, Sendable {
+    public let guildId: Snowflake
+    public let emojis: [GuildEmoji]
+}
+
+public struct PollVoteEvent: Decodable, Sendable {
+    public let userId: Snowflake
+    public let channelId: Snowflake
+    public let messageId: Snowflake
+    public let guildId: Snowflake?
+    public let answerId: Int
+}
+
+public struct InvitePreview: Decodable, Hashable, Sendable {
+    public struct PartialGuild: Decodable, Hashable, Sendable {
+        public let id: Snowflake
+        public let name: String
+        public let icon: String?
+        public let description: String?
+    }
+
+    public let code: String
+    public let guild: PartialGuild?
+    public let channel: Invite.PartialChannel?
+    public let inviter: User?
+    public let approximateMemberCount: Int?
+    public let approximatePresenceCount: Int?
+    public let expiresAt: String?
+}
+
+public struct MessageSearchResult: Decodable, Sendable {
+    public let totalResults: Int
+    public let messages: [[Message]]
+
+    private enum CodingKeys: String, CodingKey { case totalResults, messages }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        totalResults = (try? c.decode(Int.self, forKey: .totalResults)) ?? 0
+        let raw = (try? c.decodeIfPresent(LossyArray<LossyArray<Message>>.self, forKey: .messages))?.elements ?? []
+        messages = raw.map(\.elements)
+    }
+
+    /// The primary hit message from each context group.
+    public var hits: [Message] {
+        messages.compactMap(\.first)
     }
 }
 

@@ -13,6 +13,9 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     var onInviteToGuild: ((Snowflake) -> Void)?
     var onEditNickname: ((Snowflake) -> Void)?
     var onLeaveGuild: ((Snowflake) -> Void)?
+    var onAddServer: (() -> Void)?
+    var onMuteGuild: ((Snowflake, Bool, Int?) -> Void)?
+    var onSetGuildNotifications: ((Snowflake, Int) -> Void)?
 
     private enum Row: Equatable {
         case place(Place)
@@ -127,6 +130,9 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
                 self?.onEditNickname?(id)
             })
             menu.addItem(.separator())
+            menu.addItem(makeGuildMuteMenu(guildID: id))
+            menu.addItem(makeGuildNotifMenu(guildID: id))
+            menu.addItem(.separator())
             menu.addItem(ActionMenuItem("Copy Server Link", symbol: "link") {
                 Pasteboard.copy("https://discord.com/channels/\(id)")
             })
@@ -140,6 +146,48 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
                 })
             }
         }
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem("Add or Join Server…", symbol: "plus.circle") { [weak self] in
+            self?.onAddServer?()
+        })
+    }
+
+    private func makeGuildMuteMenu(guildID: Snowflake) -> NSMenuItem {
+        let muted = store.isGuildMuted(guildID)
+        let sub = NSMenu(title: "Mute Server")
+        if muted {
+            sub.addItem(ActionMenuItem("Unmute Server", symbol: "bell") { [weak self] in
+                self?.onMuteGuild?(guildID, false, nil)
+            })
+        } else {
+            sub.addItem(ActionMenuItem("For 15 Minutes") { [weak self] in self?.onMuteGuild?(guildID, true, 15 * 60) })
+            sub.addItem(ActionMenuItem("For 1 Hour") { [weak self] in self?.onMuteGuild?(guildID, true, 60 * 60) })
+            sub.addItem(ActionMenuItem("For 8 Hours") { [weak self] in self?.onMuteGuild?(guildID, true, 8 * 60 * 60) })
+            sub.addItem(ActionMenuItem("For 24 Hours") { [weak self] in self?.onMuteGuild?(guildID, true, 24 * 60 * 60) })
+            sub.addItem(ActionMenuItem("Until I Turn It Back On") { [weak self] in self?.onMuteGuild?(guildID, true, nil) })
+        }
+        let item = NSMenuItem(title: muted ? "Server Muted" : "Mute Server", action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: muted ? "bell.slash.fill" : "bell.slash", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        item.submenu = sub
+        return item
+    }
+
+    private func makeGuildNotifMenu(guildID: Snowflake) -> NSMenuItem {
+        let current = store.userGuildSettings(for: guildID)?.messageNotifications ?? 1
+        let sub = NSMenu(title: "Notification Settings")
+        for (level, title) in [(0, "All Messages"), (1, "Only @mentions"), (2, "Nothing")] {
+            let mi = ActionMenuItem(title) { [weak self] in
+                self?.onSetGuildNotifications?(guildID, level)
+            }
+            mi.state = current == level ? .on : .off
+            sub.addItem(mi)
+        }
+        let item = NSMenuItem(title: "Notification Settings", action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "bell.badge", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        item.submenu = sub
+        return item
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -149,6 +197,7 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
         case .header(let title):
             let header = tableView.makeView(withIdentifier: HeaderCell.identifier, owner: nil) as? HeaderCell ?? HeaderCell()
             header.textField?.stringValue = title
+            header.onAdd = { [weak self] in self?.onAddServer?() }
             return header
         case .place(let place):
             let cell = tableView.makeView(withIdentifier: PlaceCell.identifier, owner: nil) as? PlaceCell ?? PlaceCell()
@@ -173,21 +222,31 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     }
 }
 
-/// "Servers": a standard source-list section header.
+/// "Servers": a standard source-list section header with a subtle `+` button to Join or Create a Server (`C-03`).
 @MainActor
 private final class HeaderCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("HeaderCell")
+    var onAdd: (() -> Void)?
+    private let addButton = HoverIconButton(symbol: "plus", label: "Add or Join Server", pointSize: 11, cornerRadius: 4)
 
     init() {
         super.init(frame: .zero)
         identifier = Self.identifier
         let label = NSTextField(labelWithString: "")
         label.translatesAutoresizingMaskIntoConstraints = false
+        addButton.translatesAutoresizingMaskIntoConstraints = false
+        addButton.tintColor = .secondaryLabelColor
+        addButton.onClick = { [weak self] _ in self?.onAdd?() }
         addSubview(label)
+        addSubview(addButton)
         textField = label
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.tight),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addButton.widthAnchor.constraint(equalToConstant: 20),
+            addButton.heightAnchor.constraint(equalToConstant: 20),
         ])
     }
 
@@ -282,9 +341,16 @@ private final class PlaceCell: NSTableCellView {
                 self?.monogram.isHidden = loaded
             }
         }
+        let mutedGuild: Bool
+        if case .guild(let id) = place {
+            mutedGuild = store.isGuildMuted(id)
+        } else {
+            mutedGuild = false
+        }
         name.stringValue = title
-        name.font = Theme.listFont(for: size, bold: unread)
-        name.textColor = .labelColor
+        name.font = Theme.listFont(for: size, bold: unread && !mutedGuild)
+        name.textColor = mutedGuild ? .tertiaryLabelColor : .labelColor
+        alphaValue = mutedGuild ? 0.65 : 1.0
         badge.count = mentions
         monogram.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
 

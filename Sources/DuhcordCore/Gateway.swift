@@ -8,6 +8,8 @@ public enum GatewayEvent: Sendable {
     case guildUpdate(Guild)
     case guildDelete(Snowflake)
     case guildMemberListUpdate(GuildMemberListUpdate)
+    case guildEmojisUpdate(GuildEmojisUpdateEvent)
+    case userGuildSettingsUpdate(UserGuildSettings)
     case channelCreate(Channel)
     case channelUpdate(Channel)
     case channelDelete(Channel)
@@ -30,6 +32,8 @@ public enum GatewayEvent: Sendable {
     case messageReactionRemove(ReactionEvent)
     case messageReactionRemoveAll(ReactionRemoveAllEvent)
     case messageReactionRemoveEmoji(ReactionRemoveEmojiEvent)
+    case messagePollVoteAdd(PollVoteEvent)
+    case messagePollVoteRemove(PollVoteEvent)
     case messageAck(MessageAck)
     case channelUnreadUpdate(ChannelUnreadUpdate)
     case typingStart(TypingStart)
@@ -407,6 +411,8 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "GUILD_UPDATE": event = d(Guild.self).map { .guildUpdate($0) }
             case "GUILD_DELETE": event = d(Deleted.self).map { .guildDelete($0.id) }
             case "GUILD_MEMBER_LIST_UPDATE": event = d(GuildMemberListUpdate.self).map { .guildMemberListUpdate($0) }
+            case "GUILD_EMOJIS_UPDATE": event = d(GuildEmojisUpdateEvent.self).map { .guildEmojisUpdate($0) }
+            case "USER_GUILD_SETTINGS_UPDATE": event = d(UserGuildSettings.self).map { .userGuildSettingsUpdate($0) }
             case "CHANNEL_CREATE": event = d(Channel.self).map { .channelCreate($0) }
             case "CHANNEL_UPDATE": event = d(Channel.self).map { .channelUpdate($0) }
             case "CHANNEL_DELETE": event = d(Channel.self).map { .channelDelete($0) }
@@ -418,6 +424,8 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "MESSAGE_REACTION_REMOVE": event = d(ReactionEvent.self).map { .messageReactionRemove($0) }
             case "MESSAGE_REACTION_REMOVE_ALL": event = d(ReactionRemoveAllEvent.self).map { .messageReactionRemoveAll($0) }
             case "MESSAGE_REACTION_REMOVE_EMOJI": event = d(ReactionRemoveEmojiEvent.self).map { .messageReactionRemoveEmoji($0) }
+            case "MESSAGE_POLL_VOTE_ADD": event = d(PollVoteEvent.self).map { .messagePollVoteAdd($0) }
+            case "MESSAGE_POLL_VOTE_REMOVE": event = d(PollVoteEvent.self).map { .messagePollVoteRemove($0) }
             case "MESSAGE_ACK": event = d(MessageAck.self).map { .messageAck($0) }
             case "TYPING_START": event = d(TypingStart.self).map { .typingStart($0) }
             case "CHANNEL_UNREAD_UPDATE": event = d(ChannelUnreadUpdate.self).map { .channelUnreadUpdate($0) }

@@ -264,6 +264,112 @@ public final class DiscordSession: GatewayClientDelegate {
         }
     }
 
+    /// Loads messages centered around `messageID` for jump-to-message (`M-11`).
+    public func loadAround(messageID: Snowflake, in channelID: Snowflake, completion: @escaping (Bool) -> Void) {
+        Task { @MainActor in
+            do {
+                let page = try await rest.messages(in: channelID, around: messageID, limit: 50)
+                store.setAroundHistory(page, for: channelID)
+                completion(true)
+            } catch {
+                reportIfUnreachable(error)
+                completion(false)
+            }
+        }
+    }
+
+    public func markUnread(channelID: Snowflake, from messageID: Snowflake) {
+        store.markUnreadLocally(channelID, before: messageID)
+        Task { try? await rest.markUnread(channelID: channelID, messageID: messageID) }
+    }
+
+    public func togglePollVote(answerID: Int, on message: Message, completion: ((Error?) -> Void)? = nil) {
+        let alreadyVoted = message.poll?.results?.answerCounts.first(where: { $0.id == answerID })?.meVoted ?? false
+        Task { @MainActor in
+            do {
+                if alreadyVoted {
+                    try await rest.unvotePollAnswer(answerID, on: message.id, in: message.channelId)
+                } else {
+                    try await rest.votePollAnswer(answerID, on: message.id, in: message.channelId)
+                }
+                completion?(nil)
+            } catch {
+                reportIfUnreachable(error)
+                completion?(error)
+            }
+        }
+    }
+
+    public func forwardMessage(_ sourceMessage: Message, to targetChannelID: Snowflake, completion: @escaping (Error?) -> Void) {
+        let nonce = String(UInt64(max(0, Date().timeIntervalSince1970 * 1000 - 1_420_070_400_000)) << 22)
+        Task { @MainActor in
+            do {
+                try await rest.forwardMessage(sourceMessage.id, from: sourceMessage.channelId,
+                                              to: targetChannelID, nonce: nonce)
+                completion(nil)
+            } catch {
+                reportIfUnreachable(error)
+                completion(error)
+            }
+        }
+    }
+
+    public func setGuildMuted(_ guildID: Snowflake, muted: Bool, durationSeconds: Int? = nil) {
+        let until: String??
+        if !muted {
+            until = .some(nil)
+        } else if let durationSeconds {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            until = .some(iso.string(from: Date().addingTimeInterval(TimeInterval(durationSeconds))))
+        } else {
+            until = .some(nil)
+        }
+        Task { @MainActor in
+            if let updated = try? await rest.updateUserGuildSettings(guildID: guildID, muted: muted, muteUntil: until) {
+                store.apply(.userGuildSettingsUpdate(updated))
+            }
+        }
+    }
+
+    public func setChannelMuted(_ channelID: Snowflake, in guildID: Snowflake, muted: Bool, durationSeconds: Int? = nil) {
+        let until: String??
+        if !muted {
+            until = .some(nil)
+        } else if let durationSeconds {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            until = .some(iso.string(from: Date().addingTimeInterval(TimeInterval(durationSeconds))))
+        } else {
+            until = .some(nil)
+        }
+        Task { @MainActor in
+            if let updated = try? await rest.updateUserGuildSettings(
+                guildID: guildID, channelOverride: (id: channelID, muted: muted, muteUntil: until, messageNotifications: nil)
+            ) {
+                store.apply(.userGuildSettingsUpdate(updated))
+            }
+        }
+    }
+
+    public func setChannelNotificationLevel(_ channelID: Snowflake, in guildID: Snowflake, level: Int) {
+        Task { @MainActor in
+            if let updated = try? await rest.updateUserGuildSettings(
+                guildID: guildID, channelOverride: (id: channelID, muted: nil, muteUntil: nil, messageNotifications: level)
+            ) {
+                store.apply(.userGuildSettingsUpdate(updated))
+            }
+        }
+    }
+
+    public func setGuildNotificationLevel(_ guildID: Snowflake, level: Int) {
+        Task { @MainActor in
+            if let updated = try? await rest.updateUserGuildSettings(guildID: guildID, messageNotifications: level) {
+                store.apply(.userGuildSettingsUpdate(updated))
+            }
+        }
+    }
+
     /// Edits one of our messages (see RESTClient.editMessage). The change comes back over the gateway.
     public func edit(_ messageID: Snowflake, in channelID: Snowflake, content: String?, keepingAttachments: [Snowflake],
                      completion: @escaping (Error?) -> Void) {

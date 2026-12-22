@@ -13,9 +13,13 @@ final class ComposerView: NSView, NSTextViewDelegate {
     var onImages: ((NSPasteboard) -> Bool)? {
         didSet { textView.onImages = onImages }
     }
-    /// Whether pasted and dropped images are wanted now (in Private).
+    /// Whether pasted and dropped images/files are wanted now.
     var acceptsImages: (() -> Bool)? {
         didSet { textView.acceptsImages = acceptsImages }
+    }
+    /// Whether arbitrary non-media files (PDF, ZIP, audio, docs) may be dropped/pasted (`M-04`).
+    var allowsArbitraryFiles: (() -> Bool)? {
+        didSet { textView.allowsArbitraryFiles = allowsArbitraryFiles }
     }
     /// Whether Return sends with no text (images are attached).
     var canSendEmpty: (() -> Bool)?
@@ -23,6 +27,10 @@ final class ComposerView: NSView, NSTextViewDelegate {
     var onUpArrowEmpty: (() -> Void)?
     /// Called when Escape is pressed (cancels reply or edit banner).
     var onEscape: (() -> Void)?
+    /// Optional command interceptor (used by Autocomplete for Up/Down/Tab/Return/Escape).
+    var onInterceptCommand: ((Selector) -> Bool)?
+    /// Called whenever the selection or caret moves.
+    var onSelectionChange: (() -> Void)?
 
     let textView = PlaceholderTextView()
     private let scrollView = NSScrollView()
@@ -142,6 +150,17 @@ final class ComposerView: NSView, NSTextViewDelegate {
         focus()
     }
 
+    func replaceRange(_ range: NSRange, with snippet: String) {
+        let len = (textView.string as NSString).length
+        guard range.location >= 0, range.location + range.length <= len else {
+            insertText(snippet)
+            return
+        }
+        textView.insertText(snippet, replacementRange: range)
+        updateHeight()
+        focus()
+    }
+
     // MARK: - NSTextViewDelegate
 
     func textDidChange(_ notification: Notification) {
@@ -150,7 +169,12 @@ final class ComposerView: NSView, NSTextViewDelegate {
         onTextChange?(textView.string)
     }
 
+    func textViewDidChangeSelection(_ notification: Notification) {
+        onSelectionChange?()
+    }
+
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if onInterceptCommand?(selector) == true { return true }
         if selector == #selector(NSResponder.cancelOperation(_:)), let onEscape {
             onEscape()
             return true
@@ -196,24 +220,28 @@ final class PlaceholderTextView: NSTextView {
     /// See ComposerView.onImages and acceptsImages.
     var onImages: ((NSPasteboard) -> Bool)?
     var acceptsImages: (() -> Bool)?
+    var allowsArbitraryFiles: (() -> Bool)?
+
+    private var allowArbitrary: Bool { allowsArbitraryFiles?() ?? false }
 
     override func paste(_ sender: Any?) {
-        if acceptsImages?() == true, ImagePrep.canRead(.general), onImages?(.general) == true { return }
+        if acceptsImages?() == true, ImagePrep.canRead(.general, allowArbitraryFiles: allowArbitrary),
+           onImages?(.general) == true { return }
         super.paste(sender)
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if acceptsImages?() == true, ImagePrep.canRead(sender.draggingPasteboard) { return .copy }
+        if acceptsImages?() == true, ImagePrep.canRead(sender.draggingPasteboard, allowArbitraryFiles: allowArbitrary) { return .copy }
         return super.draggingEntered(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if acceptsImages?() == true, ImagePrep.canRead(sender.draggingPasteboard) { return .copy }
+        if acceptsImages?() == true, ImagePrep.canRead(sender.draggingPasteboard, allowArbitraryFiles: allowArbitrary) { return .copy }
         return super.draggingUpdated(sender)
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        if acceptsImages?() == true, ImagePrep.canRead(sender.draggingPasteboard),
+        if acceptsImages?() == true, ImagePrep.canRead(sender.draggingPasteboard, allowArbitraryFiles: allowArbitrary),
            onImages?(sender.draggingPasteboard) == true { return true }
         return super.performDragOperation(sender)
     }
