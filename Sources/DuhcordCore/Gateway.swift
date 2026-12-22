@@ -5,7 +5,9 @@ public enum GatewayEvent: Sendable {
     case ready(ReadyEvent)
     case resumed
     case guildCreate(Guild)
+    case guildUpdate(Guild)
     case guildDelete(Snowflake)
+    case guildMemberListUpdate(GuildMemberListUpdate)
     case channelCreate(Channel)
     case channelUpdate(Channel)
     case channelDelete(Channel)
@@ -24,6 +26,10 @@ public enum GatewayEvent: Sendable {
     case messageUpdate(MessageUpdate)
     case messageDelete(MessageDelete)
     case messageDeleteBulk(MessageDeleteBulk)
+    case messageReactionAdd(ReactionEvent)
+    case messageReactionRemove(ReactionEvent)
+    case messageReactionRemoveAll(ReactionRemoveAllEvent)
+    case messageReactionRemoveEmoji(ReactionRemoveEmojiEvent)
     case messageAck(MessageAck)
     case channelUnreadUpdate(ChannelUnreadUpdate)
     case typingStart(TypingStart)
@@ -63,6 +69,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         static let dispatch = 0
         static let heartbeat = 1
         static let identify = 2
+        static let presenceUpdate = 3
         static let resume = 6
         static let reconnect = 7
         static let invalidSession = 9
@@ -81,6 +88,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
     @MainActor public weak var delegate: GatewayClientDelegate?
 
     private let token: String
+    private var initialStatus: String
     private let queue = DispatchQueue(label: "duhcord.gateway")
     private let decoder = makeDiscordDecoder()
     private let session = SecureSession.shared.session
@@ -107,8 +115,9 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         min(60, pow(2, Double(attempt))) * (0.5 + 0.5 * random)
     }
 
-    public init(token: String) {
+    public init(token: String, initialStatus: String = "online") {
         self.token = token
+        self.initialStatus = initialStatus
         super.init()
     }
 
@@ -151,6 +160,40 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         queue.async { self.send(Self.subscriptionPayload(guildID: guildID)) }
     }
 
+    /// Subscribes to live guild events plus a channel's member-list ranges (e.g. `[[0, 99]]`) via Opcode 37.
+    public func subscribe(toGuild guildID: Snowflake, channelID: Snowflake, ranges: [[Int]] = [[0, 99]]) {
+        queue.async {
+            self.send(Self.subscriptionPayload(guildID: guildID, channelID: channelID, ranges: ranges))
+        }
+    }
+
+    /// Updates our live presence status and optional custom status over Gateway Opcode 3.
+    public func updatePresence(status: String, customStatus: CustomStatusSetting? = nil) {
+        queue.async {
+            self.initialStatus = status
+            var activities: [[String: Any]] = []
+            if let custom = customStatus, !custom.isEmpty {
+                var act: [String: Any] = ["name": "Custom Status", "type": 4]
+                if let text = custom.text, !text.isEmpty { act["state"] = text }
+                if let emojiName = custom.emojiName, !emojiName.isEmpty {
+                    var emoji: [String: Any] = ["name": emojiName]
+                    if let id = custom.emojiId { emoji["id"] = id }
+                    act["emoji"] = emoji
+                }
+                activities.append(act)
+            }
+            self.send([
+                "op": Op.presenceUpdate,
+                "d": [
+                    "status": status,
+                    "since": 0,
+                    "activities": activities,
+                    "afk": false,
+                ] as [String: Any],
+            ])
+        }
+    }
+
     /// Joins, moves between or (with a nil channel) leaves voice channels, and sets our mute and deafen.
     public func updateVoiceState(guildID: Snowflake, channelID: Snowflake?, selfMute: Bool, selfDeaf: Bool) {
         queue.async {
@@ -177,8 +220,18 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         }
     }
 
-    static func subscriptionPayload(guildID: Snowflake) -> [String: Any] {
-        let options: [String: Any] = ["typing": true, "threads": false, "activities": false, "member_updates": false]
+    static func subscriptionPayload(guildID: Snowflake, channelID: Snowflake? = nil,
+                                    ranges: [[Int]]? = nil) -> [String: Any] {
+        let withMembers = channelID != nil && ranges?.isEmpty == false
+        var options: [String: Any] = [
+            "typing": true,
+            "threads": withMembers,
+            "activities": withMembers,
+            "member_updates": withMembers,
+        ]
+        if let channelID, let ranges, !ranges.isEmpty {
+            options["channels"] = [channelID: ranges]
+        }
         return [
             "op": Op.guildSubscriptionsBulk,
             "d": ["subscriptions": [guildID: options]] as [String: Any],
@@ -351,7 +404,9 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "READY": event = d(ReadyEvent.self).map { .ready($0) }
             case "RESUMED": event = .resumed
             case "GUILD_CREATE": event = d(Guild.self).map { .guildCreate($0) }
+            case "GUILD_UPDATE": event = d(Guild.self).map { .guildUpdate($0) }
             case "GUILD_DELETE": event = d(Deleted.self).map { .guildDelete($0.id) }
+            case "GUILD_MEMBER_LIST_UPDATE": event = d(GuildMemberListUpdate.self).map { .guildMemberListUpdate($0) }
             case "CHANNEL_CREATE": event = d(Channel.self).map { .channelCreate($0) }
             case "CHANNEL_UPDATE": event = d(Channel.self).map { .channelUpdate($0) }
             case "CHANNEL_DELETE": event = d(Channel.self).map { .channelDelete($0) }
@@ -359,6 +414,10 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "MESSAGE_UPDATE": event = d(MessageUpdate.self).map { .messageUpdate($0) }
             case "MESSAGE_DELETE": event = d(MessageDelete.self).map { .messageDelete($0) }
             case "MESSAGE_DELETE_BULK": event = d(MessageDeleteBulk.self).map { .messageDeleteBulk($0) }
+            case "MESSAGE_REACTION_ADD": event = d(ReactionEvent.self).map { .messageReactionAdd($0) }
+            case "MESSAGE_REACTION_REMOVE": event = d(ReactionEvent.self).map { .messageReactionRemove($0) }
+            case "MESSAGE_REACTION_REMOVE_ALL": event = d(ReactionRemoveAllEvent.self).map { .messageReactionRemoveAll($0) }
+            case "MESSAGE_REACTION_REMOVE_EMOJI": event = d(ReactionRemoveEmojiEvent.self).map { .messageReactionRemoveEmoji($0) }
             case "MESSAGE_ACK": event = d(MessageAck.self).map { .messageAck($0) }
             case "TYPING_START": event = d(TypingStart.self).map { .typingStart($0) }
             case "CHANNEL_UNREAD_UPDATE": event = d(ChannelUnreadUpdate.self).map { .channelUnreadUpdate($0) }
@@ -458,7 +517,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
                 "token": token,
                 "properties": ClientIdentity.properties,
                 "presence": [
-                    "status": "online",
+                    "status": initialStatus,
                     "since": 0,
                     "activities": [] as [Any],
                     "afk": false,

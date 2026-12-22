@@ -78,15 +78,44 @@ enum Theme {
         return f
     }()
 
-    /// Name and timestamp line shown above a group of messages.
-    static func header(for message: Message) -> NSAttributedString {
-        let s = NSMutableAttributedString(string: message.author.displayName, attributes: [
+    /// Adjusts a Discord `0xRRGGBB` role color so it stays comfortably legible in Dark and Light mode.
+    static func legibleDiscordColor(_ value: Int, in appearance: NSAppearance? = nil) -> NSColor {
+        let base = NSColor(discordColor: value)
+        guard let hsb = base.usingColorSpace(.sRGB) else { return base }
+        let app = appearance ?? NSApp.effectiveAppearance
+        let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        hsb.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        if isDark {
+            if b < 0.55 { b = 0.62 }
+        } else {
+            if b > 0.72 { b = 0.62 }
+        }
+        return NSColor(hue: h, saturation: s, brightness: b, alpha: a)
+    }
+
+    /// Name and timestamp line shown above a group of messages (with server nickname, role color, and APP/BOT badge).
+    static func header(for message: Message, displayName: String? = nil, roleColor: Int? = nil,
+                       appearance: NSAppearance? = nil) -> NSAttributedString {
+        let shownName = displayName ?? message.author.displayName
+        let nameColor: NSColor
+        if let roleColor, roleColor != 0 {
+            nameColor = legibleDiscordColor(roleColor, in: appearance)
+        } else {
+            nameColor = .labelColor
+        }
+        let s = NSMutableAttributedString(string: shownName, attributes: [
             .font: messageBoldFont,
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: nameColor,
         ])
-        // "Display Name (@username)", so people can't hide behind a borrowed display name.
-        // Skipped when the two are identical, which would just repeat the name.
-        if message.author.displayName != message.author.username {
+        if message.author.bot == true {
+            s.append(NSAttributedString(string: "  APP ", attributes: [
+                .font: NSFont.systemFont(ofSize: 9.5, weight: .bold),
+                .foregroundColor: NSColor.white,
+                .backgroundColor: NSColor.controlAccentColor,
+            ]))
+        }
+        if shownName != message.author.username {
             s.append(NSAttributedString(string: " (@\(message.author.username))", attributes: [
                 .font: messageFont,
                 .foregroundColor: NSColor.secondaryLabelColor,
@@ -291,11 +320,15 @@ private final class VerticalClipView: NSClipView {
 final class ActionMenuItem: NSMenuItem {
     private let handler: () -> Void
 
-    init(_ title: String, enabled: Bool = true, handler: @escaping () -> Void) {
+    init(_ title: String, symbol: String? = nil, enabled: Bool = true, handler: @escaping () -> Void) {
         self.handler = handler
         super.init(title: title, action: enabled ? #selector(run) : nil, keyEquivalent: "")
         target = self
         isEnabled = enabled
+        if let symbol {
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        }
     }
 
     required init(coder: NSCoder) { fatalError("not used") }

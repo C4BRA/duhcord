@@ -1659,3 +1659,106 @@ final class VoiceAudioSettingsTests: XCTestCase {
         XCTAssertEqual(settings.outputVolume, 0)
     }
 }
+
+final class Wave1ParityTests: XCTestCase {
+    func testMemberListSyncInsertUpdateDelete() throws {
+        let syncJSON = """
+        {
+          "guild_id": "100",
+          "id": "everyone",
+          "online_count": 2,
+          "member_count": 5,
+          "groups": [{"id": "role1", "count": 1}, {"id": "online", "count": 1}],
+          "ops": [{
+            "op": "SYNC",
+            "range": [0, 99],
+            "items": [
+              {"group": {"id": "role1", "count": 1}},
+              {"member": {"user": {"id": "10", "username": "alice", "global_name": "Alice"}, "roles": ["role1"], "nick": "Boss Alice", "presence": {"user": {"id": "10"}, "status": "online", "activities": []}}},
+              {"group": {"id": "online", "count": 1}},
+              {"member": {"user": {"id": "11", "username": "bob"}, "roles": [], "presence": {"user": {"id": "11"}, "status": "idle", "activities": []}}}
+            ]
+          }]
+        }
+        """
+        let update = try makeDiscordDecoder().decode(GuildMemberListUpdate.self, from: Data(syncJSON.utf8))
+        var state = MemberListState()
+        let touched = state.apply(update)
+        XCTAssertEqual(touched.count, 2)
+        XCTAssertEqual(state.onlineCount, 2)
+        XCTAssertEqual(state.loadedRows.count, 4)
+        if case .group(let id, let count) = state.loadedRows[0] {
+            XCTAssertEqual(id, "role1")
+            XCTAssertEqual(count, 1)
+        } else {
+            XCTFail("Expected role group header at index 0")
+        }
+
+        let deleteJSON = """
+        {"guild_id": "100", "id": "everyone", "groups": [{"id": "role1", "count": 1}], "ops": [{"op": "DELETE", "index": 3}]}
+        """
+        let del = try makeDiscordDecoder().decode(GuildMemberListUpdate.self, from: Data(deleteJSON.utf8))
+        state.apply(del)
+        XCTAssertEqual(state.loadedRows.count, 3)
+    }
+
+    func testGatewaySubscriptionWithChannelRanges() throws {
+        let payload = GatewayClient.subscriptionPayload(guildID: "123", channelID: "456", ranges: [[0, 99]])
+        let d = try XCTUnwrap(payload["d"] as? [String: Any])
+        let subs = try XCTUnwrap(d["subscriptions"] as? [String: Any])
+        let opts = try XCTUnwrap(subs["123"] as? [String: Any])
+        XCTAssertEqual(opts["typing"] as? Bool, true)
+        XCTAssertEqual(opts["activities"] as? Bool, true)
+        XCTAssertEqual(opts["member_updates"] as? Bool, true)
+        let channels = try XCTUnwrap(opts["channels"] as? [String: [[Int]]])
+        XCTAssertEqual(channels["456"], [[0, 99]])
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(payload))
+    }
+
+    func testStoreReactionsRoleColorsAndThreadPermissions() throws {
+        let readyJSON = """
+        {
+          "user": {"id": "1", "username": "me"},
+          "session_id": "s",
+          "private_channels": [],
+          "read_state": [],
+          "guilds": [{
+            "id": "100",
+            "name": "Server",
+            "roles": [
+              {"id": "100", "name": "@everyone", "permissions": "1024", "position": 0, "color": 0},
+              {"id": "200", "name": "Gold", "permissions": "2048", "position": 2, "color": 16766720}
+            ],
+            "channels": [
+              {"id": "101", "type": 0, "name": "general", "position": 0, "permission_overwrites": [
+                {"id": "100", "type": 0, "allow": "0", "deny": "2048"}
+              ]}
+            ],
+            "threads": [
+              {"id": "102", "type": 11, "name": "thread-1", "parent_id": "101"}
+            ],
+            "members": [
+              {"user": {"id": "1", "username": "me"}, "roles": ["200"]}
+            ]
+          }]
+        }
+        """
+        let store = Store()
+        store.apply(.ready(try makeDiscordDecoder().decode(ReadyEvent.self, from: Data(readyJSON.utf8))))
+        XCTAssertEqual(store.highestRoleColor(for: "1", in: "100"), 16766720)
+        // Parent channel denies SEND_MESSAGES for @everyone, so thread inherits effective permissions.
+        XCTAssertFalse(store.canSendMessages(in: "101"))
+
+        let msg = Message(id: "500", channelId: "101", author: User(id: "2", username: "bob"),
+                          content: "hi", timestamp: "2024-01-01T12:00:00Z", mentionRoles: ["200"])
+        XCTAssertTrue(store.mentionsMe(msg))
+        store.addHistory([msg], for: "101", requestedLimit: 50)
+        store.apply(.messageReactionAdd(ReactionEvent(userId: "1", channelId: "101", messageId: "500",
+                                                      guildId: "100", emoji: ReactionEmoji(name: "🔥"))))
+        XCTAssertEqual(store.messages(in: "101")?.first?.reactions.count, 1)
+        XCTAssertEqual(store.messages(in: "101")?.first?.reactions.first?.me, true)
+        store.apply(.messageReactionRemove(ReactionEvent(userId: "1", channelId: "101", messageId: "500",
+                                                         guildId: "100", emoji: ReactionEmoji(name: "🔥"))))
+        XCTAssertEqual(store.messages(in: "101")?.first?.reactions.count, 0)
+    }
+}

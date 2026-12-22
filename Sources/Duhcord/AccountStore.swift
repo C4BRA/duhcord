@@ -18,6 +18,8 @@ enum AccountStore {
         var discriminator: String?
         /// Discord's data collection settings were turned off for this account (see RESTClient.limitDataCollection).
         var dataLimited: Bool?
+        /// Last known Discord status ("online", "idle", "dnd", "invisible") so Gateway IDENTIFY preserves it.
+        var lastStatus: String?
 
         var user: User {
             User(id: id, username: username, globalName: displayName, avatar: avatar, discriminator: discriminator)
@@ -109,6 +111,7 @@ enum AccountStore {
                               avatar: user.avatar, discriminator: user.discriminator)
         if let index = list.accounts.firstIndex(where: { $0.id == user.id }) {
             account.dataLimited = list.accounts[index].dataLimited
+            account.lastStatus = list.accounts[index].lastStatus
             list.accounts[index] = account
         } else {
             list.accounts.append(account)
@@ -133,6 +136,22 @@ enum AccountStore {
         var list = saved
         guard let index = list.accounts.firstIndex(where: { $0.id == id }) else { return }
         list.accounts[index].dataLimited = limited
+        saved = list
+    }
+
+    static func lastStatus(for id: Snowflake?) -> String {
+        guard let id, let raw = saved.accounts.first(where: { $0.id == id })?.lastStatus else { return "online" }
+        switch raw {
+        case "online", "idle", "dnd", "invisible": return raw
+        default: return "online"
+        }
+    }
+
+    static func setLastStatus(_ id: Snowflake, _ status: String) {
+        var list = saved
+        guard let index = list.accounts.firstIndex(where: { $0.id == id }) else { return }
+        guard list.accounts[index].lastStatus != status else { return }
+        list.accounts[index].lastStatus = status
         saved = list
     }
 }

@@ -4,23 +4,50 @@ import Foundation
 /// Note: For Private Mode (spec/PRIVATE-CHANNELS.md), Discord `Administrator` gates UI eligibility only;
 /// cryptographic authority is enforced by `DuhcordPolicy.admin_keys` inside `DuhcordCrypto.xpc`.
 public enum Permissions {
+    public static let createInstantInvite: UInt64 = 1 << 0
+    public static let kickMembers: UInt64 = 1 << 1
+    public static let banMembers: UInt64 = 1 << 2
     public static let administrator: UInt64 = 1 << 3
     public static let manageChannels: UInt64 = 1 << 4
+    public static let manageGuild: UInt64 = 1 << 5
+    public static let addReactions: UInt64 = 1 << 6
+    public static let viewAuditLog: UInt64 = 1 << 7
     public static let viewChannel: UInt64 = 1 << 10
     public static let sendMessages: UInt64 = 1 << 11
     public static let manageMessages: UInt64 = 1 << 13
+    public static let embedLinks: UInt64 = 1 << 14
     public static let attachFiles: UInt64 = 1 << 15
     public static let readMessageHistory: UInt64 = 1 << 16
+    public static let mentionEveryone: UInt64 = 1 << 17
+    public static let useExternalEmojis: UInt64 = 1 << 18
+    public static let connect: UInt64 = 1 << 20
+    public static let speak: UInt64 = 1 << 21
+    public static let muteMembers: UInt64 = 1 << 22
+    public static let deafenMembers: UInt64 = 1 << 23
+    public static let moveMembers: UInt64 = 1 << 24
+    public static let useVAD: UInt64 = 1 << 25
+    public static let changeNickname: UInt64 = 1 << 26
+    public static let manageNicknames: UInt64 = 1 << 27
     public static let manageRoles: UInt64 = 1 << 28
+    public static let manageWebhooks: UInt64 = 1 << 29
+    public static let manageGuildExpressions: UInt64 = 1 << 30
+    public static let useApplicationCommands: UInt64 = 1 << 31
+    public static let requestToSpeak: UInt64 = 1 << 32
+    public static let manageEvents: UInt64 = 1 << 33
     public static let manageThreads: UInt64 = 1 << 34
     public static let createPublicThreads: UInt64 = 1 << 35
     public static let createPrivateThreads: UInt64 = 1 << 36
+    public static let useExternalStickers: UInt64 = 1 << 37
     public static let sendMessagesInThreads: UInt64 = 1 << 38
+    public static let moderateMembers: UInt64 = 1 << 40
 
     /// Computes effective permissions for `userID` in `channel` inside `guild`.
-    public static func effective(channel: Channel, guild: Guild, userID: Snowflake, memberRoles: [Snowflake]) -> UInt64 {
+    /// When `channel` is a thread, pass its `parent` channel so overwrites are inherited accurately.
+    public static func effective(channel: Channel, parent: Channel? = nil, guild: Guild, userID: Snowflake,
+                                 memberRoles: [Snowflake]) -> UInt64 {
         let b = base(in: guild, userID: userID, memberRoles: memberRoles)
-        return effective(channel: channel, guildID: guild.id, base: b, userID: userID, memberRoles: Set(memberRoles))
+        let target = (channel.isThread ? parent : nil) ?? channel
+        return effective(channel: target, guildID: guild.id, base: b, userID: userID, memberRoles: Set(memberRoles))
     }
 
     /// Computes effective permissions applying `channel`'s overwrites on top of guild-wide `base`.

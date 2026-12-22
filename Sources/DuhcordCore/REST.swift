@@ -84,17 +84,33 @@ public actor RESTClient {
         public let attachments: [SentAttachmentRef]
     }
 
-    /// Sends a message with optional attachments and returns the created message ID when present.
+    /// Sends a message with optional attachments and optional reply target, returning the created message ID.
     @discardableResult
     public func sendMessage(_ content: String, to channelID: Snowflake, nonce: String,
-                            files: [UploadFile] = []) async throws -> Snowflake? {
-        try await sendMessageReturningInfo(content, to: channelID, nonce: nonce, files: files)?.id
+                            files: [UploadFile] = [], replyToMessageID: Snowflake? = nil,
+                            mentionRepliedUser: Bool = true) async throws -> Snowflake? {
+        try await sendMessageReturningInfo(content, to: channelID, nonce: nonce, files: files,
+                                           replyToMessageID: replyToMessageID,
+                                           mentionRepliedUser: mentionRepliedUser)?.id
     }
 
     /// Sends a message (multipart when files are present) and returns the created message ID + attachment refs.
     public func sendMessageReturningInfo(_ content: String, to channelID: Snowflake, nonce: String,
-                                         files: [UploadFile] = []) async throws -> SentMessageInfo? {
+                                         files: [UploadFile] = [], replyToMessageID: Snowflake? = nil,
+                                         mentionRepliedUser: Bool = true) async throws -> SentMessageInfo? {
         var body: [String: Any] = ["content": content, "nonce": nonce, "tts": false, "flags": 0]
+        if let replyToMessageID {
+            body["message_reference"] = [
+                "type": 0,
+                "message_id": replyToMessageID,
+                "channel_id": channelID,
+                "fail_if_not_exists": false,
+            ] as [String: Any]
+            body["allowed_mentions"] = [
+                "parse": ["users", "roles", "everyone"],
+                "replied_user": mentionRepliedUser,
+            ] as [String: Any]
+        }
         let response: Data
         if files.isEmpty {
             response = try await request("POST", "/channels/\(channelID)/messages", body: body)
@@ -181,6 +197,166 @@ public actor RESTClient {
 
     public func deleteMessage(_ messageID: Snowflake, in channelID: Snowflake) async throws {
         _ = try await request("DELETE", "/channels/\(channelID)/messages/\(messageID)")
+    }
+
+    // MARK: - Reactions
+
+    private static func encodeEmojiPath(_ apiIdentifier: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%+")
+        return apiIdentifier.addingPercentEncoding(withAllowedCharacters: allowed) ?? apiIdentifier
+    }
+
+    public func addReaction(_ emoji: ReactionEmoji, to messageID: Snowflake, in channelID: Snowflake) async throws {
+        let encoded = Self.encodeEmojiPath(emoji.apiIdentifier)
+        _ = try await request("PUT", "/channels/\(channelID)/messages/\(messageID)/reactions/\(encoded)/@me")
+    }
+
+    public func removeReaction(_ emoji: ReactionEmoji, from messageID: Snowflake, in channelID: Snowflake) async throws {
+        let encoded = Self.encodeEmojiPath(emoji.apiIdentifier)
+        _ = try await request("DELETE", "/channels/\(channelID)/messages/\(messageID)/reactions/\(encoded)/@me")
+    }
+
+    public func reactionUsers(_ emoji: ReactionEmoji, on messageID: Snowflake, in channelID: Snowflake,
+                              limit: Int = 50) async throws -> [User] {
+        let encoded = Self.encodeEmojiPath(emoji.apiIdentifier)
+        let query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
+        let data = try await request("GET", "/channels/\(channelID)/messages/\(messageID)/reactions/\(encoded)", query: query)
+        return try decoder.decode(LossyArray<User>.self, from: data).elements
+    }
+
+    // MARK: - Servers, Channels, Permissions & Invites
+
+    public func updateGuild(_ guildID: Snowflake, name: String? = nil, description: String?? = nil,
+                            iconDataURI: String?? = nil, verificationLevel: Int? = nil,
+                            defaultMessageNotifications: Int? = nil, explicitContentFilter: Int? = nil,
+                            systemChannelID: Snowflake?? = nil, afkChannelID: Snowflake?? = nil,
+                            afkTimeout: Int? = nil) async throws -> Guild {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let description { body["description"] = description as Any? ?? NSNull() }
+        if let iconDataURI { body["icon"] = iconDataURI as Any? ?? NSNull() }
+        if let verificationLevel { body["verification_level"] = verificationLevel }
+        if let defaultMessageNotifications { body["default_message_notifications"] = defaultMessageNotifications }
+        if let explicitContentFilter { body["explicit_content_filter"] = explicitContentFilter }
+        if let systemChannelID { body["system_channel_id"] = systemChannelID as Any? ?? NSNull() }
+        if let afkChannelID { body["afk_channel_id"] = afkChannelID as Any? ?? NSNull() }
+        if let afkTimeout { body["afk_timeout"] = afkTimeout }
+        let data = try await request("PATCH", "/guilds/\(guildID)", body: body)
+        return try decoder.decode(Guild.self, from: data)
+    }
+
+    public func leaveGuild(_ guildID: Snowflake) async throws {
+        _ = try await request("DELETE", "/users/@me/guilds/\(guildID)", body: ["lurking": false])
+    }
+
+    public func updateMyNickname(in guildID: Snowflake, nick: String?) async throws {
+        let trimmed = nick?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value: Any = (trimmed?.isEmpty == false) ? trimmed! : NSNull()
+        _ = try await request("PATCH", "/guilds/\(guildID)/members/@me", body: ["nick": value])
+    }
+
+    public func createChannel(in guildID: Snowflake, name: String, type: Int, parentID: Snowflake? = nil,
+                              topic: String? = nil, permissionOverwrites: [PermissionOverwrite]? = nil) async throws -> Channel {
+        var body: [String: Any] = ["name": name, "type": type]
+        if let parentID { body["parent_id"] = parentID }
+        if let topic, !topic.isEmpty { body["topic"] = topic }
+        if let permissionOverwrites, !permissionOverwrites.isEmpty {
+            body["permission_overwrites"] = permissionOverwrites.map {
+                ["id": $0.id, "type": $0.type, "allow": $0.allow, "deny": $0.deny] as [String: Any]
+            }
+        }
+        let data = try await request("POST", "/guilds/\(guildID)/channels", body: body)
+        return try decoder.decode(Channel.self, from: data)
+    }
+
+    public func updateChannel(_ channelID: Snowflake, name: String? = nil, topic: String?? = nil,
+                              nsfw: Bool? = nil, rateLimitPerUser: Int? = nil, bitrate: Int? = nil,
+                              userLimit: Int? = nil, parentID: Snowflake?? = nil) async throws -> Channel {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let topic { body["topic"] = topic as Any? ?? NSNull() }
+        if let nsfw { body["nsfw"] = nsfw }
+        if let rateLimitPerUser { body["rate_limit_per_user"] = rateLimitPerUser }
+        if let bitrate { body["bitrate"] = bitrate }
+        if let userLimit { body["user_limit"] = userLimit }
+        if let parentID { body["parent_id"] = parentID as Any? ?? NSNull() }
+        let data = try await request("PATCH", "/channels/\(channelID)", body: body)
+        return try decoder.decode(Channel.self, from: data)
+    }
+
+    public func deleteChannel(_ channelID: Snowflake) async throws {
+        _ = try await request("DELETE", "/channels/\(channelID)")
+    }
+
+    public struct ChannelPositionUpdate: Sendable {
+        public let id: Snowflake
+        public let position: Int
+        public let parentID: Snowflake??
+        public let lockPermissions: Bool?
+
+        public init(id: Snowflake, position: Int, parentID: Snowflake?? = nil, lockPermissions: Bool? = nil) {
+            self.id = id
+            self.position = position
+            self.parentID = parentID
+            self.lockPermissions = lockPermissions
+        }
+    }
+
+    /// Reorders channels/categories in a single batched Discord REST call (`PATCH /guilds/{id}/channels`).
+    public func reorderChannels(in guildID: Snowflake, updates: [ChannelPositionUpdate]) async throws {
+        guard !updates.isEmpty else { return }
+        let payload: [[String: Any]] = updates.map { item in
+            var dict: [String: Any] = ["id": item.id, "position": item.position]
+            if let parentID = item.parentID {
+                dict["parent_id"] = parentID as Any? ?? NSNull()
+            }
+            if let lockPermissions = item.lockPermissions {
+                dict["lock_permissions"] = lockPermissions
+            }
+            return dict
+        }
+        _ = try await request("PATCH", "/guilds/\(guildID)/channels", body: payload)
+    }
+
+    public func putChannelOverwrite(_ overwrite: PermissionOverwrite, in channelID: Snowflake) async throws {
+        let body: [String: Any] = [
+            "allow": overwrite.allow,
+            "deny": overwrite.deny,
+            "type": overwrite.type,
+        ]
+        _ = try await request("PUT", "/channels/\(channelID)/permissions/\(overwrite.id)", body: body)
+    }
+
+    public func deleteChannelOverwrite(_ overwriteID: Snowflake, in channelID: Snowflake) async throws {
+        _ = try await request("DELETE", "/channels/\(channelID)/permissions/\(overwriteID)")
+    }
+
+    public func createInvite(in channelID: Snowflake, maxAge: Int = 604_800, maxUses: Int = 0,
+                             temporary: Bool = false) async throws -> Invite {
+        let body: [String: Any] = [
+            "max_age": maxAge,
+            "max_uses": maxUses,
+            "temporary": temporary,
+            "unique": false,
+        ]
+        let data = try await request("POST", "/channels/\(channelID)/invites", body: body)
+        return try decoder.decode(Invite.self, from: data)
+    }
+
+    public func guildInvites(in guildID: Snowflake) async throws -> [Invite] {
+        let data = try await request("GET", "/guilds/\(guildID)/invites")
+        return try decoder.decode(LossyArray<Invite>.self, from: data).elements
+    }
+
+    public func channelInvites(in channelID: Snowflake) async throws -> [Invite] {
+        let data = try await request("GET", "/channels/\(channelID)/invites")
+        return try decoder.decode(LossyArray<Invite>.self, from: data).elements
+    }
+
+    public func deleteInvite(code: String) async throws {
+        let encoded = Self.encodeEmojiPath(code)
+        _ = try await request("DELETE", "/invites/\(encoded)")
     }
 
     /// Fresh links for attachments whose signed links have expired (Discord's links last about a day).
@@ -293,18 +469,42 @@ public actor RESTClient {
         ]]])
     }
 
+    /// The account's status and custom status as Discord stores them.
+    public func accountStatusAndCustom() async throws -> (status: String, customStatus: CustomStatusSetting?) {
+        struct Body: Decodable {
+            let status: String?
+            let customStatus: CustomStatusSetting?
+        }
+        let data = try await request("GET", "/users/@me/settings")
+        let decoded = try? decoder.decode(Body.self, from: data)
+        return (Self.knownAccountStatus(decoded?.status) ?? "online", decoded?.customStatus)
+    }
+
     /// The account's status as Discord stores it: online, idle, dnd or invisible. Anything else counts as online.
     public func accountStatus() async throws -> String {
-        struct Body: Decodable { let status: String? }
-        let data = try await request("GET", "/users/@me/settings")
-        let status = (try? decoder.decode(Body.self, from: data))?.status
-        return Self.knownAccountStatus(status) ?? "online"
+        try await accountStatusAndCustom().status
     }
 
     /// Sets only the status. The body is that one field, so the rest of the account's settings stay as they are.
     public func setAccountStatus(_ status: String) async throws {
         guard let status = Self.knownAccountStatus(status) else { return }
         _ = try await request("PATCH", "/users/@me/settings", body: ["status": status])
+    }
+
+    /// Sets or clears the account's custom status (`text`, `emoji_name`, `emoji_id`, `expires_at`).
+    public func setCustomStatus(_ customStatus: CustomStatusSetting?) async throws {
+        let payload: Any
+        if let customStatus, !customStatus.isEmpty {
+            var dict: [String: Any] = [:]
+            if let text = customStatus.text, !text.isEmpty { dict["text"] = text }
+            if let emojiName = customStatus.emojiName, !emojiName.isEmpty { dict["emoji_name"] = emojiName }
+            if let emojiId = customStatus.emojiId, !emojiId.isEmpty { dict["emoji_id"] = emojiId }
+            dict["expires_at"] = customStatus.expiresAt as Any? ?? NSNull()
+            payload = dict
+        } else {
+            payload = NSNull()
+        }
+        _ = try await request("PATCH", "/users/@me/settings", body: ["custom_status": payload])
     }
 
     private static func knownAccountStatus(_ status: String?) -> String? {
@@ -378,7 +578,7 @@ public actor RESTClient {
         try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
     }
 
-    private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil,
+    private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Any? = nil,
                          uploadFile: (url: URL, contentType: String)? = nil, attempt: Int = 0) async throws -> Data {
         let route = routeKey(method: method, path: path)
         try await waitForRouteBucket(route)

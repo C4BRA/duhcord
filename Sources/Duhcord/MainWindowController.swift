@@ -7,28 +7,80 @@ enum Place: Hashable {
     case guild(Snowflake)
 }
 
-/// The three-column window, laid out like Mail: the server sidebar, the channel list, and the messages, under a
-/// unified toolbar that carries the channel's name and topic.
+/// Container root VC hosting the 4-column NSSplitViewController (Servers | Channels | Messages | Collapsible Inspector)
+/// plus the floating translucent bottom-left Account Dock (`UI-2`) anchored smoothly across the left columns.
+@MainActor
+private final class MainRootViewController: NSViewController {
+    let split: NSSplitViewController
+    let accountBar: AccountBar
+    private let channelView: NSView
+
+    init(split: NSSplitViewController, accountBar: AccountBar, channelView: NSView) {
+        self.split = split
+        self.accountBar = accountBar
+        self.channelView = channelView
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        let root = NSView()
+        addChild(split)
+        split.view.translatesAutoresizingMaskIntoConstraints = false
+        accountBar.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(split.view)
+        root.addSubview(accountBar)
+
+        NSLayoutConstraint.activate([
+            split.view.topAnchor.constraint(equalTo: root.topAnchor),
+            split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            split.view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            accountBar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
+            accountBar.trailingAnchor.constraint(equalTo: channelView.trailingAnchor, constant: -8),
+            accountBar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
+        ])
+        view = root
+    }
+
+    @objc func toggleSidebar(_ sender: Any?) {
+        split.toggleSidebar(sender)
+    }
+}
+
+/// The native macOS window: Server sidebar, Channel list, Messages, and Collapsible Trailing Inspector
+/// (Members / Pinned Messages / Private Security), with a floating translucent bottom-left Account Dock
+/// and a unified Apple HIG toolbar.
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation, NSToolbarDelegate,
                                   NSSearchFieldDelegate {
     let session: DiscordSession
     let voice: VoiceController
+    private let split = NSSplitViewController()
     private let guildList: GuildListViewController
     private let channelList: ChannelListViewController
     private let messages: MessagesViewController
+    private let inspector: InspectorViewController
+    private let inspectorItem: NSSplitViewItem
+    private let accountBar = AccountBar()
+    private var audioPopover: NSPopover?
     private var switcher: QuickSwitcher?
     private var voiceDetails: VoiceDetailsWindowController?
+    private var serverSettingsWindows: [Snowflake: ServerSettingsWindowController] = [:]
+    private var channelSettingsWindows: [Snowflake: ChannelSettingsWindowController] = [:]
     private let profiles: ProfileController
     private let ownStatus: OwnStatus
     private var accountPopover: NSPopover?
     let privateChat: PrivateChatController
     let privateV4: PrivateV4Controller
     let uploadManager: UploadManager
-    private var governancePopover: NSPopover?
     /// Standard / Private, for the DM on screen.
     private var privateModeItem: NSToolbarItemGroup?
     private var privateSecurityItem: NSToolbarItem?
+    private var membersToolbarItem: NSToolbarItem?
+    private var pinsToolbarItem: NSToolbarItem?
     /// The toolbar's search field: finds messages in the conversation on screen (⌘F).
     private let searchItem = NSSearchToolbarItem(itemIdentifier: .search)
     private let connectionLock = ConnectionLock()
@@ -59,34 +111,50 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelList = ChannelListViewController(store: session.store, voice: voice)
         messages = MessagesViewController(session: session)
         profiles = ProfileController(session: session)
-        ownStatus = OwnStatus(session: session)
+        ownStatus = OwnStatus(session: session, initialStatus: AccountStore.lastStatus(for: AccountStore.currentID))
         privateChat = PrivateChatController(session: session)
         privateV4 = PrivateV4Controller(session: session)
         uploadManager = UploadManager(rest: session.rest, premiumTypeProvider: { [weak session] in
             session?.store.premiumType
         })
+        inspector = InspectorViewController(session: session, privateV4: privateV4, uploadManager: uploadManager)
 
-        let split = NSSplitViewController()
         let sidebar = NSSplitViewItem(sidebarWithViewController: guildList)
-        sidebar.minimumThickness = 180
-        sidebar.maximumThickness = 300
+        sidebar.minimumThickness = 175
+        sidebar.maximumThickness = 290
         sidebar.canCollapse = true
-        let channelItem = NSSplitViewItem(contentListWithViewController: channelList)
-        channelItem.minimumThickness = 200
-        channelItem.maximumThickness = 340
-        let messageItem = NSSplitViewItem(viewController: messages)
-        messageItem.minimumThickness = 360
-        [sidebar, channelItem, messageItem].forEach(split.addSplitViewItem)
 
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
+        let channelItem = NSSplitViewItem(contentListWithViewController: channelList)
+        channelItem.minimumThickness = 232
+        channelItem.maximumThickness = 340
+
+        let messageItem = NSSplitViewItem(viewController: messages)
+        messageItem.minimumThickness = 380
+
+        if #available(macOS 14, *) {
+            inspectorItem = NSSplitViewItem(inspectorWithViewController: inspector)
+            inspectorItem.minimumThickness = 240
+            inspectorItem.maximumThickness = 320
+        } else {
+            inspectorItem = NSSplitViewItem(viewController: inspector)
+            inspectorItem.minimumThickness = 240
+            inspectorItem.maximumThickness = 320
+            inspectorItem.canCollapse = true
+        }
+        inspectorItem.isCollapsed = !Settings.inspectorVisible
+
+        [sidebar, channelItem, messageItem, inspectorItem].forEach(split.addSplitViewItem)
+
+        let rootVC = MainRootViewController(split: split, accountBar: accountBar, channelView: channelList.view)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 740),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = "Duhcord"
-        window.contentViewController = split
+        window.contentViewController = rootVC
         window.toolbarStyle = .unified
-        // Tab moves between the sidebar, the channel list, the message box and the toolbar.
         window.autorecalculatesKeyViewLoop = true
-        window.setContentSize(NSSize(width: 1100, height: 700))
+        window.setContentSize(NSSize(width: 1240, height: 740))
         window.setFrameAutosaveName("DuhcordMain")
         super.init(window: window)
         window.delegate = self
@@ -102,14 +170,78 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         bannerAccessory.isHidden = true
         window.addTitlebarAccessoryViewController(bannerAccessory)
 
+        wireCallbacks()
+        NotificationCenter.default.addObserver(self, selector: #selector(updateDockBadge), name: Settings.didChange, object: nil)
+        inspector.setVisible(!inspectorItem.isCollapsed)
+        refreshAccount()
+        refreshAccountControls()
+        ownStatus.refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func wireCallbacks() {
+        // Floating AccountBar callbacks
+        accountBar.onShowAccount = { [weak self] anchor in self?.showAccountCard(from: anchor) }
+        accountBar.onMute = { [weak self] in self?.voice.toggleMute() }
+        accountBar.onDeafen = { [weak self] in self?.voice.toggleDeafen() }
+        accountBar.onInputOptions = { [weak self] anchor in self?.showAudioOptions(input: true, from: anchor) }
+        accountBar.onOutputOptions = { [weak self] anchor in self?.showAudioOptions(input: false, from: anchor) }
+
+        // Guild sidebar callbacks
         guildList.onSelect = { [weak self] place in self?.select(place: place) }
+        guildList.onMarkAllRead = { [weak self] place in
+            switch place {
+            case .directMessages: self?.session.markAllRead(guildID: nil)
+            case .guild(let id): self?.session.markAllRead(guildID: id)
+            }
+        }
+        guildList.onOpenServerSettings = { [weak self] gid in self?.openServerSettings(guildID: gid) }
+        guildList.onCreateChannel = { [weak self] gid, catID, isCat in
+            self?.presentCreateChannelSheet(guildID: gid, categoryID: catID, creatingCategory: isCat)
+        }
+        guildList.onInviteToGuild = { [weak self] gid in self?.presentInviteForGuild(gid) }
+        guildList.onEditNickname = { [weak self] gid in self?.presentEditNicknameSheet(guildID: gid) }
+        guildList.onLeaveGuild = { [weak self] gid in self?.confirmLeaveGuild(gid) }
+
+        // Channel list callbacks
         channelList.onSelect = { [weak self] channelID in self?.select(channelID: channelID) }
         channelList.onJoinVoice = { [weak self] channel in self?.voice.join(channel) }
         channelList.onShowVoiceDetails = { [weak self] in self?.showVoiceDetails() }
         channelList.onShowProfile = { [weak self] userID, guildID, rect, view in
             self?.profiles.showCard(userID: userID, guildID: guildID, relativeTo: rect, of: view)
         }
-        channelList.onShowAccount = { [weak self] anchor in self?.showAccountCard(from: anchor) }
+        channelList.onMessageUser = { [weak self] userID in self?.openDM(with: userID) }
+        channelList.onMarkRead = { [weak self] channelID in self?.session.markRead(channelID: channelID) }
+        channelList.onMarkGuildRead = { [weak self] gid in self?.session.markAllRead(guildID: gid) }
+        channelList.onMissingNames = { [weak session] guildID, userIDs in
+            session?.requestMemberNames(guildID: guildID, userIDs: userIDs)
+        }
+        channelList.onOpenServerSettings = { [weak self] gid in self?.openServerSettings(guildID: gid) }
+        channelList.onOpenPrivateSecurity = { [weak self] in self?.openInspector(mode: .privateSecurity) }
+        channelList.onCreateChannel = { [weak self] gid, catID, isCat in
+            self?.presentCreateChannelSheet(guildID: gid, categoryID: catID, creatingCategory: isCat)
+        }
+        channelList.onEditChannel = { [weak self] chID in self?.openChannelSettings(channelID: chID) }
+        channelList.onDeleteChannel = { [weak self] chID in self?.confirmDeleteChannel(chID) }
+        channelList.onInviteToChannel = { [weak self] chID in self?.presentInviteSheet(channelID: chID) }
+        channelList.onInviteToGuild = { [weak self] gid in self?.presentInviteForGuild(gid) }
+        channelList.onEditServerNickname = { [weak self] gid in self?.presentEditNicknameSheet(guildID: gid) }
+        channelList.onLeaveGuild = { [weak self] gid in self?.confirmLeaveGuild(gid) }
+        channelList.onReorderChannels = { [weak self] gid, updates in self?.reorderChannels(guildID: gid, updates: updates) }
+        channelList.isPrivateE2EEChannel = { [weak self] chID in
+            self?.privateV4.isChannelPrivate(chID) == true
+        }
+
+        // Inspector callbacks
+        inspector.onShowProfile = { [weak self] userID, guildID, rect, view in
+            self?.profiles.showCard(userID: userID, guildID: guildID, relativeTo: rect, of: view)
+        }
+        inspector.onMessageUser = { [weak self] userID in self?.openDM(with: userID) }
+        inspector.onMentionUser = { [weak self] userID in self?.messages.insertMention(userID: userID) }
+        inspector.onJumpToMessage = { [weak self] msgID in self?.messages.jumpToMessage(msgID) }
+
+        // Own status & Profiles
         ownStatus.onChange = { [weak self] in self?.refreshAccount() }
         messages.onShowProfile = { [weak self] userID, guildID, rect, view in
             self?.profiles.showCard(userID: userID, guildID: guildID, relativeTo: rect, of: view)
@@ -123,6 +255,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             }) else { return false }
             return self.privateChat.mode(for: dm.id) != .standard
         }
+        profiles.onOpenGuild = { [weak self] guildID in
+            self?.select(place: .guild(guildID))
+            self?.window?.makeKeyAndOrderFront(nil)
+        }
+        profiles.onOpenDM = { [weak self] userID in self?.openDM(with: userID) }
+
+        // Private v3 / v4 / Uploads
         messages.privateChat = privateChat
         messages.privateV4 = privateV4
         messages.uploadManager = uploadManager
@@ -138,42 +277,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             guard let self else { return }
             if channelID == nil || channelID == self.session.store.focusedChannelID {
                 self.messages.privateChanged()
-                if let vc = self.governancePopover?.contentViewController as? PrivateGovernanceViewController {
-                    vc.rebuild()
-                }
+                self.inspector.privateDidUpdate()
             }
+            self.channelList.reload()
             self.refreshPrivateModeItem()
         }
         uploadManager.onUpdate = { [weak self] _, _ in
-            guard let self else { return }
-            if let vc = self.governancePopover?.contentViewController as? PrivateGovernanceViewController {
-                vc.rebuild()
-            }
+            self?.inspector.privateDidUpdate()
         }
-        profiles.onOpenGuild = { [weak self] guildID in
-            self?.select(place: .guild(guildID))
-            self?.window?.makeKeyAndOrderFront(nil)
-        }
-        profiles.onOpenDM = { [weak self] userID in self?.openDM(with: userID) }
-        channelList.onMessageUser = { [weak self] userID in self?.openDM(with: userID) }
-        channelList.onMarkRead = { [weak self] channelID in self?.session.markRead(channelID: channelID) }
-        guildList.onMarkAllRead = { [weak self] place in
-            switch place {
-            case .directMessages: self?.session.markAllRead(guildID: nil)
-            case .guild(let id): self?.session.markAllRead(guildID: id)
-            }
-        }
-        channelList.onMissingNames = { [weak session] guildID, userIDs in
-            session?.requestMemberNames(guildID: guildID, userIDs: userIDs)
-        }
+
+        // Voice
         voice.onChange = { [weak self] in
             guard let self else { return }
             self.channelList.voiceChanged()
+            self.refreshAccountControls()
             self.refreshVoiceToolbar()
-            // The details belong to one call; they close when it ends.
             if !self.voice.isInCall { self.voiceDetails?.close() }
         }
         voice.onProblem = { [weak self] title, detail in self?.showVoiceProblem(title: title, detail: detail) }
+
+        // Store events
         session.store.onChange = { [weak self] change in self?.handle(change) }
         session.store.onRawMessage = { [weak self] message in
             self?.privateChat.ingest(message)
@@ -192,12 +315,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         session.store.onPinsUpdated = { [weak self] channelID in
             self?.privateV4.bootstrapFromPins(in: channelID)
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(updateDockBadge), name: Settings.didChange, object: nil)
-        refreshAccount()
-        ownStatus.refresh()
     }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
 
     func reload() {
         privateV4.unlockIfNeeded()
@@ -208,17 +326,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         refreshAccount()
     }
 
-    /// The account bar, and the profile card when it's open. The card redraws on the next turn so a status
-    /// change doesn't rebuild the menu while it's still handling the click.
+    // MARK: - Account Dock & Popovers
+
     private func refreshAccount() {
-        channelList.updateAccount(user: session.store.me, choice: ownStatus.choice)
+        accountBar.update(user: session.store.me, choice: ownStatus.choice, customStatus: ownStatus.customStatus)
+        refreshAccountControls()
         guard accountPopover?.isShown == true,
               let card = accountPopover?.contentViewController as? AccountCardViewController else { return }
         DispatchQueue.main.async { card.render() }
     }
 
+    private func refreshAccountControls() {
+        accountBar.updateAudio(muted: voice.muted, deafened: voice.deafened,
+                               serverMuted: voice.serverMuted, serverDeafened: voice.serverDeafened)
+    }
+
+    private func showAudioOptions(input: Bool, from anchor: NSView) {
+        accountPopover?.close()
+        audioPopover?.close()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = AudioOptionsViewController(input: input)
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        audioPopover = popover
+    }
+
     private func showAccountCard(from anchor: NSView) {
-        channelList.closePopovers()
+        audioPopover?.close()
         let card: AccountCardViewController
         if let existing = accountPopover?.contentViewController as? AccountCardViewController {
             card = existing
@@ -229,63 +363,215 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 guard let id = self?.session.store.me?.id else { return }
                 self?.profiles.showFullProfile(userID: id, guildID: nil)
             }
+            created.onEditServerNickname = { [weak self] gid in
+                self?.accountPopover?.close()
+                self?.presentEditNicknameSheet(guildID: gid)
+            }
             let popover = NSPopover()
             popover.behavior = .transient
             popover.contentViewController = created
             accountPopover = popover
             card = created
         }
+        if case .guild(let gid) = place {
+            card.currentGuildID = gid
+        } else {
+            card.currentGuildID = nil
+        }
         card.render()
         accountPopover?.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
     }
+
+    // MARK: - Server & Channel Management Windows / Sheets (`UI-1`, `UI-3`)
+
+    private func openServerSettings(guildID: Snowflake, pane: ServerSettingsWindowController.Pane = .overview) {
+        if let existing = serverSettingsWindows[guildID] {
+            existing.selectPane(pane)
+            existing.showWindow(nil)
+            return
+        }
+        let controller = ServerSettingsWindowController(guildID: guildID, session: session, initialPane: pane)
+        controller.onClose = { [weak self] in self?.serverSettingsWindows[guildID] = nil }
+        controller.onOpenPrivateGovernance = { [weak self] in
+            self?.window?.makeKeyAndOrderFront(nil)
+            self?.openInspector(mode: .privateSecurity)
+        }
+        controller.onCreateInvite = { [weak self] chID in self?.presentInviteSheet(channelID: chID) }
+        serverSettingsWindows[guildID] = controller
+        controller.showWindow(nil)
+    }
+
+    private func openChannelSettings(channelID: Snowflake) {
+        if let existing = channelSettingsWindows[channelID] {
+            existing.showWindow(nil)
+            return
+        }
+        let controller = ChannelSettingsWindowController(channelID: channelID, session: session)
+        controller.onClose = { [weak self] in self?.channelSettingsWindows[channelID] = nil }
+        channelSettingsWindows[channelID] = controller
+        controller.showWindow(nil)
+    }
+
+    private func presentCreateChannelSheet(guildID: Snowflake, categoryID: Snowflake?, creatingCategory: Bool) {
+        guard let parentVC = window?.contentViewController else { return }
+        let sheet = CreateChannelSheetController(guildID: guildID, categoryID: categoryID,
+                                                 creatingCategory: creatingCategory, session: session)
+        parentVC.presentAsSheet(sheet)
+    }
+
+    private func presentInviteSheet(channelID: Snowflake) {
+        guard let parentVC = window?.contentViewController else { return }
+        let sheet = InviteSheetController(channelID: channelID, session: session)
+        parentVC.presentAsSheet(sheet)
+    }
+
+    private func presentInviteForGuild(_ guildID: Snowflake) {
+        let targetID: Snowflake?
+        if let focused = session.store.focusedChannelID,
+           session.store.channel(focused)?.guildId == guildID,
+           session.store.canCreateInvite(in: focused) {
+            targetID = focused
+        } else {
+            targetID = session.store.channelList(guildID: guildID).compactMap { item -> Snowflake? in
+                switch item {
+                case .channel(let c), .voiceChannel(let c):
+                    return session.store.canCreateInvite(in: c.id) ? c.id : nil
+                case .category:
+                    return nil
+                }
+            }.first
+        }
+        guard let targetID else { NSSound.beep(); return }
+        presentInviteSheet(channelID: targetID)
+    }
+
+    private func presentEditNicknameSheet(guildID: Snowflake) {
+        guard let parentVC = window?.contentViewController else { return }
+        let sheet = EditNicknameSheetController(guildID: guildID, session: session)
+        parentVC.presentAsSheet(sheet)
+    }
+
+    private func confirmDeleteChannel(_ channelID: Snowflake) {
+        guard let window, let ch = session.store.channel(channelID) else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Delete “\(ch.displayName)”?"
+        alert.informativeText = "This permanently deletes the \(ch.kind == .category ? "category" : "channel") for everyone."
+        alert.addButton(withTitle: "Delete").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            Task { @MainActor in
+                do {
+                    try await self.session.rest.deleteChannel(channelID)
+                } catch {
+                    self.showVoiceProblem(title: "Couldn't delete channel", detail: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func confirmLeaveGuild(_ guildID: Snowflake) {
+        guard let window, let guild = session.store.guilds[guildID] else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Leave “\(guild.name)”?"
+        alert.informativeText = "You won't be able to rejoin unless you receive a new invite."
+        alert.addButton(withTitle: "Leave Server").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            Task { @MainActor in
+                do {
+                    try await self.session.rest.leaveGuild(guildID)
+                } catch {
+                    self.showVoiceProblem(title: "Couldn't leave server", detail: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func reorderChannels(guildID: Snowflake, updates: [RESTClient.ChannelPositionUpdate]) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.session.rest.reorderChannels(in: guildID, updates: updates)
+            } catch {
+                self.channelList.reload()
+                self.showVoiceProblem(title: "Couldn't reorder channels", detail: error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Collapsible Trailing Inspector (`UI-4`, `M-08`)
+
+    private func toggleInspector(mode: InspectorViewController.Mode) {
+        if !inspectorItem.isCollapsed && inspector.mode == mode {
+            setInspectorVisible(false)
+        } else {
+            openInspector(mode: mode)
+        }
+    }
+
+    private func openInspector(mode: InspectorViewController.Mode) {
+        inspector.showMode(mode)
+        setInspectorVisible(true)
+    }
+
+    private func setInspectorVisible(_ visible: Bool) {
+        inspectorItem.animator().isCollapsed = !visible
+        Settings.inspectorVisible = visible
+        inspector.setVisible(visible)
+    }
+
+    @objc func toggleMembersInspector(_ sender: Any?) { toggleInspector(mode: .members) }
+    @objc func togglePinsInspector(_ sender: Any?) { toggleInspector(mode: .pins) }
+    @objc func showPrivateGovernance(_ sender: Any?) { toggleInspector(mode: .privateSecurity) }
+
+    // MARK: - Lock / Teardown
 
     var isLocked: Bool { connectionLock.isShown }
 
     func lock(title: String, detail: String, retry: @escaping () -> Void) {
         guard let window else { return }
         switcher = nil
-        // Nothing stays usable while locked: profiles (and their message boxes) and the call details close too.
         profiles.closeAll()
         accountPopover?.close()
-        channelList.closePopovers()
+        audioPopover?.close()
         voiceDetails?.close()
-        // Decrypted images and active videos don't stay on screen or in memory while the rest of the app is locked.
+        serverSettingsWindows.values.forEach { $0.close() }
+        channelSettingsWindows.values.forEach { $0.close() }
         PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
         PrivateImageLoader.shared.reset()
         privateChat.clearOpened()
         privateV4.lock()
-        governancePopover?.close()
-        // Without the main connection Discord drops the call anyway; don't leave it half-running.
         voice.leave()
         connectionLock.show(over: window, title: title, detail: detail, onRetry: retry)
     }
 
     func unlock() { connectionLock.hide() }
 
-    /// This account is going away (switched from, logged out): its call ends and every window it opened closes.
     func closeAll() {
         switcher = nil
         messages.cancelAllJobs()
         profiles.closeAll()
         accountPopover?.close()
-        channelList.closePopovers()
+        audioPopover?.close()
         voiceDetails?.close()
+        serverSettingsWindows.values.forEach { $0.close() }
+        channelSettingsWindows.values.forEach { $0.close() }
         voice.leave()
         connectionLock.hide()
-        // Decrypted private images, active videos, and revealed markers stay with the account they belong to.
         PlaybackCoordinator.shared.stopAll()
         PrivateImagePreview.closeAll()
         PrivateImageLoader.shared.reset()
         privateChat.clearOpened()
         privateV4.lock()
-        governancePopover?.close()
         MediaView.resetRevealed()
         close()
     }
 
-    /// Keyboard shortcuts are off while locked. Mute and deafen follow the account bar, including outside a
-    /// call. Leave only works in a call.
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard !isLocked else { return false }
         switch menuItem.action {
@@ -296,6 +582,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             menuItem.state = privateChat.mode(for: channelID) == .private ? .on : .off
             let status = privateChat.status(for: channelID)
             return status != .unavailable && status != .locked
+        case #selector(toggleMembersInspector(_:)):
+            menuItem.state = (!inspectorItem.isCollapsed && inspector.mode == .members) ? .on : .off
+            return true
+        case #selector(togglePinsInspector(_:)):
+            menuItem.state = (!inspectorItem.isCollapsed && inspector.mode == .pins) ? .on : .off
+            return session.store.focusedChannelID != nil
         case #selector(toggleMute(_:)):
             menuItem.title = voice.muted ? "Unmute" : "Mute"
             return true
@@ -309,7 +601,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
     }
 
-    /// Shows the info bar under the toolbar, or hides it when `text` is nil.
+    // MARK: - Banners & Status
+
     func showBanner(_ text: String?, tone: BannerView.Tone = .info, action: String? = nil, handler: (() -> Void)? = nil) {
         bannerContent = text.map { BannerContent(text: $0, tone: tone, action: action, handler: handler) }
         if offlineRetry == nil { showBannerContent() }
@@ -339,7 +632,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         bannerAccessory.isHidden = false
     }
 
-    /// An "Update" button in the toolbar while an update is waiting, the way macOS apps flag them quietly.
     func setUpdateAvailable(_ handler: (() -> Void)?) {
         updateHandler = handler
         guard let toolbar = window?.toolbar else { return }
@@ -353,7 +645,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     @objc private func updateClicked(_ sender: Any?) { updateHandler?() }
 
-    /// Shows the DM with someone, opening it on Discord's side first if there isn't one yet.
     private func openDM(with userID: Snowflake) {
         session.directMessageChannel(with: userID) { [weak self] channelID in
             guard let self, let channelID else { return }
@@ -363,7 +654,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
     }
 
-    /// The title says what happened, the detail why or what to do, as Apple's alert guidelines ask.
     private func showVoiceProblem(title: String, detail: String) {
         guard let window, window.attachedSheet == nil else { return }
         let alert = NSAlert()
@@ -372,13 +662,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         alert.beginSheetModal(for: window)
     }
 
-    /// A connection status ("Reconnecting…") shown as the window subtitle in place of the topic.
     func setStatus(_ text: String?) {
         status = text
         updateTitle()
     }
 
-    /// The window title is the channel's name; the subtitle is its topic, or where it is.
     private func updateTitle() {
         guard let window else { return }
         let channel = session.store.focusedChannelID.flatMap { session.store.channel($0) }
@@ -394,10 +682,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         switch change {
         case .guilds:
             guildList.reload()
+            channelList.reload()
             refreshAccount()
         case .channels(let guildID):
             messages.channelsChanged()
-            // nil means "everything" (READY) or a DM channel changed.
             if guildID == nil || place == .guild(guildID!) {
                 channelList.reload()
                 updateTitle()
@@ -407,17 +695,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             if place == .guild(guildID) { channelList.voiceMembersChanged() }
         case .presence(let userID):
             profiles.presenceChanged(userID)
+            inspector.presenceDidUpdate(userID: userID)
             if userID == session.store.me?.id {
                 refreshAccount()
             } else {
                 channelList.refreshPresence(userID)
             }
+        case .memberList(let guildID):
+            inspector.memberListDidUpdate(guildID: guildID)
+        case .pins(let channelID):
+            inspector.pinsDidUpdate(channelID: channelID)
         case .messages(let channelID):
-            // Handshakes in a DM set up private chat; read them before showing the messages.
             privateChat.scan(channelID: channelID)
             messages.messagesChanged(in: channelID)
         case .unread:
-            // A burst of events (a busy channel, READY's backlog) becomes one refresh at the end of this run-loop turn.
             guard !indicatorRefreshPending else { return }
             indicatorRefreshPending = true
             DispatchQueue.main.async { [weak self] in
@@ -447,12 +738,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             select(channelID: first)
         } else {
             messages.show(channelID: nil)
+            inspector.setChannel(nil)
             updateTitle()
         }
     }
 
     private func select(channelID: Snowflake) {
-        // A search belongs to the conversation it was typed in.
         if !searchItem.searchField.stringValue.isEmpty {
             searchItem.searchField.stringValue = ""
             messages.filterText = ""
@@ -461,13 +752,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelList.select(channelID)
         messages.show(channelID: channelID)
         session.open(channelID: channelID)
+        inspector.setChannel(channelID)
         privateChat.scan(channelID: channelID)
         privateV4.scan(channelID: channelID)
         refreshPrivateModeItem()
         updateTitle()
     }
 
-    /// Jumps to any channel, switching the guild column if needed.
     func jump(to channelID: Snowflake) {
         guard let channel = session.store.channel(channelID) else { return }
         let target: Place = channel.guildId.map { .guild($0) } ?? .directMessages
@@ -486,7 +777,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     // MARK: - Private messaging
 
-    /// The toggle follows the DM on screen: off for servers and group DMs, and on macOS 13, which lacks HPKE.
     private func refreshPrivateModeItem() {
         guard let item = privateModeItem else { return }
         let channelID = session.store.focusedChannelID
@@ -510,7 +800,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         setPrivateMode(sender.selectedIndex == 1)
     }
 
-    /// View → Private Messages (⌥⌘P): the same switch from the keyboard.
     @objc func togglePrivateMessages(_ sender: Any?) {
         guard let channelID = session.store.focusedChannelID else { return }
         setPrivateMode(privateChat.mode(for: channelID) != .private)
@@ -523,7 +812,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             refreshPrivateModeItem()
             return
         }
-        // The first time with someone, say what will happen: a visible message goes to them.
         if on, case .waiting = privateChat.status(for: channelID), !privateChat.hasRequest(in: channelID),
            let window, let name = privateChat.peer(in: channelID)?.displayName {
             let alert = NSAlert()
@@ -542,7 +830,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         privateChat.setMode(on ? .private : .standard, for: channelID)
     }
 
-    /// ⌘F: search the messages loaded in this conversation.
     @objc func findInConversation(_ sender: Any?) {
         if !(window?.toolbar?.isVisible ?? true) { window?.toolbar?.isVisible = true }
         searchItem.beginSearchInteraction()
@@ -555,28 +842,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     func searchFieldDidEndSearching(_ sender: NSSearchField) {
         messages.filterText = ""
-    }
-
-    @objc func showPrivateGovernance(_ sender: Any?) {
-        guard let channelID = session.store.focusedChannelID, let contentView = window?.contentView else { return }
-        if governancePopover?.isShown == true {
-            governancePopover?.close()
-            return
-        }
-        privateV4.unlockIfNeeded()
-        privateV4.refreshSummary(for: channelID)
-        let vc = PrivateGovernanceViewController(
-            channelID: channelID,
-            store: session.store,
-            controller: privateV4,
-            uploadManager: uploadManager
-        )
-        let pop = NSPopover()
-        pop.contentViewController = vc
-        pop.behavior = .transient
-        governancePopover = pop
-        let anchor = NSRect(x: contentView.bounds.maxX - 180, y: contentView.bounds.maxY - 8, width: 1, height: 1)
-        pop.show(relativeTo: anchor, of: contentView, preferredEdge: .minY)
     }
 
     @objc func selectPreviousChannel(_ sender: Any?) { step(by: -1) }
@@ -657,7 +922,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func leaveVoice(_ sender: Any?) { voice.leave() }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .privateSecurity, .privateMode, .jumpTo, .search]
+        [
+            .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace,
+            .privateMode, .jumpTo, .search,
+            .pins, .privateSecurity, .members,
+        ]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -666,6 +935,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id == .sidebarTrackingSeparator {
+            return NSTrackingSeparatorToolbarItem(identifier: id, splitView: split.splitView, dividerIndex: 0)
+        }
         if id == .privateMode {
             let group = NSToolbarItemGroup(itemIdentifier: .privateMode, titles: ["Standard", "Private"],
                                            selectionMode: .selectOne, labels: ["Standard", "Private"],
@@ -690,6 +962,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         item.target = self
         item.isBordered = true
         switch id {
+        case .pins:
+            item.label = "Pinned Messages"
+            item.toolTip = "Pinned Messages (⇧⌘P)"
+            item.image = NSImage(systemSymbolName: "pin", accessibilityDescription: "Pinned Messages")
+            item.action = #selector(togglePinsInspector(_:))
+            pinsToolbarItem = item
+        case .members:
+            item.label = "Members"
+            item.toolTip = "Toggle Members List (⌥⌘M)"
+            item.image = NSImage(systemSymbolName: "person.2", accessibilityDescription: "Members List")
+            item.action = #selector(toggleMembersInspector(_:))
+            membersToolbarItem = item
         case .privateSecurity:
             item.label = "Private Security"
             item.toolTip = "Private Mode (MLS + Post-Quantum X-Wing), Roster & Governance"
@@ -725,6 +1009,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 extension NSToolbarItem.Identifier {
     static let jumpTo = Self("jumpTo")
     static let search = Self("search")
+    static let pins = Self("pins")
+    static let members = Self("members")
     static let privateMode = Self("privateMode")
     static let privateSecurity = Self("privateSecurity")
     static let update = Self("update")

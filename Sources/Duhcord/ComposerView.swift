@@ -19,6 +19,10 @@ final class ComposerView: NSView, NSTextViewDelegate {
     }
     /// Whether Return sends with no text (images are attached).
     var canSendEmpty: (() -> Bool)?
+    /// Called when Up Arrow is pressed in an empty composer (quick-edit last own message).
+    var onUpArrowEmpty: (() -> Void)?
+    /// Called when Escape is pressed (cancels reply or edit banner).
+    var onEscape: (() -> Void)?
 
     let textView = PlaceholderTextView()
     private let scrollView = NSScrollView()
@@ -132,6 +136,12 @@ final class ComposerView: NSView, NSTextViewDelegate {
 
     func focus() { window?.makeFirstResponder(textView) }
 
+    func insertText(_ snippet: String) {
+        textView.insertText(snippet, replacementRange: textView.selectedRange())
+        updateHeight()
+        focus()
+    }
+
     // MARK: - NSTextViewDelegate
 
     func textDidChange(_ notification: Notification) {
@@ -141,6 +151,14 @@ final class ComposerView: NSView, NSTextViewDelegate {
     }
 
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.cancelOperation(_:)), let onEscape {
+            onEscape()
+            return true
+        }
+        if selector == #selector(NSResponder.moveUp(_:)), textView.string.isEmpty, let onUpArrowEmpty {
+            onUpArrowEmpty()
+            return true
+        }
         guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
         let flags = NSApp.currentEvent?.modifierFlags ?? []
         if flags.contains(.shift) || flags.contains(.option) {

@@ -1,31 +1,43 @@
 import AppKit
 import DuhcordCore
 
-/// The middle column: text and voice channels under their categories, or the DM list. Who's in each voice
-/// channel is listed under it. A call shows the voice bar, and the account bar stays under that.
+private extension NSPasteboard.PasteboardType {
+    static let duhcordChannelRow = NSPasteboard.PasteboardType("com.duhcord.channel-row")
+}
+
+/// The middle column: server header menu (for guilds), collapsible categories with `+` create buttons,
+/// text and voice channels with private lock badges, hover-revealed Invite/Edit actions, drag-and-drop
+/// reordering, voice occupants, and the floating voice bar above the bottom Account Dock.
 @MainActor
 final class ChannelListViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     var onSelect: ((Snowflake) -> Void)?
     var onJoinVoice: ((Channel) -> Void)?
-    /// "Mark as Read" on a channel.
     var onMarkRead: ((Snowflake) -> Void)?
-    /// "Message" on someone in a voice channel: open the DM with them.
+    var onMarkGuildRead: ((Snowflake) -> Void)?
     var onMessageUser: ((Snowflake) -> Void)?
-    /// Someone in a voice channel was clicked: show their profile card beside `rect` in `view`.
     var onShowProfile: ((_ userID: Snowflake, _ guildID: Snowflake?, _ rect: NSRect, _ view: NSView) -> Void)?
-    /// "Voice Connected" in the voice bar was clicked.
     var onShowVoiceDetails: (() -> Void)?
-    /// The account bar's name or picture was clicked.
-    var onShowAccount: ((NSView) -> Void)?
-    /// People in voice channels whose names we don't know yet.
     var onMissingNames: ((Snowflake, [Snowflake]) -> Void)?
+
+    // Server & Channel management callbacks (`UI-1`, `UI-3`)
+    var onOpenServerSettings: ((Snowflake) -> Void)?
+    var onOpenPrivateSecurity: (() -> Void)?
+    var onCreateChannel: ((_ guildID: Snowflake, _ categoryID: Snowflake?, _ creatingCategory: Bool) -> Void)?
+    var onEditChannel: ((Snowflake) -> Void)?
+    var onDeleteChannel: ((Snowflake) -> Void)?
+    var onInviteToChannel: ((Snowflake) -> Void)?
+    var onInviteToGuild: ((Snowflake) -> Void)?
+    var onEditServerNickname: ((Snowflake) -> Void)?
+    var onLeaveGuild: ((Snowflake) -> Void)?
+    var onReorderChannels: ((_ guildID: Snowflake, _ updates: [RESTClient.ChannelPositionUpdate]) -> Void)?
+    /// Returns true if a channel has active Tier 3/4 Duhcord Private Mode encryption.
+    var isPrivateE2EEChannel: ((Snowflake) -> Bool)?
 
     private enum Row {
         case item(ChannelListItem)
         /// Someone in the voice channel above.
         case member(VoiceState, guildID: Snowflake)
 
-        /// Identity for telling whether the list's shape changed.
         var key: String {
             switch self {
             case .item(.category(let c)), .item(.channel(let c)), .item(.voiceChannel(let c)): return c.id
@@ -36,17 +48,17 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
 
     private let store: Store
     private let voice: VoiceController
-    private let titleLabel = NSTextField(labelWithString: "")
+    private let serverHeader = ServerHeaderButton()
     private let table = KeyTableView()
+    private let scroll = VerticalScrollView()
     private let emptyLabel = NSTextField(labelWithString: "")
     private let voiceBar = VoiceBar()
-    private let accountBar = AccountBar()
-    private var audioPopover: NSPopover?
     private var place: Place = .directMessages
     private var items: [ChannelListItem] = []
     private var rows: [Row] = []
+    private var collapsedCategories: Set<Snowflake> = Settings.collapsedCategories
     private var suppressSelection = false
-    private var listToAccount: NSLayoutConstraint!
+    private var listToBottom: NSLayoutConstraint!
     private var listToBar: NSLayoutConstraint!
 
     /// Text channel IDs in display order, for keyboard navigation.
@@ -77,32 +89,24 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         table.delegate = self
         table.target = self
         table.action = #selector(rowClicked)
-        // Return joins the selected voice channel or opens the selected person's profile, so both work from the
-        // keyboard too.
+        table.registerForDraggedTypes([.duhcordChannelRow])
+        table.setDraggingSourceOperationMask(.move, forLocal: true)
         table.onReturn = { [weak self] in self?.activateSelectedRow() }
 
-        let scroll = VerticalScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: AccountBar.height + 16, right: 0)
 
-        titleLabel.font = Theme.boldFont
-        titleLabel.lineBreakMode = .byTruncatingTail
+        serverHeader.onClick = { [weak self] anchor in self?.showServerMenu(from: anchor) }
 
         voiceBar.isHidden = true
         voiceBar.onMute = { [weak self] in self?.voice.toggleMute() }
         voiceBar.onDeafen = { [weak self] in self?.voice.toggleDeafen() }
         voiceBar.onLeave = { [weak self] in self?.voice.leave() }
         voiceBar.onShowDetails = { [weak self] in self?.onShowVoiceDetails?() }
-        accountBar.onMute = { [weak self] in self?.voice.toggleMute() }
-        accountBar.onDeafen = { [weak self] in self?.voice.toggleDeafen() }
-        accountBar.onShowAccount = { [weak self] anchor in
-            self?.audioPopover?.close()
-            self?.onShowAccount?(anchor)
-        }
-        accountBar.onInputOptions = { [weak self] anchor in self?.showAudioOptions(input: true, from: anchor) }
-        accountBar.onOutputOptions = { [weak self] anchor in self?.showAudioOptions(input: false, from: anchor) }
 
         let container = NSVisualEffectView()
         container.material = .sidebar
@@ -110,45 +114,47 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
         emptyLabel.isHidden = true
-        [titleLabel, scroll, voiceBar, accountBar, emptyLabel].forEach {
+
+        [serverHeader, scroll, voiceBar, emptyLabel].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview($0)
         }
-        // Both bars are always laid out at full width. While the voice bar is hidden the list runs over its
-        // space and stops at the account bar. (A stack view here left a bar half-width until the window was resized.)
-        listToAccount = scroll.bottomAnchor.constraint(equalTo: accountBar.topAnchor)
-        listToBar = scroll.bottomAnchor.constraint(equalTo: voiceBar.topAnchor)
+
+        // Leave clean space at the bottom for the floating translucent AccountBar.
+        let dockClearance = AccountBar.height + 14
+        listToBottom = scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        listToBar = scroll.bottomAnchor.constraint(equalTo: voiceBar.topAnchor, constant: -6)
+
         NSLayoutConstraint.activate([
-            titleLabel.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: Theme.Spacing.group),
-            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Theme.Spacing.group),
-            titleLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Theme.Spacing.group),
-            scroll.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: Theme.Spacing.related),
+            serverHeader.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 6),
+            serverHeader.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            serverHeader.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            serverHeader.heightAnchor.constraint(equalToConstant: 30),
+
+            scroll.topAnchor.constraint(equalTo: serverHeader.bottomAnchor, constant: 4),
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            voiceBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            voiceBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            voiceBar.bottomAnchor.constraint(equalTo: accountBar.topAnchor),
-            accountBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            accountBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            accountBar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
+            voiceBar.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            voiceBar.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            voiceBar.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -dockClearance),
+
             emptyLabel.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             emptyLabel.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -2 * Theme.Spacing.edge),
-            listToAccount,
+            listToBottom,
         ])
         view = container
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged), name: Settings.didChange, object: nil)
     }
 
     @objc private func settingsChanged() {
-        guard table.rowSizeStyle != Theme.listRowSize else { return }
-        table.rowSizeStyle = Theme.listRowSize
+        if table.rowSizeStyle != Theme.listRowSize {
+            table.rowSizeStyle = Theme.listRowSize
+        }
         reload()
     }
 
-    /// Keeps the column fitted to the list after layout changes. AppKit does the sizing so the source list's row
-    /// insets are taken into account; setting the column to the full visible width made cells wider than their
-    /// rows and clipped anything on the right (mute icons, mention badges).
     override func viewDidLayout() {
         super.viewDidLayout()
         table.sizeLastColumnToFit()
@@ -162,10 +168,11 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
     func reload() {
         switch place {
         case .directMessages:
-            titleLabel.stringValue = "Direct Messages"
+            serverHeader.configure(title: "Direct Messages", interactive: false)
             items = store.privateChannels.map { .channel($0) }
         case .guild(let id):
-            titleLabel.stringValue = store.guilds[id]?.name ?? ""
+            let name = store.guilds[id]?.name ?? ""
+            serverHeader.configure(title: name, interactive: !name.isEmpty)
             items = store.channelList(guildID: id)
         }
         rows = buildRows()
@@ -176,8 +183,6 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         refreshVoiceBar()
     }
 
-    /// Someone joined, left, muted or got a name in a voice channel of the guild on screen. Updates in place
-    /// without moving the scroll position, and only reloads the table if rows came or went.
     func voiceMembersChanged() {
         guard case .guild = place else { return }
         let oldKeys = rows.map(\.key)
@@ -192,21 +197,45 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
 
     private func buildRows() -> [Row] {
         var unnamed: [Snowflake: [Snowflake]] = [:]
-        let built = items.flatMap { item -> [Row] in
-            guard case .voiceChannel(let channel) = item, let guildID = channel.guildId else { return [.item(item)] }
-            let members = store.voiceStates(in: channel.id, guildID: guildID)
-            unnamed[guildID, default: []] += members.filter { knownName(of: $0, in: guildID) == nil }.map(\.userId)
-            let sorted = members.sorted {
-                name(of: $0, in: guildID).localizedCaseInsensitiveCompare(name(of: $1, in: guildID)) == .orderedAscending
+        var built: [Row] = []
+        var activeCategoryCollapsed = false
+
+        for item in items {
+            switch item {
+            case .category(let cat):
+                activeCategoryCollapsed = collapsedCategories.contains(cat.id)
+                built.append(.item(item))
+
+            case .channel(let ch):
+                // Collapsed categories still reveal focused channels or channels with unread mentions.
+                if activeCategoryCollapsed && ch.parentId != nil {
+                    let keep = ch.id == store.focusedChannelID || store.mentionCount(ch.id) > 0 || store.isUnread(ch.id)
+                    guard keep else { continue }
+                }
+                built.append(.item(item))
+
+            case .voiceChannel(let ch):
+                guard let guildID = ch.guildId else {
+                    built.append(.item(item))
+                    continue
+                }
+                let members = store.voiceStates(in: ch.id, guildID: guildID)
+                if activeCategoryCollapsed && ch.parentId != nil && members.isEmpty && ch.id != voice.channelID {
+                    continue
+                }
+                unnamed[guildID, default: []] += members.filter { knownName(of: $0, in: guildID) == nil }.map(\.userId)
+                let sorted = members.sorted {
+                    name(of: $0, in: guildID).localizedCaseInsensitiveCompare(name(of: $1, in: guildID)) == .orderedAscending
+                }
+                built.append(.item(item))
+                built.append(contentsOf: sorted.map { .member($0, guildID: guildID) })
             }
-            return [.item(item)] + sorted.map { .member($0, guildID: guildID) }
         }
         for (guildID, userIDs) in unnamed where !userIDs.isEmpty { onMissingNames?(guildID, userIDs) }
         return built
     }
 
     func refreshIndicators() {
-        // DM order follows activity, so it can change with any new message.
         if place == .directMessages, channelIDs != store.privateChannels.map(\.id) {
             reload()
             return
@@ -214,20 +243,11 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         refreshVisibleRows()
     }
 
-    /// The call's status, mute state or who's talking changed.
     func voiceChanged() {
         refreshVisibleRows()
         refreshVoiceBar()
-        refreshAccountControls()
     }
 
-    /// The signed-in account's picture and status line.
-    func updateAccount(user: User?, choice: OwnStatus.Choice) {
-        accountBar.update(user: user, choice: choice)
-        refreshAccountControls()
-    }
-
-    /// A friend's status changed. Only the direct-message rows on screen are redrawn.
     func refreshPresence(_ userID: Snowflake) {
         guard place == .directMessages else { return }
         table.enumerateAvailableRowViews { rowView, row in
@@ -237,8 +257,6 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
             configure(cell, rows[row])
         }
     }
-
-    func closePopovers() { audioPopover?.close() }
 
     func select(_ channelID: Snowflake, scroll: Bool = true) {
         guard let row = rows.firstIndex(where: { if case .item(.channel(let c)) = $0 { return c.id == channelID } else { return false } })
@@ -272,22 +290,90 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
     private func showVoiceBar(_ show: Bool) {
         guard voiceBar.isHidden == show else { return }
         voiceBar.isHidden = !show
-        listToAccount.isActive = !show
+        listToBottom.isActive = !show
         listToBar.isActive = show
+        scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: show ? 6 : (AccountBar.height + 16), right: 0)
     }
 
-    private func refreshAccountControls() {
-        accountBar.updateAudio(muted: voice.muted, deafened: voice.deafened,
-                               serverMuted: voice.serverMuted, serverDeafened: voice.serverDeafened)
+    // MARK: - Server Header Dropdown Menu (`UI-1`)
+
+    private func showServerMenu(from anchor: NSView) {
+        guard case .guild(let guildID) = place else { return }
+        let menu = NSMenu()
+
+        if store.canCreateAnyInvite(in: guildID) {
+            menu.addItem(ActionMenuItem("Invite People…", symbol: "person.badge.plus") { [weak self] in
+                self?.onInviteToGuild?(guildID)
+            })
+        }
+        menu.addItem(ActionMenuItem("Server Settings…", symbol: "gearshape") { [weak self] in
+            self?.onOpenServerSettings?(guildID)
+        })
+        if store.canManageChannels(in: guildID) {
+            menu.addItem(ActionMenuItem("Create Channel…", symbol: "plus.circle") { [weak self] in
+                self?.onCreateChannel?(guildID, nil, false)
+            })
+            menu.addItem(ActionMenuItem("Create Category…", symbol: "folder.badge.plus") { [weak self] in
+                self?.onCreateChannel?(guildID, nil, true)
+            })
+        }
+        menu.addItem(ActionMenuItem("Private Security (Tier 3/4)…", symbol: "lock.shield") { [weak self] in
+            self?.onOpenPrivateSecurity?()
+        })
+
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem("Edit Server Nickname…", symbol: "pencil") { [weak self] in
+            self?.onEditServerNickname?(guildID)
+        })
+
+        let hiddenSet = Settings.hiddenMutedGuilds
+        let hideItem = ActionMenuItem("Hide Muted Channels", symbol: "eye.slash") {
+            var next = Settings.hiddenMutedGuilds
+            if next.contains(guildID) { next.remove(guildID) } else { next.insert(guildID) }
+            Settings.hiddenMutedGuilds = next
+        }
+        hideItem.state = hiddenSet.contains(guildID) ? .on : .off
+        menu.addItem(hideItem)
+
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem("Mark Server as Read", symbol: "checkmark.circle",
+                                    enabled: store.guildHasUnread(guildID)) { [weak self] in
+            self?.onMarkGuildRead?(guildID)
+        })
+
+        let copyMenu = NSMenu(title: "Copy Server Info")
+        copyMenu.addItem(ActionMenuItem("Copy Server Link", symbol: "link") {
+            Pasteboard.copy("https://discord.com/channels/\(guildID)")
+        })
+        copyMenu.addItem(ActionMenuItem("Copy Server ID", symbol: "doc.on.doc") {
+            Pasteboard.copy(guildID)
+        })
+        let copyItem = NSMenuItem(title: "Copy Server Info", action: nil, keyEquivalent: "")
+        copyItem.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        copyItem.submenu = copyMenu
+        menu.addItem(copyItem)
+
+        if !store.isServerOwner(in: guildID) {
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem("Leave Server…", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in
+                self?.onLeaveGuild?(guildID)
+            })
+        }
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
     }
 
-    private func showAudioOptions(input: Bool, from anchor: NSView) {
-        audioPopover?.close()
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = AudioOptionsViewController(input: input)
-        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
-        audioPopover = popover
+    private func toggleCategory(_ categoryID: Snowflake) {
+        if collapsedCategories.contains(categoryID) {
+            collapsedCategories.remove(categoryID)
+        } else {
+            collapsedCategories.insert(categoryID)
+        }
+        Settings.collapsedCategories = collapsedCategories
+        rows = buildRows()
+        table.reloadData()
+        if let focused = store.focusedChannelID { select(focused, scroll: false) }
     }
 
     private func knownName(of state: VoiceState, in guildID: Snowflake) -> String? {
@@ -299,18 +385,62 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
     }
 
     private func configure(_ cell: ChannelCell, _ row: Row) {
+        cell.onCreateInCategory = nil
+        cell.onToggleCategory = nil
+        cell.onInviteChannel = nil
+        cell.onEditChannel = nil
+
         switch row {
         case .item(let item):
             var inCall = false
-            if case .voiceChannel(let c) = item { inCall = c.id == voice.channelID }
-            cell.configure(item, store: store, inCall: inCall, size: table.effectiveRowSizeStyle)
+            var canManage = false
+            var canInvite = false
+            var isPrivateRole = false
+            var isE2EE = false
+            var isCollapsed = false
+
+            switch item {
+            case .category(let c):
+                isCollapsed = collapsedCategories.contains(c.id)
+                if let gid = c.guildId {
+                    canManage = store.canManageChannels(in: gid)
+                    cell.onCreateInCategory = { [weak self] in
+                        self?.onCreateChannel?(gid, c.id, false)
+                    }
+                }
+                cell.onToggleCategory = { [weak self] in
+                    self?.toggleCategory(c.id)
+                }
+            case .channel(let c):
+                if !c.isPrivate {
+                    canManage = store.canManageChannel(c.id)
+                    canInvite = store.canCreateInvite(in: c.id)
+                    isPrivateRole = store.isRoleRestrictedChannel(c.id)
+                    isE2EE = isPrivateE2EEChannel?(c.id) ?? false
+                    cell.onInviteChannel = { [weak self] in self?.onInviteToChannel?(c.id) }
+                    cell.onEditChannel = { [weak self] in self?.onEditChannel?(c.id) }
+                }
+            case .voiceChannel(let c):
+                inCall = c.id == voice.channelID
+                canManage = store.canManageChannel(c.id)
+                canInvite = store.canCreateInvite(in: c.id)
+                isPrivateRole = store.isRoleRestrictedChannel(c.id)
+                cell.onInviteChannel = { [weak self] in self?.onInviteToChannel?(c.id) }
+                cell.onEditChannel = { [weak self] in self?.onEditChannel?(c.id) }
+            }
+
+            cell.configure(
+                item, store: store, inCall: inCall, size: table.effectiveRowSizeStyle,
+                isCollapsed: isCollapsed, canManage: canManage, canInvite: canInvite,
+                isRoleRestricted: isPrivateRole, isE2EE: isE2EE
+            )
             cell.setAccessibilityCustomActions(nil)
+
         case .member(let state, let guildID):
             let user = state.member?.user ?? store.memberUser(state.userId, in: guildID)
                 ?? User(id: state.userId, username: "")
             cell.configureMember(name: name(of: state, in: guildID), user: user, size: table.effectiveRowSizeStyle,
                                  speaking: voice.speaking.contains(state.userId), state: state)
-            // VoiceOver can open the profile too (VO-Command-Space lists the actions).
             let userID = state.userId
             cell.setAccessibilityCustomActions([NSAccessibilityCustomAction(name: "Show Profile") { [weak self] in
                 self?.showProfile(userID: userID, guildID: guildID)
@@ -321,7 +451,6 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
 
     // MARK: - Right-click menu
 
-    /// Built for the row that was right-clicked, as in the official client.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let row = table.clickedRow
@@ -333,45 +462,133 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         switch row {
         case .item(.channel(let c)):
             var items: [NSMenuItem] = [
-                ActionMenuItem("Mark as Read", enabled: store.isUnread(c.id)) { [weak self] in self?.onMarkRead?(c.id) },
-                ActionMenuItem("Copy Link") { Pasteboard.copy(DiscordLink.channel(c.id, guildID: c.guildId)) },
+                ActionMenuItem("Mark as Read", symbol: "checkmark.circle", enabled: store.isUnread(c.id)) { [weak self] in
+                    self?.onMarkRead?(c.id)
+                },
             ]
+            if !c.isPrivate {
+                if store.canCreateInvite(in: c.id) {
+                    items.append(ActionMenuItem("Invite People…", symbol: "person.badge.plus") { [weak self] in
+                        self?.onInviteToChannel?(c.id)
+                    })
+                }
+                if store.canManageChannel(c.id) {
+                    items.append(ActionMenuItem("Edit Channel…", symbol: "gearshape") { [weak self] in
+                        self?.onEditChannel?(c.id)
+                    })
+                }
+            }
+            items += [
+                .separator(),
+                ActionMenuItem("Copy Link", symbol: "link") {
+                    Pasteboard.copy(DiscordLink.channel(c.id, guildID: c.guildId))
+                },
+                ActionMenuItem("Copy Channel ID", symbol: "doc.on.doc") {
+                    Pasteboard.copy(c.id)
+                },
+            ]
+            if !c.isPrivate, store.canManageChannel(c.id) {
+                items += [
+                    .separator(),
+                    ActionMenuItem("Delete Channel…", symbol: "trash") { [weak self] in
+                        self?.onDeleteChannel?(c.id)
+                    },
+                ]
+            }
             if c.kind == .dm, let recipient = c.recipients?.first {
-                items += [.separator(), ActionMenuItem("Show \(recipient.displayName)'s Profile") { [weak self] in
+                items += [.separator(), ActionMenuItem("Show \(recipient.displayName)'s Profile", symbol: "person.crop.circle") { [weak self] in
                     guard let self, let index = self.rows.firstIndex(where: { if case .item(.channel(let x)) = $0 { return x.id == c.id }; return false })
                     else { return }
                     self.onShowProfile?(recipient.id, nil, self.table.rect(ofRow: index), self.table)
                 }]
             }
             return items
+
         case .item(.voiceChannel(let c)):
             let inCall = voice.channelID == c.id
             let joinOrLeave: NSMenuItem = inCall
-                ? ActionMenuItem("Disconnect", handler: { [weak self] in self?.voice.leave() })
-                : ActionMenuItem("Join", handler: { [weak self] in self?.onJoinVoice?(c) })
-            return [
-                joinOrLeave,
-                ActionMenuItem("Copy Link") { Pasteboard.copy(DiscordLink.channel(c.id, guildID: c.guildId)) },
+                ? ActionMenuItem("Disconnect", symbol: "phone.down.fill") { [weak self] in self?.voice.leave() }
+                : ActionMenuItem("Join Voice", symbol: "speaker.wave.2.fill") { [weak self] in self?.onJoinVoice?(c) }
+            var items: [NSMenuItem] = [joinOrLeave]
+            if store.canCreateInvite(in: c.id) {
+                items.append(ActionMenuItem("Invite People…", symbol: "person.badge.plus") { [weak self] in
+                    self?.onInviteToChannel?(c.id)
+                })
+            }
+            if store.canManageChannel(c.id) {
+                items.append(ActionMenuItem("Edit Channel…", symbol: "gearshape") { [weak self] in
+                    self?.onEditChannel?(c.id)
+                })
+            }
+            items += [
+                .separator(),
+                ActionMenuItem("Copy Link", symbol: "link") { Pasteboard.copy(DiscordLink.channel(c.id, guildID: c.guildId)) },
+                ActionMenuItem("Copy Channel ID", symbol: "doc.on.doc") { Pasteboard.copy(c.id) },
             ]
+            if store.canManageChannel(c.id) {
+                items += [
+                    .separator(),
+                    ActionMenuItem("Delete Channel…", symbol: "trash") { [weak self] in
+                        self?.onDeleteChannel?(c.id)
+                    },
+                ]
+            }
+            return items
+
+        case .item(.category(let c)):
+            let collapsed = collapsedCategories.contains(c.id)
+            var items: [NSMenuItem] = [
+                ActionMenuItem(collapsed ? "Expand Category" : "Collapse Category",
+                               symbol: collapsed ? "chevron.down" : "chevron.right") { [weak self] in
+                    self?.toggleCategory(c.id)
+                },
+            ]
+            if let gid = c.guildId, store.canManageChannels(in: gid) {
+                items.append(ActionMenuItem("Create Channel…", symbol: "plus.circle") { [weak self] in
+                    self?.onCreateChannel?(gid, c.id, false)
+                })
+                items.append(ActionMenuItem("Edit Category…", symbol: "gearshape") { [weak self] in
+                    self?.onEditChannel?(c.id)
+                })
+            }
+            items += [
+                .separator(),
+                ActionMenuItem("Copy Category ID", symbol: "doc.on.doc") { Pasteboard.copy(c.id) },
+            ]
+            if store.canManageChannel(c.id) {
+                items += [
+                    .separator(),
+                    ActionMenuItem("Delete Category…", symbol: "trash") { [weak self] in
+                        self?.onDeleteChannel?(c.id)
+                    },
+                ]
+            }
+            return items
+
         case .member(let state, let guildID):
             let userID = state.userId
             let user = store.memberUser(userID, in: guildID)
             var items: [NSMenuItem] = [
-                ActionMenuItem("Show Profile") { [weak self] in self?.showProfile(userID: userID, guildID: guildID) },
+                ActionMenuItem("Show Profile", symbol: "person.crop.circle") { [weak self] in
+                    self?.showProfile(userID: userID, guildID: guildID)
+                },
             ]
             if userID != store.me?.id {
-                items.append(ActionMenuItem("Message") { [weak self] in self?.onMessageUser?(userID) })
+                items.append(ActionMenuItem("Message", symbol: "bubble.left") { [weak self] in
+                    self?.onMessageUser?(userID)
+                })
             }
             if let username = user?.username, !username.isEmpty {
-                items += [.separator(), ActionMenuItem("Copy Username") { Pasteboard.copy(username) }]
+                items += [
+                    .separator(),
+                    ActionMenuItem("Copy Username", symbol: "at") { Pasteboard.copy(username) },
+                    ActionMenuItem("Copy User ID", symbol: "doc.on.doc") { Pasteboard.copy(userID) },
+                ]
             }
             return items
-        case .item(.category):
-            return []
         }
     }
 
-    /// Shows someone's profile card beside their row in the list.
     private func showProfile(userID: Snowflake, guildID: Snowflake) {
         guard let row = rows.firstIndex(where: { if case .member(let s, let g) = $0 { return s.userId == userID && g == guildID }; return false })
         else { return }
@@ -381,16 +598,23 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
 
     @objc private func rowClicked() {
         let row = table.clickedRow
-        if row >= 0, row < rows.count, case .member(let state, let guildID) = rows[row] {
+        guard row >= 0, row < rows.count else { return }
+        switch rows[row] {
+        case .item(.category(let cat)):
+            toggleCategory(cat.id)
+            return
+        case .member(let state, let guildID):
             onShowProfile?(state.userId, guildID, table.rect(ofRow: row), table)
-            // A click only opens the card; the selection stays on the channel being read.
             if let focused = store.focusedChannelID { select(focused, scroll: false) }
             return
+        case .item(.voiceChannel):
+            join(row: row)
+            return
+        case .item(.channel):
+            break
         }
-        join(row: row)
     }
 
-    /// Return on the selected row: joins a voice channel, or opens the profile of someone in one.
     private func activateSelectedRow() {
         let row = table.selectedRow
         if row >= 0, row < rows.count, case .member(let state, let guildID) = rows[row] {
@@ -400,12 +624,128 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         join(row: row)
     }
 
-    /// Joins the voice channel in `row`, then puts the selection back on the text channel being read.
     private func join(row: Int) {
         guard row >= 0, row < rows.count, case .item(.voiceChannel(let channel)) = rows[row] else { return }
         onJoinVoice?(channel)
         if let focused = store.focusedChannelID { select(focused, scroll: false) }
     }
+
+    // MARK: - Drag-and-Drop Channel & Category Reordering (`UI-3`)
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard case .guild(let guildID) = place, store.canManageChannels(in: guildID),
+              row >= 0, row < rows.count else { return nil }
+        let channelID: Snowflake
+        switch rows[row] {
+        case .item(.channel(let c)), .item(.voiceChannel(let c)), .item(.category(let c)):
+            channelID = c.id
+        case .member:
+            return nil
+        }
+        let item = NSPasteboardItem()
+        item.setString(channelID, forType: .duhcordChannelRow)
+        return item
+    }
+
+    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
+                   proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
+        guard case .guild(let guildID) = place, store.canManageChannels(in: guildID),
+              info.draggingPasteboard.string(forType: .duhcordChannelRow) != nil else { return [] }
+        if dropOperation == .on {
+            // Allow dropping a channel directly onto a category header to reparent it into that category.
+            if row >= 0, row < rows.count, case .item(.category) = rows[row] {
+                return .move
+            }
+            tableView.setDropRow(row, dropOperation: .above)
+        }
+        return .move
+    }
+
+    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
+                   dropOperation: NSTableView.DropOperation) -> Bool {
+        guard case .guild(let guildID) = place, store.canManageChannels(in: guildID),
+              let draggedID = info.draggingPasteboard.string(forType: .duhcordChannelRow),
+              let dragged = store.channel(draggedID) else { return false }
+
+        if dragged.kind == .category {
+            return reorderCategory(dragged, dropRow: row, in: guildID)
+        } else {
+            return reorderChannel(dragged, dropRow: row, dropOperation: dropOperation, in: guildID)
+        }
+    }
+
+    private func reorderCategory(_ dragged: Channel, dropRow: Int, in guildID: Snowflake) -> Bool {
+        var categories = store.categories(in: guildID)
+        guard let fromIdx = categories.firstIndex(where: { $0.id == dragged.id }) else { return false }
+        let targetCatBefore = rows.prefix(max(0, min(dropRow, rows.count))).compactMap { row -> Snowflake? in
+            if case .item(.category(let c)) = row { return c.id }
+            return nil
+        }.last
+        categories.remove(at: fromIdx)
+        let insertIdx: Int
+        if let targetCatBefore, let idx = categories.firstIndex(where: { $0.id == targetCatBefore }) {
+            insertIdx = idx + 1
+        } else {
+            insertIdx = 0
+        }
+        categories.insert(dragged, at: min(insertIdx, categories.count))
+        let updates = categories.enumerated().map { idx, cat in
+            RESTClient.ChannelPositionUpdate(id: cat.id, position: idx)
+        }
+        onReorderChannels?(guildID, updates)
+        return true
+    }
+
+    private func reorderChannel(_ dragged: Channel, dropRow: Int, dropOperation: NSTableView.DropOperation,
+                                in guildID: Snowflake) -> Bool {
+        let targetParentID: Snowflake?
+        if dropOperation == .on, dropRow >= 0, dropRow < rows.count, case .item(.category(let cat)) = rows[dropRow] {
+            targetParentID = cat.id
+        } else {
+            // Find the nearest category header above dropRow
+            var foundCat: Snowflake?
+            let bound = min(dropRow, rows.count)
+            for idx in stride(from: bound - 1, through: 0, by: -1) {
+                if case .item(.category(let cat)) = rows[idx] {
+                    foundCat = cat.id
+                    break
+                }
+            }
+            targetParentID = foundCat
+        }
+
+        // Collect sibling channels of the same kind (text vs voice) in targetParentID in display order
+        let sameKindIsVoice = dragged.isVoice
+        var siblings: [Channel] = []
+        var insertionIndex = 0
+        var seenBeforeDrop = 0
+        for (idx, r) in rows.enumerated() {
+            let ch: Channel
+            switch r {
+            case .item(.channel(let c)): ch = c
+            case .item(.voiceChannel(let c)): ch = c
+            default: continue
+            }
+            guard ch.parentId == targetParentID, ch.isVoice == sameKindIsVoice, ch.id != dragged.id else { continue }
+            siblings.append(ch)
+            if idx < dropRow { seenBeforeDrop += 1 }
+        }
+        insertionIndex = dropOperation == .on ? siblings.count : min(seenBeforeDrop, siblings.count)
+        siblings.insert(dragged, at: insertionIndex)
+
+        let updates = siblings.enumerated().map { pos, ch in
+            RESTClient.ChannelPositionUpdate(
+                id: ch.id,
+                position: pos,
+                parentID: ch.id == dragged.id ? .some(targetParentID) : nil,
+                lockPermissions: nil
+            )
+        }
+        onReorderChannels?(guildID, updates)
+        return true
+    }
+
+    // MARK: - NSTableViewDataSource / Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
@@ -415,7 +755,6 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         return cell
     }
 
-    /// Rows take the system's height for the sidebar size. Pictures need a little more than a text row.
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch rows[row] {
         case .member:
@@ -432,8 +771,6 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         return false
     }
 
-    /// Text channels are selected to read them. Voice channels and the people in them can be selected with the
-    /// keyboard (Return joins, or opens the profile); clicking one does that straight away.
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
         switch rows[row] {
         case .item(.channel), .item(.voiceChannel), .member: return true
@@ -447,24 +784,127 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
     }
 }
 
+// MARK: - Server Header Pull-Down Button (`UI-1`)
+
+@MainActor
+private final class ServerHeaderButton: NSView {
+    var onClick: ((NSView) -> Void)?
+
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let chevron = NSImageView()
+    private var interactive = false
+    private var hovered = false { didSet { refreshFill() } }
+    private var tracking: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        chevron.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "Server Menu")?
+            .withSymbolConfiguration(.init(pointSize: 10.5, weight: .semibold))
+        chevron.contentTintColor = .secondaryLabelColor
+        chevron.setContentHuggingPriority(.required, for: .horizontal)
+
+        [titleLabel, chevron].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            addSubview($0)
+        }
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: chevron.leadingAnchor, constant: -6),
+            chevron.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func configure(title: String, interactive: Bool) {
+        self.interactive = interactive
+        titleLabel.stringValue = title
+        chevron.isHidden = !interactive
+        toolTip = interactive ? "Server Menu" : nil
+        setAccessibilityElement(interactive)
+        setAccessibilityRole(interactive ? .popUpButton : .staticText)
+        setAccessibilityLabel(title)
+        refreshFill()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { if interactive { hovered = true } }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func mouseDown(with event: NSEvent) {
+        guard interactive else { return }
+        onClick?(self)
+    }
+
+    override func resetCursorRects() {
+        if interactive { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshFill()
+    }
+
+    private func refreshFill() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = (interactive && hovered)
+                ? NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+}
+
+// MARK: - Channel Cell (Category `+`, Lock Badge, Hover Invite/Edit Icons)
+
 @MainActor
 private final class ChannelCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("ChannelCell")
 
-    /// What sits in front of the name.
-    private enum Leading { case none, icon, avatar, cluster }
+    private enum Leading { case none, categoryChevron, icon, avatar, cluster }
 
+    var onCreateInCategory: (() -> Void)?
+    var onToggleCategory: (() -> Void)?
+    var onInviteChannel: (() -> Void)?
+    var onEditChannel: (() -> Void)?
+
+    private let categoryChevron = NSImageView()
     private let icon = NSImageView()
+    private let lockBadge = NSImageView()
     private let avatar = RemoteImageView()
     private let cluster = AvatarClusterView()
     private let statusDot = NSView()
     private let label = NSTextField(labelWithString: "")
+    private let e2eeBadge = NSImageView()
     private let badge = BadgeView()
-    /// Mute and deafen, in white when the person chose it, in red when a moderator did.
     private let muteIcon = NSImageView()
     private let deafenIcon = NSImageView()
     private lazy var voiceIcons = NSStackView(views: [muteIcon, deafenIcon])
+
+    // Inline management action buttons
+    private let addCategoryChannelBtn = HoverIconButton(symbol: "plus", label: "Create Channel", pointSize: 11.5, cornerRadius: 4)
+    private let inviteBtn = HoverIconButton(symbol: "person.badge.plus", label: "Invite to Channel", pointSize: 11.5, cornerRadius: 4)
+    private let editBtn = HoverIconButton(symbol: "gearshape", label: "Edit Channel", pointSize: 11.5, cornerRadius: 4)
+    private lazy var hoverActions = NSStackView(views: [inviteBtn, editBtn])
+
     private var labelAtStart: NSLayoutConstraint!
+    private var labelAfterChevron: NSLayoutConstraint!
     private var labelAfterIcon: NSLayoutConstraint!
     private var labelAfterAvatar: NSLayoutConstraint!
     private var labelAfterCluster: NSLayoutConstraint!
@@ -473,43 +913,89 @@ private final class ChannelCell: NSTableCellView {
     private var avatarWidth: NSLayoutConstraint!
     private var avatarHeight: NSLayoutConstraint!
     private var rowEmphasized = false
+    private var isHovered = false
+    private var showsInviteAction = false
+    private var showsEditAction = false
+    private var tracking: NSTrackingArea?
 
     init() {
         super.init(frame: .zero)
         identifier = Self.identifier
         label.lineBreakMode = .byTruncatingTail
-        icon.symbolConfiguration = .init(pointSize: 12, weight: .medium)
+
+        categoryChevron.symbolConfiguration = .init(pointSize: 9.5, weight: .semibold)
+        categoryChevron.contentTintColor = .secondaryLabelColor
+        icon.symbolConfiguration = .init(pointSize: 12.5, weight: .medium)
+
+        lockBadge.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Private channel")?
+            .withSymbolConfiguration(.init(pointSize: 7.5, weight: .bold))
+        lockBadge.contentTintColor = .secondaryLabelColor
+        lockBadge.isHidden = true
+
+        e2eeBadge.image = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: "End-to-End Encrypted")?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        e2eeBadge.contentTintColor = .systemGreen
+        e2eeBadge.isHidden = true
+
         for (view, symbol, label) in [(muteIcon, "mic.slash.fill", "Muted"), (deafenIcon, "speaker.slash.fill", "Deafened")] {
             view.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
             view.symbolConfiguration = .init(pointSize: 12, weight: .medium)
         }
         voiceIcons.spacing = Theme.Spacing.tight
         voiceIcons.setHuggingPriority(.required, for: .horizontal)
+
+        addCategoryChannelBtn.tintColor = .secondaryLabelColor
+        addCategoryChannelBtn.onClick = { [weak self] _ in self?.onCreateInCategory?() }
+        addCategoryChannelBtn.isHidden = true
+
+        inviteBtn.tintColor = .secondaryLabelColor
+        inviteBtn.onClick = { [weak self] _ in self?.onInviteChannel?() }
+        editBtn.tintColor = .secondaryLabelColor
+        editBtn.onClick = { [weak self] _ in self?.onEditChannel?() }
+
+        hoverActions.orientation = .horizontal
+        hoverActions.spacing = 2
+        hoverActions.setHuggingPriority(.required, for: .horizontal)
+        hoverActions.isHidden = true
+
         avatar.layer?.borderColor = NSColor.systemGreen.cgColor
         statusDot.wantsLayer = true
         statusDot.layer?.cornerRadius = 4.5
         statusDot.layer?.borderWidth = 1.5
         statusDot.setAccessibilityElement(false)
-        [icon, avatar, cluster, statusDot, label, badge, voiceIcons].forEach {
+
+        [categoryChevron, icon, lockBadge, avatar, cluster, statusDot, label, e2eeBadge, badge, voiceIcons,
+         addCategoryChannelBtn, hoverActions].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             addSubview($0)
         }
         badge.setContentCompressionResistancePriority(.required, for: .horizontal)
         voiceIcons.setContentCompressionResistancePriority(.required, for: .horizontal)
+        hoverActions.setContentCompressionResistancePriority(.required, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         labelAtStart = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.tight)
+        labelAfterChevron = label.leadingAnchor.constraint(equalTo: categoryChevron.trailingAnchor, constant: 4)
         labelAfterIcon = label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Theme.Spacing.related)
         labelAfterAvatar = label.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: Theme.Spacing.related)
         labelAfterCluster = label.leadingAnchor.constraint(equalTo: cluster.trailingAnchor, constant: Theme.Spacing.related)
         avatarLeadingFlush = avatar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.tight)
-        // Members sit under their channel's name, lined up with it.
         avatarLeadingIndented = avatar.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Theme.Spacing.related)
         avatarWidth = avatar.widthAnchor.constraint(equalToConstant: Theme.IconSize.listAvatar)
         avatarHeight = avatar.heightAnchor.constraint(equalToConstant: Theme.IconSize.listAvatar)
+
         NSLayoutConstraint.activate([
+            categoryChevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            categoryChevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+            categoryChevron.widthAnchor.constraint(equalToConstant: 12),
+
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.tight),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: Theme.IconSize.sidebar),
+
+            lockBadge.trailingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 2),
+            lockBadge.topAnchor.constraint(equalTo: icon.topAnchor, constant: -2),
+
             avatar.centerYAnchor.constraint(equalTo: centerYAnchor),
             avatarWidth, avatarHeight,
             cluster.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.tight),
@@ -520,23 +1006,68 @@ private final class ChannelCell: NSTableCellView {
             statusDot.bottomAnchor.constraint(equalTo: avatar.bottomAnchor, constant: 1),
             statusDot.widthAnchor.constraint(equalToConstant: 9),
             statusDot.heightAnchor.constraint(equalToConstant: 9),
+
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            e2eeBadge.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 4),
+            e2eeBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+
             badge.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: Theme.Spacing.tight),
             badge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.related),
             badge.centerYAnchor.constraint(equalTo: centerYAnchor),
+
             voiceIcons.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: Theme.Spacing.tight),
             voiceIcons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.related),
             voiceIcons.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            addCategoryChannelBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            addCategoryChannelBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addCategoryChannelBtn.widthAnchor.constraint(equalToConstant: 20),
+            addCategoryChannelBtn.heightAnchor.constraint(equalToConstant: 20),
+
+            hoverActions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            hoverActions.centerYAnchor.constraint(equalTo: centerYAnchor),
+            inviteBtn.widthAnchor.constraint(equalToConstant: 20),
+            inviteBtn.heightAnchor.constraint(equalToConstant: 20),
+            editBtn.widthAnchor.constraint(equalToConstant: 20),
+            editBtn.heightAnchor.constraint(equalToConstant: 20),
         ])
         updateCutout()
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshHoverButtons()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshHoverButtons()
+    }
+
+    private func refreshHoverButtons() {
+        let show = (isHovered || rowEmphasized) && (showsInviteAction || showsEditAction)
+        hoverActions.isHidden = !show
+        inviteBtn.isHidden = !showsInviteAction
+        editBtn.isHidden = !showsEditAction
+        // Hide mention badge only while hover actions occupy its right edge.
+        badge.alphaValue = show ? 0 : 1
+    }
+
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
             rowEmphasized = backgroundStyle == .emphasized
             updateCutout()
+            refreshHoverButtons()
         }
     }
 
@@ -555,11 +1086,14 @@ private final class ChannelCell: NSTableCellView {
     }
 
     private func use(_ leading: Leading, avatarSize: CGFloat = Theme.IconSize.listAvatar, indented: Bool = false) {
+        categoryChevron.isHidden = leading != .categoryChevron
         icon.isHidden = leading != .icon
+        lockBadge.isHidden = true
         avatar.isHidden = leading != .avatar
         cluster.isHidden = leading != .cluster
         statusDot.isHidden = true
         labelAtStart.isActive = leading == .none
+        labelAfterChevron.isActive = leading == .categoryChevron
         labelAfterIcon.isActive = leading == .icon
         labelAfterAvatar.isActive = leading == .avatar
         labelAfterCluster.isActive = leading == .cluster
@@ -587,17 +1121,27 @@ private final class ChannelCell: NSTableCellView {
         updateCutout()
     }
 
-    func configure(_ item: ChannelListItem, store: Store, inCall: Bool, size: NSTableView.RowSizeStyle) {
+    func configure(_ item: ChannelListItem, store: Store, inCall: Bool, size: NSTableView.RowSizeStyle,
+                   isCollapsed: Bool, canManage: Bool, canInvite: Bool, isRoleRestricted: Bool, isE2EE: Bool) {
         voiceIcons.isHidden = true
         avatar.layer?.borderWidth = 0
+        addCategoryChannelBtn.isHidden = true
+        e2eeBadge.isHidden = true
+        showsInviteAction = false
+        showsEditAction = false
+
         switch item {
         case .category(let c):
-            use(.none)
+            use(.categoryChevron)
+            categoryChevron.image = NSImage(systemSymbolName: isCollapsed ? "chevron.right" : "chevron.down",
+                                            accessibilityDescription: nil)
             label.stringValue = c.displayName.uppercased()
-            setAccessibilityLabel(c.displayName + ", category")
+            setAccessibilityLabel(c.displayName + ", category" + (isCollapsed ? ", collapsed" : ""))
             label.font = Theme.captionFont.withWeight(.semibold)
             label.textColor = .secondaryLabelColor
             badge.count = 0
+            addCategoryChannelBtn.isHidden = !canManage
+
         case .channel(let c):
             let unread = store.isUnread(c.id)
             if c.kind == .groupDM, let people = c.recipients, !people.isEmpty {
@@ -616,6 +1160,10 @@ private final class ChannelCell: NSTableCellView {
                 icon.image = NSImage(systemSymbolName: c.kind == .announcement ? "megaphone" : "number",
                                      accessibilityDescription: "Text channel")
                 icon.contentTintColor = unread ? .labelColor : .secondaryLabelColor
+                lockBadge.isHidden = !isRoleRestricted
+                e2eeBadge.isHidden = !isE2EE
+                showsInviteAction = canInvite
+                showsEditAction = canManage
             }
             label.stringValue = c.displayName
             label.font = Theme.listFont(for: size, bold: unread)
@@ -630,25 +1178,33 @@ private final class ChannelCell: NSTableCellView {
                     spoken += ", " + ProfileText.status(store.presence(of: user.id)?.status ?? .offline)
                 }
             } else {
-                spoken += ", text channel"
+                spoken += isRoleRestricted ? ", private text channel" : ", text channel"
             }
             if badge.count > 0 { spoken += ", \(badge.count) mention\(badge.count == 1 ? "" : "s")" } else if unread { spoken += ", unread" }
             setAccessibilityLabel(spoken)
+
         case .voiceChannel(let c):
             use(.icon)
             icon.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Voice channel")
             icon.contentTintColor = inCall ? .systemGreen : .secondaryLabelColor
+            lockBadge.isHidden = !isRoleRestricted
+            showsInviteAction = canInvite
+            showsEditAction = canManage
             label.stringValue = c.displayName
             label.font = Theme.listFont(for: size, bold: inCall)
             label.textColor = inCall ? .labelColor : .secondaryLabelColor
             badge.count = 0
             setAccessibilityLabel(c.displayName + ", voice channel" + (inCall ? ", connected" : ""))
         }
+        refreshHoverButtons()
     }
 
-    /// Someone in a voice channel: picture (ringed in green while they talk), name, and mute/deafen.
     func configureMember(name: String, user: User, size: NSTableView.RowSizeStyle, speaking: Bool, state: VoiceState) {
         let side = Theme.IconSize.listAvatar
+        addCategoryChannelBtn.isHidden = true
+        e2eeBadge.isHidden = true
+        showsInviteAction = false
+        showsEditAction = false
         use(.avatar, avatarSize: side, indented: true)
         showAvatar(user, side: side)
         avatar.layer?.borderWidth = speaking ? 2 : 0
@@ -661,7 +1217,6 @@ private final class ChannelCell: NSTableCellView {
         let deafened = state.selfDeaf || state.deaf
         muteIcon.isHidden = !muted
         deafenIcon.isHidden = !deafened
-        // A moderator's mute or deafen wins over the person's own.
         muteIcon.contentTintColor = state.mute ? .systemRed : .labelColor
         deafenIcon.contentTintColor = state.deaf ? .systemRed : .labelColor
         voiceIcons.isHidden = !(muted || deafened)
@@ -670,11 +1225,11 @@ private final class ChannelCell: NSTableCellView {
         if deafened { spoken += state.deaf ? ", deafened by a moderator" : ", deafened" }
         if muted { spoken += state.mute ? ", muted by a moderator" : ", muted" }
         setAccessibilityLabel(spoken)
+        refreshHoverButtons()
     }
 }
 
-/// Up to three profile pictures in one direct-message slot. One person fills it; two sit side by side; three
-/// are two over one.
+/// Up to three profile pictures in one direct-message slot.
 @MainActor
 private final class AvatarClusterView: NSView {
     private let images = (0..<3).map { _ in RemoteImageView() }
@@ -683,7 +1238,6 @@ private final class AvatarClusterView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         for image in images {
-            // Frames are set in layout(). No constraints, so Auto Layout leaves them alone.
             image.translatesAutoresizingMaskIntoConstraints = false
             image.setAccessibilityElement(false)
             addSubview(image)
@@ -759,11 +1313,9 @@ private final class AvatarClusterView: NSView {
     }
 }
 
-/// The call we're in, docked at the bottom of the channel list: where and whether it's connected, mute, deafen
-/// and leave, and room for video, screen sharing and activities (not available yet). "Voice Connected" opens
-/// the connection details. Same margins and type as the rest of the sidebar.
+/// Active voice call card docked neatly above the floating AccountBar.
 @MainActor
-private final class VoiceBar: NSView {
+private final class VoiceBar: NSVisualEffectView {
     var onMute: (() -> Void)?
     var onDeafen: (() -> Void)?
     var onLeave: (() -> Void)?
@@ -777,6 +1329,13 @@ private final class VoiceBar: NSView {
 
     init() {
         super.init(frame: .zero)
+        material = .popover
+        blendingMode = .withinWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 1
+
         statusLabel.isBordered = false
         statusLabel.target = self
         statusLabel.action = #selector(showDetails)
@@ -793,51 +1352,56 @@ private final class VoiceBar: NSView {
         leaveButton.target = self
         leaveButton.action = #selector(leave)
 
-        let divider = NSBox()
-        divider.boxType = .separator
         let comingSoon = NSStackView(views: [
             Self.box("video.fill", "Video"),
             Self.box("display", "Share Your Screen"),
-            Self.box("gamecontroller.fill", "Activities"),
         ])
         comingSoon.distribution = .fillEqually
         comingSoon.spacing = Theme.Spacing.related
-        let views: [NSView] = [divider, statusLabel, placeLabel, muteButton, deafenButton, leaveButton, comingSoon]
+
+        let views: [NSView] = [statusLabel, placeLabel, muteButton, deafenButton, leaveButton, comingSoon]
         views.forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             addSubview($0)
         }
         NSLayoutConstraint.activate([
-            divider.topAnchor.constraint(equalTo: topAnchor),
-            divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.group),
-            divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.group),
-
-            statusLabel.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: Theme.Spacing.group),
-            statusLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.group),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteButton.leadingAnchor, constant: -Theme.Spacing.related),
-            placeLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: Theme.Spacing.tight / 2),
+            statusLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            statusLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteButton.leadingAnchor, constant: -6),
+            placeLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 1),
             placeLabel.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
-            placeLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteButton.leadingAnchor, constant: -Theme.Spacing.related),
-            comingSoon.topAnchor.constraint(equalTo: placeLabel.bottomAnchor, constant: Theme.Spacing.group),
-            comingSoon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.group),
-            comingSoon.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.group),
-            // The same 12 pt bottom margin as the message box next to it.
-            comingSoon.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Theme.Spacing.group),
+            placeLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteButton.leadingAnchor, constant: -6),
+            comingSoon.topAnchor.constraint(equalTo: placeLabel.bottomAnchor, constant: 8),
+            comingSoon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            comingSoon.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            comingSoon.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
 
-            leaveButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.related),
-            deafenButton.trailingAnchor.constraint(equalTo: leaveButton.leadingAnchor, constant: -Theme.Spacing.tight),
-            muteButton.trailingAnchor.constraint(equalTo: deafenButton.leadingAnchor, constant: -Theme.Spacing.tight),
+            leaveButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            deafenButton.trailingAnchor.constraint(equalTo: leaveButton.leadingAnchor, constant: -2),
+            muteButton.trailingAnchor.constraint(equalTo: deafenButton.leadingAnchor, constant: -2),
         ])
         for button in [muteButton, deafenButton, leaveButton] {
             NSLayoutConstraint.activate([
                 button.centerYAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 1),
-                button.widthAnchor.constraint(equalToConstant: 28),
-                button.heightAnchor.constraint(equalToConstant: 28),
+                button.widthAnchor.constraint(equalToConstant: 26),
+                button.heightAnchor.constraint(equalToConstant: 26),
             ])
         }
+        refreshBorder()
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshBorder()
+    }
+
+    private func refreshBorder() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        }
+    }
 
     func update(status: VoiceController.Status, place: String, muted: Bool, deafened: Bool, serverMuted: Bool,
                 serverDeafened: Bool) {
@@ -891,20 +1455,18 @@ private final class VoiceBar: NSView {
             .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
     }
 
-    /// A video, screen sharing or activities button, shown for where they'll go but not available yet.
     private static func box(_ symbolName: String, _ label: String) -> NSButton {
         let button = NSButton(title: "", target: nil, action: nil)
         button.bezelStyle = .rounded
-        button.controlSize = .large
+        button.controlSize = .regular
         button.imagePosition = .imageOnly
         button.image = symbol(symbolName, label)
         button.isEnabled = false
-        button.toolTip = "\(label) — coming soon"
+        button.toolTip = "\(label) — coming in Wave 4"
         button.setAccessibilityLabel("\(label), coming soon")
         return button
     }
 
-    /// Borderless until hovered, like toolbar accessory buttons elsewhere in macOS.
     private static func button(_ label: String) -> NSButton {
         let button = NSButton(title: "", target: nil, action: nil)
         button.bezelStyle = .recessed
@@ -921,7 +1483,6 @@ private final class KeyTableView: NSTableView {
     var onReturn: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
-        // 36 is Return, 76 is Enter on the keypad.
         if event.keyCode == 36 || event.keyCode == 76, let onReturn {
             onReturn()
         } else {

@@ -8,6 +8,11 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     var onSelect: ((Place) -> Void)?
     /// "Mark as Read" on a server or on Direct Messages.
     var onMarkAllRead: ((Place) -> Void)?
+    var onOpenServerSettings: ((Snowflake) -> Void)?
+    var onCreateChannel: ((Snowflake, Snowflake?, Bool) -> Void)?
+    var onInviteToGuild: ((Snowflake) -> Void)?
+    var onEditNickname: ((Snowflake) -> Void)?
+    var onLeaveGuild: ((Snowflake) -> Void)?
 
     private enum Row: Equatable {
         case place(Place)
@@ -45,6 +50,8 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: AccountBar.height + 16, right: 0)
         view = scroll
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged), name: Settings.didChange, object: nil)
     }
@@ -102,7 +109,36 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
         }
         menu.addItem(ActionMenuItem("Mark as Read", enabled: unread) { [weak self] in self?.onMarkAllRead?(place) })
         if case .guild(let id) = place {
-            menu.addItem(ActionMenuItem("Copy Link") { Pasteboard.copy("https://discord.com/channels/\(id)") })
+            menu.addItem(.separator())
+            if store.canCreateAnyInvite(in: id) {
+                menu.addItem(ActionMenuItem("Invite People…", symbol: "person.badge.plus") { [weak self] in
+                    self?.onInviteToGuild?(id)
+                })
+            }
+            menu.addItem(ActionMenuItem("Server Settings…", symbol: "gearshape") { [weak self] in
+                self?.onOpenServerSettings?(id)
+            })
+            if store.canManageChannels(in: id) {
+                menu.addItem(ActionMenuItem("Create Channel…", symbol: "plus.circle") { [weak self] in
+                    self?.onCreateChannel?(id, nil, false)
+                })
+            }
+            menu.addItem(ActionMenuItem("Edit Server Nickname…", symbol: "pencil") { [weak self] in
+                self?.onEditNickname?(id)
+            })
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem("Copy Server Link", symbol: "link") {
+                Pasteboard.copy("https://discord.com/channels/\(id)")
+            })
+            menu.addItem(ActionMenuItem("Copy Server ID", symbol: "doc.on.doc") {
+                Pasteboard.copy(id)
+            })
+            if !store.isServerOwner(in: id) {
+                menu.addItem(.separator())
+                menu.addItem(ActionMenuItem("Leave Server…", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in
+                    self?.onLeaveGuild?(id)
+                })
+            }
         }
     }
 

@@ -37,6 +37,19 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     private let typingTabs = TypingTabsView()
     private var typingTimer: Timer?
 
+    // Reply (`M-01`), Edit (`M-02`), Slowmode & Character Counter (`P-05`)
+    private let modeBar = NSVisualEffectView()
+    private let modeLabel = NSTextField(labelWithString: "")
+    private let mentionToggle = NSButton(checkboxWithTitle: "Ping", target: nil, action: nil)
+    private let modeCancelButton = HoverIconButton(symbol: "xmark.circle.fill", label: "Cancel", pointSize: 12)
+    private var modeBarHeight: NSLayoutConstraint!
+    private let composerStatusLabel = NSTextField(labelWithString: "")
+    private var replyingTo: Message?
+    private var editingMessage: Message?
+    private var slowmodeUntil: [Snowflake: Date] = [:]
+    private var slowmodeTimer: Timer?
+    private var reactionPopover: NSPopover?
+
     private var channelID: Snowflake?
     private var rows: [Row] = []
     private var rebuildState: RebuildState?
@@ -80,6 +93,8 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     /// Images can be attached in any channel; in Private, once the encryption group/key is active.
     var canAttachImages: Bool {
         guard let channelID, store.channel(channelID) != nil, !isUploading else { return false }
+        if !store.canSendMessages(in: channelID) { return false }
+        if editingMessage != nil { return false }
         if privateV4?.vaultLocked == true { return false }
         if privateV4?.isChannelPrivate(channelID) == true {
             return privateV4?.canSendEncrypted(in: channelID) == true
@@ -192,6 +207,8 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         input.placeholder = "Message"
         input.font = Theme.messageFont
         input.onSend = { [weak self] text in self?.send(text) }
+        input.onEscape = { [weak self] in self?.cancelComposerMode() }
+        input.onUpArrowEmpty = { [weak self] in self?.editLastOwnMessage() }
         input.acceptsImages = { [weak self] in self?.canAttachImages ?? false }
         input.onImages = { [weak self] pasteboard in
             guard let self, self.canAttachImages else { return false }
@@ -221,7 +238,10 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         tray.spacing = Theme.Spacing.tight
         tray.setAccessibilityLabel("Attached images")
         input.onTextChange = { [weak self] text in
-            guard let self, !self.isPrivate, Settings.sendTypingIndicator, let channelID = self.channelID,
+            guard let self else { return }
+            self.refreshComposerStatus()
+            guard !self.isPrivate, Settings.sendTypingIndicator, let channelID = self.channelID,
+                  self.editingMessage == nil,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.session.userIsTyping(in: channelID)
         }
@@ -242,7 +262,43 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         loadingSpinner.isDisplayedWhenStopped = false
         table.setAccessibilityLabel("Messages")
 
-        [scrollView, typingTabs, input, attachButton, emptyLabel, loadingSpinner, privateBar, tray].forEach {
+        modeBar.material = .popover
+        modeBar.blendingMode = .withinWindow
+        modeBar.state = .active
+        modeBar.wantsLayer = true
+        modeBar.layer?.cornerRadius = 7
+        modeBar.layer?.borderWidth = 1
+        modeBar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        modeBar.isHidden = true
+        modeLabel.font = Theme.smallFont
+        modeLabel.textColor = .secondaryLabelColor
+        modeLabel.lineBreakMode = .byTruncatingTail
+        modeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        mentionToggle.controlSize = .small
+        mentionToggle.state = .on
+        mentionToggle.font = Theme.smallFont
+        modeCancelButton.tintColor = .secondaryLabelColor
+        modeCancelButton.onClick = { [weak self] _ in self?.cancelComposerMode() }
+        let modeRow = NSStackView(views: [modeLabel, NSView(), mentionToggle, modeCancelButton])
+        modeRow.orientation = .horizontal
+        modeRow.alignment = .centerY
+        modeRow.spacing = 8
+        modeRow.translatesAutoresizingMaskIntoConstraints = false
+        modeBar.addSubview(modeRow)
+        NSLayoutConstraint.activate([
+            modeRow.leadingAnchor.constraint(equalTo: modeBar.leadingAnchor, constant: 10),
+            modeRow.trailingAnchor.constraint(equalTo: modeBar.trailingAnchor, constant: -6),
+            modeRow.centerYAnchor.constraint(equalTo: modeBar.centerYAnchor),
+            modeCancelButton.widthAnchor.constraint(equalToConstant: 20),
+            modeCancelButton.heightAnchor.constraint(equalToConstant: 20),
+        ])
+
+        composerStatusLabel.font = Theme.captionFont
+        composerStatusLabel.textColor = .secondaryLabelColor
+        composerStatusLabel.alignment = .right
+        composerStatusLabel.isHidden = true
+
+        [scrollView, typingTabs, modeBar, composerStatusLabel, input, attachButton, emptyLabel, loadingSpinner, privateBar, tray].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
@@ -253,12 +309,21 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         scrollToBar = scrollView.topAnchor.constraint(equalTo: privateBar.bottomAnchor)
         scrollToTop.isActive = true
         trayHeight = tray.heightAnchor.constraint(equalToConstant: 0)
-        trayGap = input.topAnchor.constraint(equalTo: tray.bottomAnchor)
+        trayGap = modeBar.topAnchor.constraint(equalTo: tray.bottomAnchor)
+        modeBarHeight = modeBar.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
-            trayHeight, trayGap,
+            trayHeight, trayGap, modeBarHeight,
             tray.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: Theme.Spacing.group),
             tray.leadingAnchor.constraint(equalTo: input.leadingAnchor),
             tray.trailingAnchor.constraint(lessThanOrEqualTo: input.trailingAnchor),
+
+            modeBar.leadingAnchor.constraint(equalTo: input.leadingAnchor),
+            modeBar.trailingAnchor.constraint(equalTo: input.trailingAnchor),
+            input.topAnchor.constraint(equalTo: modeBar.bottomAnchor, constant: 4),
+
+            composerStatusLabel.trailingAnchor.constraint(equalTo: input.trailingAnchor, constant: -4),
+            composerStatusLabel.bottomAnchor.constraint(equalTo: modeBar.topAnchor, constant: -2),
+
             attachButton.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: Self.sidePadding),
             attachButton.trailingAnchor.constraint(equalTo: input.leadingAnchor, constant: -Theme.Spacing.tight),
             attachButton.widthAnchor.constraint(equalToConstant: 30),
@@ -289,6 +354,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     func show(channelID: Snowflake?) {
         guard channelID != self.channelID else { return }
+        cancelComposerMode(clearEditText: false)
         rebuildState = nil
         self.channelID = channelID
         olderPagesForPrivate = 0
@@ -296,6 +362,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         swapDraftIfNeeded()
 
         refreshInput()
+        refreshComposerStatus()
         refreshPrivateBar()
         rebuildRows()
         table.reloadData()
@@ -305,12 +372,146 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         input.focus()
     }
 
-    /// The message box follows the channel: named after it, and only usable once Duhcord knows the channel.
-    /// In Private, it says so, and waits for the other person's key.
+    func insertMention(userID: Snowflake) {
+        input.insertText("<@\(userID)> ")
+        refreshComposerStatus()
+    }
+
+    func jumpToMessage(_ messageID: Snowflake) {
+        if let idx = rows.firstIndex(where: { $0.message.id == messageID }) {
+            table.scrollRowToVisible(idx)
+            if let rowView = table.rowView(atRow: idx, makeIfNecessary: false) {
+                rowView.wantsLayer = true
+                rowView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    rowView.layer?.backgroundColor = NSColor.clear.cgColor
+                }
+            }
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    private func startReply(to message: Message) {
+        editingMessage = nil
+        replyingTo = message
+        mentionToggle.state = .on
+        mentionToggle.isHidden = false
+        let guildID = store.channel(message.channelId)?.guildId
+        let authorName = guildID.flatMap { store.memberName(message.author.id, in: $0) } ?? message.author.displayName
+        let preview = displayed(message).content.replacingOccurrences(of: "\n", with: " ")
+        let clipped = preview.count > 60 ? String(preview.prefix(60)) + "…" : preview
+        modeLabel.stringValue = "Replying to @\(authorName)" + (clipped.isEmpty ? "" : ": \(clipped)")
+        modeBar.isHidden = false
+        modeBarHeight.constant = 28
+        refreshInput()
+        input.focus()
+    }
+
+    private func startEdit(_ message: Message) {
+        replyingTo = nil
+        editingMessage = message
+        mentionToggle.isHidden = true
+        modeLabel.stringValue = "Editing message · Press Escape to cancel, Return to save"
+        modeBar.isHidden = false
+        modeBarHeight.constant = 28
+        input.text = message.content
+        refreshInput()
+        refreshComposerStatus()
+        input.focus()
+    }
+
+    private func editLastOwnMessage() {
+        guard let meID = store.me?.id else { return }
+        guard let lastOwn = rows.reversed().first(where: {
+            $0.message.author.id == meID
+                && !PrivateV4Controller.isV4Carrier($0.message.content)
+                && PrivateMessaging.kind(of: $0.message.content) == .plain
+        })?.message else { return }
+        startEdit(lastOwn)
+    }
+
+    private func cancelComposerMode(clearEditText: Bool = true) {
+        let wasEditing = editingMessage != nil
+        guard replyingTo != nil || wasEditing else { return }
+        replyingTo = nil
+        editingMessage = nil
+        modeBar.isHidden = true
+        modeBarHeight.constant = 0
+        if wasEditing && clearEditText {
+            input.text = ""
+        }
+        refreshInput()
+        refreshComposerStatus()
+    }
+
+    private func refreshComposerStatus() {
+        guard let channelID else {
+            composerStatusLabel.isHidden = true
+            return
+        }
+        var parts: [String] = []
+        var alertColor: NSColor = .secondaryLabelColor
+
+        if let until = slowmodeUntil[channelID] {
+            let remaining = Int(ceil(until.timeIntervalSinceNow))
+            if remaining > 0 {
+                parts.append(String(format: "Slowmode %d:%02d", remaining / 60, remaining % 60))
+            } else {
+                slowmodeUntil[channelID] = nil
+            }
+        }
+
+        let limit = (store.premiumType ?? 0) >= 2 ? 4000 : 2000
+        let count = input.text.count
+        if count >= limit - 200 {
+            parts.append("\(count) / \(limit)")
+            if count > limit { alertColor = .systemRed }
+        }
+
+        if parts.isEmpty {
+            composerStatusLabel.isHidden = true
+        } else {
+            composerStatusLabel.stringValue = parts.joined(separator: " · ")
+            composerStatusLabel.textColor = alertColor
+            composerStatusLabel.isHidden = false
+        }
+    }
+
+    private func startSlowmodeCountdownIfNeeded(in channelID: Snowflake) {
+        guard let seconds = store.channel(channelID)?.rateLimitPerUser, seconds > 0,
+              !store.canManageMessages(in: channelID), !store.canManageChannel(channelID) else { return }
+        slowmodeUntil[channelID] = Date().addingTimeInterval(TimeInterval(seconds))
+        refreshComposerStatus()
+        refreshInput()
+        slowmodeTimer?.invalidate()
+        slowmodeTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = Date()
+                self.slowmodeUntil = self.slowmodeUntil.filter { $0.value > now }
+                self.refreshComposerStatus()
+                self.refreshInput()
+                if self.slowmodeUntil.isEmpty {
+                    self.slowmodeTimer?.invalidate()
+                    self.slowmodeTimer = nil
+                }
+            }
+        }
+    }
+
+    /// The message box follows the channel: named after it, permission-gated (`SEND_MESSAGES`), and aware of Private mode.
     private func refreshInput() {
         if let channelID, let channel = store.channel(channelID) {
             let slowSuffix = (channel.rateLimitPerUser ?? 0) > 0 ? " · Slowmode \(channel.rateLimitPerUser!)s" : ""
-            if privateV4?.vaultLocked == true && privateV4?.mustBlockPlaintext(in: channelID) == true {
+            if !store.canSendMessages(in: channelID) {
+                input.placeholder = "You do not have permission to send messages in this channel."
+                input.isEnabled = false
+            } else if let until = slowmodeUntil[channelID], until.timeIntervalSinceNow > 0, editingMessage == nil {
+                let secs = Int(ceil(until.timeIntervalSinceNow))
+                input.placeholder = "Slowmode active (\(secs)s remaining)…"
+                input.isEnabled = false
+            } else if privateV4?.vaultLocked == true && privateV4?.mustBlockPlaintext(in: channelID) == true {
                 input.placeholder = "Encrypted vault locked — plaintext blocked"
                 input.isEnabled = false
             } else if privateV4?.isChannelPrivate(channelID) == true {
@@ -1639,19 +1840,72 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     private func send(_ text: String) {
         guard let channelID, let key = draftKey, !isUploading else { return }
+        guard store.canSendMessages(in: channelID) else { return }
         guard privateChat?.mode(for: channelID) != .locked else { return }
+
+        // Edit existing message (`M-02`)
+        if let editing = editingMessage {
+            guard !text.isEmpty else { return }
+            let keep = editing.attachments.map(\.id)
+            cancelComposerMode(clearEditText: true)
+            session.edit(editing.id, in: editing.channelId, content: text, keepingAttachments: keep) { [weak self] error in
+                guard let error, !DiscordSession.isConnectivityError(error) else { return }
+                self?.showSendError("Message not edited", detail: error.localizedDescription)
+            }
+            return
+        }
+
+        // Character limit check (`P-05`)
+        let limit = (store.premiumType ?? 0) >= 2 ? 4000 : 2000
+        if text.count > limit {
+            showSendError("Message too long", detail: "Your message is \(text.count) characters (limit: \(limit)).")
+            return
+        }
+
         // Images still being prepared go with this message: it waits for them.
         if preparing > 0 {
             sendWhenReady = true
             refreshTray()
             return
         }
-        var content = text
         if !attached.isEmpty {
             sendWithImages(text, in: channelID)
             return
         }
         guard !text.isEmpty else { return }
+
+        let replyTarget = replyingTo
+        let mentionReplied = mentionToggle.state == .on
+
+        // Audit fix: route text-only v4 Private messages through `privateV4.encryptAndSendText`
+        if let privateV4, privateV4.isChannelPrivate(channelID) || privateV4.mustBlockPlaintext(in: channelID) {
+            guard privateV4.canSendEncrypted(in: channelID) else {
+                showSendError("Private mode required",
+                              detail: "Open Private Security in the toolbar to join or initialize encryption before sending.")
+                return
+            }
+            cancelComposerMode(clearEditText: false)
+            input.text = ""
+            refreshComposerStatus()
+            uploading.insert(key)
+            refreshInput()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.uploading.remove(key)
+                    self.refreshInput()
+                }
+                do {
+                    try await privateV4.encryptAndSendText(text, in: channelID, hasQuotedReply: replyTarget != nil)
+                    self.startSlowmodeCountdownIfNeeded(in: channelID)
+                } catch {
+                    self.reportUnsent(text, images: [], to: key, error: error)
+                }
+            }
+            return
+        }
+
+        var content = text
         if isPrivate, let privateChat {
             do {
                 content = try privateChat.seal(text, in: channelID)
@@ -1663,8 +1917,12 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 return
             }
         }
+        cancelComposerMode(clearEditText: false)
         input.text = ""
-        session.send(content, to: channelID) { [weak self] error in
+        refreshComposerStatus()
+        startSlowmodeCountdownIfNeeded(in: channelID)
+        session.send(content, replyToMessageID: replyTarget?.id, mentionRepliedUser: mentionReplied,
+                     to: channelID) { [weak self] error in
             guard let self, let error else { return }
             self.reportUnsent(text, images: [], to: key, error: error)
         }
@@ -1674,18 +1932,30 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
 
     private func layout(for row: Row) -> CachedLayout {
         let message = row.message
-        // Edits and late link previews bump the revision.
+        // Edits, reactions, and late link previews bump the revision.
         let shown = displayed(message)
         let key = LayoutKey(id: message.id, revision: message.revision, grouped: row.grouped, shown: shown.content.hashValue)
         if let cached = layoutCache[key] { return cached }
         let resolver = store.resolver(for: message)
+        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let guildID = store.channel(message.channelId)?.guildId
+        let displayName = guildID.flatMap { store.memberName(message.author.id, in: $0) } ?? message.author.displayName
+        let roleColor = guildID.flatMap { store.highestRoleColor(for: message.author.id, in: $0) }
+        let serverAvatarHash = guildID.flatMap { store.memberAvatarHash(message.author.id, in: $0) }
+        let serverAvatarURL = guildID.flatMap {
+            MediaRequest.guildMemberAvatarURL(guildID: $0, userID: message.author.id, hash: serverAvatarHash,
+                                              pixels: Int(MessageLayoutBuilder.avatarSize * scale))
+        }
         let built = MessageLayoutBuilder.build(
             message: shown, grouped: row.grouped, cellWidth: table.bounds.width, sidePadding: Self.sidePadding,
-            headerHeight: Self.headerHeight, scale: view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2,
+            headerHeight: Self.headerHeight, scale: scale,
             topPadding: MessageCell.topPadding(grouped: row.grouped),
             bottomPadding: MessageCell.bottomPadding, resolver: resolver,
-            privateImages: isPrivate ? privateChat?.images(of: message) ?? [] : [])
-        let cached = CachedLayout(layout: built, header: row.grouped ? nil : Theme.header(for: shown))
+            privateImages: isPrivate ? privateChat?.images(of: message) ?? [] : [],
+            avatarURLOverride: serverAvatarURL)
+        let header = row.grouped ? nil : Theme.header(for: shown, displayName: displayName, roleColor: roleColor,
+                                                      appearance: view.effectiveAppearance)
+        let cached = CachedLayout(layout: built, header: header)
         layoutCache[key] = cached
         return cached
     }
@@ -1710,11 +1980,19 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         }
         cell.configure(cached.layout, header: cached.header)
         cell.setAccessibilityLabel(spokenText(for: message))
+        let guildID = store.channel(message.channelId)?.guildId
+        let displayName = guildID.flatMap { store.memberName(message.author.id, in: $0) } ?? message.author.displayName
         cell.authorNameWidth = row < rows.count && !rows[row].grouped
-            ? ceil((message.author.displayName as NSString).size(withAttributes: [.font: Theme.messageBoldFont]).width) : 0
+            ? ceil((displayName as NSString).size(withAttributes: [.font: Theme.messageBoldFont]).width) : 0
         cell.onAuthorClicked = { [weak self, weak cell] rect in
             guard let self, let cell else { return }
             self.onShowProfile?(message.author.id, self.store.channel(message.channelId)?.guildId, rect, cell)
+        }
+        cell.onToggleReaction = { [weak self] emoji in
+            self?.session.toggleReaction(emoji, on: message)
+        }
+        cell.onShowReactionUsers = { [weak self] emoji, anchor in
+            self?.showReactionUsers(emoji: emoji, message: message, anchor: anchor)
         }
         cell.contextItems = { [weak self, weak cell] in
             guard let self, let cell else { return [] }
@@ -1730,28 +2008,110 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         return cell
     }
 
-    /// The right-click menu for a message, as in the official client: copy it, link to it, see who wrote it, and
-    /// for your own, remove an image (or other attachment) or delete it.
+    /// Full message context menu: Reply, Add Reaction, Edit, Pin/Unpin, Copy Text/Link/ID, Show Profile, Delete.
     private func menuItems(for message: Message, in cell: MessageCell) -> [NSMenuItem] {
         let guildID = store.channel(message.channelId)?.guildId
-        var own: [NSMenuItem] = []
-        if message.author.id == store.me?.id {
-            own = [NSMenuItem.separator()] + removalItems(for: message)
-            own.append(ActionMenuItem("Delete Message…") { [weak self] in self?.confirmDelete(message) })
+        let isMine = message.author.id == store.me?.id
+        let isPlain = !PrivateV4Controller.isV4Carrier(message.content) && PrivateMessaging.kind(of: message.content) == .plain
+        var items: [NSMenuItem] = []
+
+        if store.canSendMessages(in: message.channelId) {
+            items.append(ActionMenuItem("Reply", symbol: "arrowshape.turn.up.left") { [weak self] in
+                self?.startReply(to: message)
+            })
         }
-        return [
-            ActionMenuItem("Copy Text", enabled: !message.content.isEmpty) { [weak self] in
+
+        // Quick-react submenu (`M-03`)
+        let reactMenu = NSMenu(title: "Add Reaction")
+        for unicode in ["👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "✅", "👀", "🙏"] {
+            reactMenu.addItem(ActionMenuItem(unicode) { [weak self] in
+                self?.session.toggleReaction(ReactionEmoji(name: unicode), on: message)
+            })
+        }
+        reactMenu.addItem(.separator())
+        reactMenu.addItem(ActionMenuItem("Custom Emoji…", symbol: "face.smiling") { [weak self] in
+            self?.promptCustomReaction(on: message)
+        })
+        let reactItem = NSMenuItem(title: "Add Reaction", action: nil, keyEquivalent: "")
+        reactItem.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        reactItem.submenu = reactMenu
+        items.append(reactItem)
+
+        if isMine && isPlain {
+            items.append(ActionMenuItem("Edit Message", symbol: "pencil") { [weak self] in
+                self?.startEdit(message)
+            })
+        }
+
+        if store.canPinMessages(in: message.channelId) && !PrivateV4Controller.isV4Carrier(message.content) {
+            let currentlyPinned = message.pinned == true
+            items.append(ActionMenuItem(currentlyPinned ? "Unpin Message" : "Pin Message",
+                                        symbol: currentlyPinned ? "pin.slash" : "pin") { [weak self] in
+                self?.session.pinMessage(message.id, in: message.channelId, pinned: !currentlyPinned)
+            })
+        }
+
+        items += [
+            .separator(),
+            ActionMenuItem("Copy Text", symbol: "doc.on.clipboard", enabled: !message.content.isEmpty) { [weak self] in
                 Pasteboard.copy(self?.displayed(message).content ?? message.content)
             },
-            ActionMenuItem("Copy Message Link") {
+            ActionMenuItem("Copy Message Link", symbol: "link") {
                 Pasteboard.copy(DiscordLink.message(message.id, channelID: message.channelId, guildID: guildID))
             },
+            ActionMenuItem("Copy Message ID", symbol: "doc.on.doc") {
+                Pasteboard.copy(message.id)
+            },
             .separator(),
-            ActionMenuItem("Show \(message.author.displayName)'s Profile") { [weak cell] in
+            ActionMenuItem("Show \(message.author.displayName)'s Profile", symbol: "person.crop.circle") { [weak cell] in
                 guard let cell else { return }
                 cell.onAuthorClicked?(cell.authorAnchor)
             },
-        ] + own
+        ]
+
+        if isMine {
+            let removals = removalItems(for: message)
+            if !removals.isEmpty {
+                items.append(.separator())
+                items.append(contentsOf: removals)
+            }
+        }
+        if isMine || store.canManageMessages(in: message.channelId) {
+            items.append(.separator())
+            items.append(ActionMenuItem("Delete Message…", symbol: "trash") { [weak self] in
+                self?.confirmDelete(message)
+            })
+        }
+        return items
+    }
+
+    private func promptCustomReaction(on message: Message) {
+        guard let window = view.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Add Reaction"
+        alert.informativeText = "Type or paste any Unicode emoji (you can press ⌃⌘Space for the macOS Emoji picker)."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        field.placeholderString = "😎"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "React")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return }
+            self?.session.toggleReaction(ReactionEmoji(name: raw), on: message)
+        }
+    }
+
+    private func showReactionUsers(emoji: ReactionEmoji, message: Message, anchor: NSView) {
+        reactionPopover?.close()
+        let vc = ReactionUsersPopoverController(session: session, message: message, emoji: emoji)
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = vc
+        reactionPopover = pop
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
     }
 
     // MARK: - Removing images and messages
@@ -1917,11 +2277,14 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
     var reelResolver: ((PrivateImage) -> [PrivateImage]?)?
     /// The message's own items for the right-click menu.
     var contextItems: (() -> [NSMenuItem])?
+    var onToggleReaction: ((ReactionEmoji) -> Void)?
+    var onShowReactionUsers: ((ReactionEmoji, NSView) -> Void)?
     /// How much of the header line is the author's name, which opens their profile like the picture does.
     var authorNameWidth: CGFloat = 0
     /// Reused between rows; only as many as the busiest message needed are ever created.
     private var embedTexts: [NSTextView] = []
     private var mediaViews: [MediaView] = []
+    private var reactionViews: [ReactionPillView] = []
     private var current = MessageLayout()
 
     override var isFlipped: Bool { true }
@@ -1991,6 +2354,28 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
                 view.isHidden = true
             }
         }
+        while reactionViews.count < layout.reactions.count {
+            let pill = ReactionPillView()
+            addSubview(pill)
+            reactionViews.append(pill)
+        }
+        for (i, pill) in reactionViews.enumerated() {
+            if i < layout.reactions.count {
+                let item = layout.reactions[i]
+                pill.isHidden = false
+                pill.frame = item.frame
+                pill.configure(item.reaction)
+                pill.onClick = { [weak self] in self?.onToggleReaction?(item.reaction.emoji) }
+                pill.onInspect = { [weak self, weak pill] in
+                    guard let pill else { return }
+                    self?.onShowReactionUsers?(item.reaction.emoji, pill)
+                }
+            } else {
+                pill.isHidden = true
+                pill.onClick = nil
+                pill.onInspect = nil
+            }
+        }
         needsLayout = true
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
@@ -2048,6 +2433,8 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
         filmResolver = nil
         reelResolver = nil
         contextItems = nil
+        onToggleReaction = nil
+        onShowReactionUsers = nil
     }
 
     /// Right-click anywhere on the message.
@@ -2088,6 +2475,9 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
         for (i, media) in current.media.enumerated() where i < mediaViews.count {
             mediaViews[i].frame = media.frame
         }
+        for (i, pill) in current.reactions.enumerated() where i < reactionViews.count {
+            reactionViews[i].frame = pill.frame
+        }
     }
 
     /// Embed cards: a faint background and a coloured bar on the left, drawn with dynamic colours.
@@ -2099,5 +2489,174 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
             NSBezierPath(roundedRect: NSRect(x: box.frame.minX, y: box.frame.minY, width: 4, height: box.frame.height),
                          xRadius: 2, yRadius: 2).fill()
         }
+    }
+}
+
+/// Interactive rounded reaction pill (`M-03`): click to toggle, right-click to see who reacted.
+@MainActor
+private final class ReactionPillView: NSView {
+    var onClick: (() -> Void)?
+    var onInspect: (() -> Void)?
+
+    private let label = NSTextField(labelWithString: "")
+    private var reactedByMe = false
+    private var hovered = false { didSet { refreshColors() } }
+    private var tracking: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func configure(_ reaction: Reaction) {
+        reactedByMe = reaction.me
+        label.stringValue = "\(reaction.emoji.displayLabel) \(reaction.count)"
+        toolTip = "\(reaction.emoji.displayLabel) · \(reaction.count) reaction\(reaction.count == 1 ? "" : "s") (right-click to see who reacted)"
+        setAccessibilityLabel("\(reaction.emoji.displayLabel), \(reaction.count)")
+        refreshColors()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onClick?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onInspect?()
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshColors()
+    }
+
+    private func refreshColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if reactedByMe {
+                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(hovered ? 0.28 : 0.18).cgColor
+                layer?.borderWidth = 1
+                layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.65).cgColor
+                label.textColor = .controlAccentColor
+            } else {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(hovered ? 0.12 : 0.06).cgColor
+                layer?.borderWidth = 1
+                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.4).cgColor
+                label.textColor = .labelColor
+            }
+        }
+    }
+}
+
+/// Compact popover listing users who reacted with a specific emoji (`M-03`).
+@MainActor
+private final class ReactionUsersPopoverController: NSViewController {
+    private let session: DiscordSession
+    private let message: Message
+    private let emoji: ReactionEmoji
+    private let stack = NSStackView()
+
+    init(session: DiscordSession, message: Message, emoji: ReactionEmoji) {
+        self.session = session
+        self.message = message
+        self.emoji = emoji
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let header = NSTextField(labelWithString: "\(emoji.displayLabel) Reactions")
+        header.font = Theme.boldFont
+        let loading = NSTextField(labelWithString: "Loading…")
+        loading.font = Theme.smallFont
+        loading.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(header)
+        stack.addArrangedSubview(loading)
+
+        let root = NSView()
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            root.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
+        ])
+        view = root
+        preferredContentSize = root.fittingSize
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let users = try await self.session.rest.reactionUsers(self.emoji, on: self.message.id, in: self.message.channelId)
+                self.render(users: users)
+            } catch {
+                self.renderError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func render(users: [User]) {
+        stack.arrangedSubviews.dropFirst().forEach { $0.removeFromSuperview() }
+        if users.isEmpty {
+            let empty = NSTextField(labelWithString: "No reactions yet.")
+            empty.font = Theme.smallFont
+            empty.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(empty)
+        } else {
+            let gid = session.store.channel(message.channelId)?.guildId
+            for user in users.prefix(25) {
+                let name = gid.flatMap { session.store.memberName(user.id, in: $0) } ?? user.displayName
+                let lbl = NSTextField(labelWithString: "\(name) (@\(user.username))")
+                lbl.font = Theme.smallFont
+                lbl.lineBreakMode = .byTruncatingTail
+                stack.addArrangedSubview(lbl)
+            }
+        }
+        view.layoutSubtreeIfNeeded()
+        preferredContentSize = view.fittingSize
+    }
+
+    private func renderError(_ msg: String) {
+        stack.arrangedSubviews.dropFirst().forEach { $0.removeFromSuperview() }
+        let err = NSTextField(wrappingLabelWithString: msg)
+        err.font = Theme.smallFont
+        err.textColor = .systemRed
+        stack.addArrangedSubview(err)
+        view.layoutSubtreeIfNeeded()
+        preferredContentSize = view.fittingSize
     }
 }

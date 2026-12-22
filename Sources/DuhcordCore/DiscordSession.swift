@@ -46,10 +46,21 @@ public final class DiscordSession: GatewayClientDelegate {
 
     public static let pageSize = 50
 
-    public init(token: String) {
+    public init(token: String, initialStatus: String = "online") {
         rest = RESTClient(token: token)
-        gateway = GatewayClient(token: token)
+        gateway = GatewayClient(token: token, initialStatus: initialStatus)
         gateway.delegate = self
+    }
+
+    /// Updates our live presence status and optional custom status over the Gateway.
+    public func updatePresence(status: String, customStatus: CustomStatusSetting? = nil) {
+        gateway.updatePresence(status: status, customStatus: customStatus)
+    }
+
+    /// Subscribes to a guild channel's live member list ranges (e.g. `[[0, 99]]`) via Opcode 37.
+    public func subscribeMemberList(guildID: Snowflake, channelID: Snowflake, ranges: [[Int]] = [[0, 99]]) {
+        subscribedGuilds.insert(guildID)
+        gateway.subscribe(toGuild: guildID, channelID: channelID, ranges: ranges)
     }
 
     public func connect() { gateway.connect() }
@@ -196,8 +207,10 @@ public final class DiscordSession: GatewayClientDelegate {
         Task { try? await rest.sendTyping(channelID: channelID) }
     }
 
-    /// Sends a message, with `files` as its attachments.
-    public func send(_ content: String, files: [UploadFile] = [], to channelID: Snowflake, completion: @escaping (Error?) -> Void) {
+    /// Sends a message, with optional `files` and optional reply target.
+    public func send(_ content: String, files: [UploadFile] = [], replyToMessageID: Snowflake? = nil,
+                     mentionRepliedUser: Bool = true, to channelID: Snowflake,
+                     completion: @escaping (Error?) -> Void) {
         // Sending ends our typing indicator on Discord's side; the next keystroke starts a fresh one.
         lastTypingSent[channelID] = nil
         // A snowflake-shaped nonce from the current time; clamped so a clock set before 2015 can't trap.
@@ -205,11 +218,48 @@ public final class DiscordSession: GatewayClientDelegate {
         Task { @MainActor in
             do {
                 // The gateway echoes the message back as MESSAGE_CREATE, which adds it to the store.
-                try await rest.sendMessage(content, to: channelID, nonce: nonce, files: files)
+                try await rest.sendMessage(content, to: channelID, nonce: nonce, files: files,
+                                           replyToMessageID: replyToMessageID,
+                                           mentionRepliedUser: mentionRepliedUser)
                 completion(nil)
             } catch {
                 reportIfUnreachable(error)
                 completion(error)
+            }
+        }
+    }
+
+    /// Toggles our reaction on a message.
+    public func toggleReaction(_ emoji: ReactionEmoji, on message: Message, completion: ((Error?) -> Void)? = nil) {
+        let alreadyReacted = message.reactions.first(where: { $0.emoji.key == emoji.key })?.me ?? false
+        Task { @MainActor in
+            do {
+                if alreadyReacted {
+                    try await rest.removeReaction(emoji, from: message.id, in: message.channelId)
+                } else {
+                    try await rest.addReaction(emoji, to: message.id, in: message.channelId)
+                }
+                completion?(nil)
+            } catch {
+                reportIfUnreachable(error)
+                completion?(error)
+            }
+        }
+    }
+
+    public func pinMessage(_ messageID: Snowflake, in channelID: Snowflake, pinned: Bool,
+                           completion: ((Error?) -> Void)? = nil) {
+        Task { @MainActor in
+            do {
+                if pinned {
+                    try await rest.pinMessage(messageID, in: channelID)
+                } else {
+                    try await rest.unpinMessage(messageID, in: channelID)
+                }
+                completion?(nil)
+            } catch {
+                reportIfUnreachable(error)
+                completion?(error)
             }
         }
     }

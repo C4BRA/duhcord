@@ -102,12 +102,64 @@ final class AudioIO {
     let mixer = Mixer()
     /// 20 ms of mono microphone audio at 48 kHz, delivered on an audio thread.
     var onFrame: (([Float]) -> Void)?
+    /// Fired when CoreAudio hardware devices or default input/output devices change mid-call.
+    var onDevicesChanged: (() -> Void)?
 
     private var engine: AVAudioEngine?
     private var capturing = false
     private var tapBuffer: TapBuffer?
     /// The call's speaker volume. 1 leaves the samples as they are; this never changes the Mac's volume.
     private var outputVolume: Float = 1
+    private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var listenerQueue: DispatchQueue?
+    private var listenersRegistered = false
+
+    func startMonitoringDevices(on queue: DispatchQueue) {
+        guard !listenersRegistered else { return }
+        listenerQueue = queue
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.onDevicesChanged?()
+        }
+        deviceListenerBlock = block
+        let selectors: [AudioObjectPropertySelector] = [
+            kAudioHardwarePropertyDevices,
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioHardwarePropertyDefaultOutputDevice,
+        ]
+        for selector in selectors {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &address, queue, block
+            )
+        }
+        listenersRegistered = true
+    }
+
+    func stopMonitoringDevices() {
+        guard listenersRegistered, let block = deviceListenerBlock, let queue = listenerQueue else { return }
+        let selectors: [AudioObjectPropertySelector] = [
+            kAudioHardwarePropertyDevices,
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioHardwarePropertyDefaultOutputDevice,
+        ]
+        for selector in selectors {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &address, queue, block
+            )
+        }
+        listenersRegistered = false
+        deviceListenerBlock = nil
+        listenerQueue = nil
+    }
 
     func setOutputVolume(_ volume: Float) {
         outputVolume = VoiceAudioSettings.volume(volume)

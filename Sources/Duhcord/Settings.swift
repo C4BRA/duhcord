@@ -68,6 +68,12 @@ enum Settings {
         static let outputDevice = "outputDeviceUID"
         static let inputVolume = "inputVolume"
         static let outputVolume = "outputVolume"
+        static let showClanTags = "showClanTags"
+        static let showNameplates = "showNameplates"
+        static let inspectorVisible = "inspectorVisible"
+        static let inspectorMode = "inspectorMode"
+        static let collapsedCategories = "collapsedCategories"
+        static let hideMutedChannels = "hideMutedChannels"
     }
 
     static func registerDefaults() {
@@ -85,6 +91,10 @@ enum Settings {
             Key.compressVideos: true,
             Key.inputVolume: 1.0,
             Key.outputVolume: 1.0,
+            Key.showClanTags: true,
+            Key.showNameplates: false,
+            Key.inspectorVisible: true,
+            Key.inspectorMode: "members",
         ])
     }
 
@@ -172,6 +182,38 @@ enum Settings {
     static var outputVolume: Double {
         get { volume(Key.outputVolume) }
         set { set(min(1, max(0, newValue)), for: Key.outputVolume) }
+    }
+
+    /// Show subtle Guild/Clan tag pills next to members in the Members List.
+    static var showClanTags: Bool {
+        get { defaults.bool(forKey: Key.showClanTags) }
+        set { set(newValue, for: Key.showClanTags) }
+    }
+
+    /// Show Nitro profile nameplate gradients behind rows in the Members List (off by default to preserve HIG vibrancy).
+    static var showNameplates: Bool {
+        get { defaults.bool(forKey: Key.showNameplates) }
+        set { set(newValue, for: Key.showNameplates) }
+    }
+
+    static var inspectorVisible: Bool {
+        get { defaults.bool(forKey: Key.inspectorVisible) }
+        set { defaults.set(newValue, forKey: Key.inspectorVisible) }
+    }
+
+    static var inspectorMode: String {
+        get { defaults.string(forKey: Key.inspectorMode) ?? "members" }
+        set { defaults.set(newValue, forKey: Key.inspectorMode) }
+    }
+
+    static var collapsedCategories: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.collapsedCategories) ?? []) }
+        set { defaults.set(Array(newValue), forKey: Key.collapsedCategories) }
+    }
+
+    static var hiddenMutedGuilds: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.hideMutedChannels) ?? []) }
+        set { set(Array(newValue), for: Key.hideMutedChannels) }
     }
 
     /// Settings that change how messages are laid out.

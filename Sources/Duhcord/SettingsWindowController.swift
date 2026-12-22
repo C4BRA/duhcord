@@ -19,6 +19,8 @@ final class SettingsWindowController: NSWindowController {
     private let sound = NSButton(checkboxWithTitle: "Play a sound", target: nil, action: nil)
     private let dockBadge = NSButton(checkboxWithTitle: "Show mention count on the Dock icon", target: nil, action: nil)
     private let compact = NSButton(checkboxWithTitle: "Compact layout", target: nil, action: nil)
+    private let showClanTags = NSButton(checkboxWithTitle: "Show server tags in Members List", target: nil, action: nil)
+    private let showNameplates = NSButton(checkboxWithTitle: "Show Nitro nameplates in Members List", target: nil, action: nil)
     private let mediaPreviews = NSPopUpButton()
     private let sendTyping = NSButton(checkboxWithTitle: "Show when I'm typing", target: nil, action: nil)
     private let allowCompanionChat = NSButton(
@@ -236,7 +238,7 @@ final class SettingsWindowController: NSWindowController {
             + "location and other details are left out."
         allowCompanionChat.toolTip = "The Companion lets people on Discord client mods (Vencord, BetterDiscord, Replugged) chat privately with you. "
             + "It doesn't have Duhcord's Mac protections, so you approve each Companion key yourself."
-        [sound, dockBadge, compact, checkForUpdates, sendTyping, limitData, allowCompanionChat, compressVideos].forEach {
+        [sound, dockBadge, compact, showClanTags, showNameplates, checkForUpdates, sendTyping, limitData, allowCompanionChat, compressVideos].forEach {
             $0.target = self
             $0.action = #selector(changed)
         }
@@ -253,6 +255,8 @@ final class SettingsWindowController: NSWindowController {
             [NSGridCell.emptyContentView, sound],
             [NSGridCell.emptyContentView, dockBadge],
             [label("Layout:"), compact],
+            [NSGridCell.emptyContentView, showClanTags],
+            [NSGridCell.emptyContentView, showNameplates],
             [label("Images:"), mediaPreviews],
             [label("Animate GIFs:"), animateGIFs],
             [label("Videos:"), compressVideos],
@@ -335,6 +339,8 @@ final class SettingsWindowController: NSWindowController {
         sound.state = Settings.notificationSound ? .on : .off
         dockBadge.state = Settings.dockBadge ? .on : .off
         compact.state = Settings.compactLayout ? .on : .off
+        showClanTags.state = Settings.showClanTags ? .on : .off
+        showNameplates.state = Settings.showNameplates ? .on : .off
         checkForUpdates.state = Settings.checkForUpdates ? .on : .off
         mediaPreviews.selectItem(at: Settings.mediaPreviews.rawValue)
         sendTyping.state = Settings.sendTypingIndicator ? .on : .off
@@ -350,6 +356,8 @@ final class SettingsWindowController: NSWindowController {
         Settings.notificationSound = sound.state == .on
         Settings.dockBadge = dockBadge.state == .on
         Settings.compactLayout = compact.state == .on
+        Settings.showClanTags = showClanTags.state == .on
+        Settings.showNameplates = showNameplates.state == .on
         Settings.checkForUpdates = checkForUpdates.state == .on
         Settings.mediaPreviews = Settings.MediaPreviews(rawValue: mediaPreviews.indexOfSelectedItem) ?? .always
         Settings.sendTypingIndicator = sendTyping.state == .on

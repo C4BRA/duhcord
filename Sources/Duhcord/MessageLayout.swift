@@ -44,12 +44,18 @@ struct MessageLayout {
         let externalVideo: Bool
     }
 
+    struct ReactionPill {
+        let frame: NSRect
+        let reaction: Reaction
+    }
+
     var height: CGFloat = 0
     var header: NSRect?
     var body = Text(frame: .zero, text: NSAttributedString())
     var boxes: [Box] = []
     var texts: [Text] = []
     var media: [Media] = []
+    var reactions: [ReactionPill] = []
     /// The author's profile picture, beside the name line (not on grouped follow-up messages).
     var avatar: (frame: NSRect, url: URL?)?
 }
@@ -66,7 +72,7 @@ enum MessageLayoutBuilder {
 
     static func build(message: Message, grouped: Bool, cellWidth: CGFloat, sidePadding: CGFloat, headerHeight: CGFloat,
                       scale: CGFloat, topPadding: CGFloat, bottomPadding: CGFloat, resolver: Markdown.Resolver,
-                      privateImages: [PrivateImage] = []) -> MessageLayout {
+                      privateImages: [PrivateImage] = [], avatarURLOverride: URL? = nil) -> MessageLayout {
         let mode = Settings.mediaPreviews
         let showMedia = mode != .off
         // Everything sits right of a column for profile pictures, so follow-ups line up under the name.
@@ -77,8 +83,8 @@ enum MessageLayoutBuilder {
         var y = topPadding
 
         if !grouped {
-            layout.avatar = (NSRect(x: sidePadding, y: y + 2, width: avatarSize, height: avatarSize),
-                             MediaRequest.avatarURL(for: message.author, pixels: Int(avatarSize * scale)))
+            let avatarURL = avatarURLOverride ?? MediaRequest.avatarURL(for: message.author, pixels: Int(avatarSize * scale))
+            layout.avatar = (NSRect(x: sidePadding, y: y + 2, width: avatarSize, height: avatarSize), avatarURL)
             layout.header = NSRect(x: x, y: y, width: width, height: headerHeight)
             y += headerHeight
         }
@@ -195,6 +201,31 @@ enum MessageLayoutBuilder {
             layout.boxes.append(MessageLayout.Box(frame: NSRect(x: x, y: boxTop, width: boxWidth, height: boxBottom - boxTop),
                                                   color: embed.color.map(color(from:))))
             y = boxBottom
+        }
+
+        // Reaction pills row(s) below text, media, and embeds (`M-03`).
+        if !message.reactions.isEmpty {
+            let pillHeight: CGFloat = 22
+            let pillGap: CGFloat = 5
+            var rx = x
+            var ry = y + 5
+            let maxX = x + width
+            let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            for reaction in message.reactions {
+                let text = "\(reaction.emoji.displayLabel) \(reaction.count)"
+                let textW = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+                let pillW = min(max(38, textW + 14), width)
+                if rx > x && rx + pillW > maxX {
+                    rx = x
+                    ry += pillHeight + 4
+                }
+                layout.reactions.append(MessageLayout.ReactionPill(
+                    frame: NSRect(x: rx, y: ry, width: pillW, height: pillHeight),
+                    reaction: reaction
+                ))
+                rx += pillW + pillGap
+            }
+            y = ry + pillHeight + 2
         }
 
         layout.height = max(y, layout.avatar?.frame.maxY ?? 0) + bottomPadding

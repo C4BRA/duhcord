@@ -57,6 +57,7 @@ final class VoiceCall: @unchecked Sendable {
     /// Capture, playback and the devices. Volume is not part of it: a volume change must not restart the engine.
     private var audioRun: AudioRun?
     private var audioSettings: VoiceAudioSettings
+    private var hotPlugWorkItem: DispatchWorkItem?
 
     private struct AudioRun: Equatable {
         var capture: Bool
@@ -92,6 +93,23 @@ final class VoiceCall: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { self.captured(frame) }
         }
+        audio.onDevicesChanged = { [weak self] in
+            guard let self else { return }
+            self.scheduleHotPlugRebuild()
+        }
+        audio.startMonitoringDevices(on: queue)
+    }
+
+    private func scheduleHotPlugRebuild() {
+        guard connected, !stopped else { return }
+        hotPlugWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.connected, !self.stopped else { return }
+            self.audioRun = nil
+            self.runAudio()
+        }
+        hotPlugWorkItem = item
+        queue.asyncAfter(deadline: .now() + 0.3, execute: item)
     }
 
     func start() {
@@ -141,6 +159,9 @@ final class VoiceCall: @unchecked Sendable {
         socket = nil
         udp?.cancel()
         udp = nil
+        hotPlugWorkItem?.cancel()
+        hotPlugWorkItem = nil
+        audio.stopMonitoringDevices()
         audio.stop()
         dave = nil
         if report { onEvent?(.ended(reason: reason)) }

@@ -97,7 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         session?.disconnect()
         sessionToken = token
         sessionAccountID = accountID
-        let session = DiscordSession(token: token)
+        let initialStatus = AccountStore.lastStatus(for: accountID)
+        let session = DiscordSession(token: token, initialStatus: initialStatus)
         session.delegate = self
         session.isActive = NSApp.isActive
         self.session = session
@@ -428,7 +429,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         // aren't decrypted into Notification Centre, which keeps a copy.
         let supportsPrivate = channel?.kind == .dm && channel?.recipients?.count == 1
         let text: String
-        if supportsPrivate {
+        if PrivateV4Controller.isV4Carrier(message.content) {
+            text = "🔒 Private message"
+        } else if supportsPrivate {
             switch PrivateMessaging.kind(of: message.content) {
             case .plain:
                 text = Markdown.plainText(message.content, resolver: session.store.resolver(for: message))
@@ -540,6 +543,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         let view = NSMenu(title: "View")
         let sidebar = view.addItem(withTitle: "Show Sidebar", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
         sidebar.keyEquivalentModifierMask = [.control, .command]
+        let membersItem = view.addItem(withTitle: "Toggle Members List", action: #selector(MainWindowController.toggleMembersInspector(_:)), keyEquivalent: "m")
+        membersItem.keyEquivalentModifierMask = [.option, .command]
+        let pinsItem = view.addItem(withTitle: "Pinned Messages", action: #selector(MainWindowController.togglePinsInspector(_:)), keyEquivalent: "p")
+        pinsItem.keyEquivalentModifierMask = [.shift, .command]
         let privateItem = view.addItem(withTitle: "Private Messages", action: #selector(MainWindowController.togglePrivateMessages(_:)), keyEquivalent: "p")
         privateItem.keyEquivalentModifierMask = [.command, .option]
         view.addItem(.separator())

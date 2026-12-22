@@ -43,7 +43,8 @@ public enum MediaRequest {
         if isAllowedHost(host) { return true }
         guard host == "cdn.discordapp.com" else { return false }
         let path = url.path
-        if ["/avatars/", "/icons/", "/embed/avatars/", "/banners/", "/app-icons/", "/app-assets/", "/badge-icons/"]
+        if ["/avatars/", "/icons/", "/embed/avatars/", "/banners/", "/app-icons/", "/app-assets/", "/badge-icons/",
+            "/role-icons/", "/clan-badges/", "/guild-tag-badges/", "/emojis/", "/assets/collectibles/"]
             .contains(where: { path.hasPrefix($0) }) { return true }
         // Server profile pictures and banners: /guilds/{guild}/users/{user}/avatars|banners/{hash}
         let parts = path.split(separator: "/")
@@ -76,6 +77,36 @@ public enum MediaRequest {
     public static func iconURL(for guild: Guild, pixels: Int) -> URL? {
         guard let hash = guild.icon, !hash.isEmpty else { return nil }
         return URL(string: "https://cdn.discordapp.com/icons/\(guild.id)/\(hash).webp?size=\(cdnSize(forPixels: pixels))")
+    }
+
+    /// A server's banner image, or nil if none.
+    public static func guildBannerURL(guildID: Snowflake, hash: String?, pixels: Int) -> URL? {
+        guard let hash, !hash.isEmpty else { return nil }
+        return URL(string: "https://cdn.discordapp.com/banners/\(guildID)/\(hash).webp?size=\(cdnSize(forPixels: pixels))")
+    }
+
+    /// A member's server-specific avatar, or nil to fall back to the account's global avatar.
+    public static func guildMemberAvatarURL(guildID: Snowflake, userID: Snowflake, hash: String?, pixels: Int) -> URL? {
+        guard let hash, !hash.isEmpty else { return nil }
+        return URL(string: "https://cdn.discordapp.com/guilds/\(guildID)/users/\(userID)/avatars/\(hash).webp?size=\(cdnSize(forPixels: pixels))")
+    }
+
+    /// A role's icon, or nil if none.
+    public static func roleIconURL(roleID: Snowflake, hash: String?, pixels: Int) -> URL? {
+        guard let hash, !hash.isEmpty else { return nil }
+        return URL(string: "https://cdn.discordapp.com/role-icons/\(roleID)/\(hash).webp?size=\(cdnSize(forPixels: pixels))")
+    }
+
+    /// A user's guild/clan tag badge icon.
+    public static func clanBadgeURL(guildID: Snowflake, hash: String?, pixels: Int) -> URL? {
+        guard let hash, !hash.isEmpty else { return nil }
+        return URL(string: "https://cdn.discordapp.com/guild-tag-badges/\(guildID)/\(hash).webp?size=\(cdnSize(forPixels: pixels))")
+    }
+
+    /// A custom emoji image from Discord's CDN (static WebP unless animated is requested).
+    public static func emojiURL(id: Snowflake, animated: Bool = false, pixels: Int = 48) -> URL? {
+        let ext = animated ? "gif" : "webp"
+        return URL(string: "https://cdn.discordapp.com/emojis/\(id).\(ext)?size=\(cdnSize(forPixels: pixels))")
     }
 
     /// An encrypted image in a private message: an attachment on Discord's file CDN, over https. The only CDN
