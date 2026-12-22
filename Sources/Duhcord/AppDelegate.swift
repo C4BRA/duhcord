@@ -497,6 +497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "Edit Profile…", action: #selector(MainWindowController.showEditProfile(_:)), keyEquivalent: "")
         let accounts = NSMenu(title: "Switch Account")
         accounts.delegate = self
         appMenu.addItem(submenu: accounts, title: "Switch Account")
@@ -518,6 +519,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         let addServer = file.addItem(withTitle: "Add or Join Server…", action: #selector(MainWindowController.showCreateOrJoinServer(_:)),
                                      keyEquivalent: "n")
         addServer.keyEquivalentModifierMask = [.command, .shift]
+        let newGroupDM = file.addItem(withTitle: "New Group DM…", action: #selector(MainWindowController.showCreateGroupDM(_:)),
+                                      keyEquivalent: "n")
+        newGroupDM.keyEquivalentModifierMask = [.command, .option]
         let attach = file.addItem(withTitle: "Attach Files…", action: #selector(MessagesViewController.attachFiles(_:)),
                                   keyEquivalent: "a")
         attach.keyEquivalentModifierMask = [.command, .shift]
@@ -561,6 +565,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
 
         let go = NSMenu(title: "Go")
         go.addItem(withTitle: "Jump to Channel…", action: #selector(MainWindowController.showQuickSwitcher(_:)), keyEquivalent: "k")
+        let friendsItem = go.addItem(withTitle: "Friends…", action: #selector(MainWindowController.showFriends(_:)), keyEquivalent: "f")
+        friendsItem.keyEquivalentModifierMask = [.shift, .command]
+        let inboxItem = go.addItem(withTitle: "Inbox & Mentions…", action: #selector(MainWindowController.showInbox(_:)), keyEquivalent: "i")
+        inboxItem.keyEquivalentModifierMask = [.shift, .command]
+        go.addItem(.separator())
         let prev = go.addItem(withTitle: "Previous Channel", action: #selector(MainWindowController.selectPreviousChannel(_:)), keyEquivalent: String(Character(UnicodeScalar(NSUpArrowFunctionKey)!)))
         prev.keyEquivalentModifierMask = [.option, .command]
         let next = go.addItem(withTitle: "Next Channel", action: #selector(MainWindowController.selectNextChannel(_:)), keyEquivalent: String(Character(UnicodeScalar(NSDownArrowFunctionKey)!)))
@@ -571,6 +580,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
 
         // Keyboard control of calls, so voice works without the mouse.
         let voice = NSMenu(title: "Voice")
+        voice.addItem(withTitle: "Start / Join DM Call", action: #selector(MainWindowController.startOrJoinDMCall(_:)), keyEquivalent: "")
+        voice.addItem(.separator())
         let mute = voice.addItem(withTitle: "Mute", action: #selector(MainWindowController.toggleMute(_:)), keyEquivalent: "m")
         mute.keyEquivalentModifierMask = [.command, .shift]
         let deafen = voice.addItem(withTitle: "Deafen", action: #selector(MainWindowController.toggleDeafen(_:)), keyEquivalent: "d")

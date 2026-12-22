@@ -50,10 +50,22 @@ enum Theme {
     /// The large search field in Jump To, as in Spotlight.
     static let searchFont = NSFont.preferredFont(forTextStyle: .title1)
 
-    static let messageFont = bodyFont
-    static let messageBoldFont = boldFont
-    static let messageSmallFont = smallFont
-    static let monoFont = NSFont.monospacedSystemFont(ofSize: bodyFont.pointSize - 1, weight: .regular)
+    static var messageFont: NSFont {
+        let size = max(10, bodyFont.pointSize + Settings.fontScale.deltaPoints)
+        return NSFont.systemFont(ofSize: size)
+    }
+    static var messageBoldFont: NSFont {
+        let size = max(10, boldFont.pointSize + Settings.fontScale.deltaPoints)
+        return NSFont.boldSystemFont(ofSize: size)
+    }
+    static var messageSmallFont: NSFont {
+        let size = max(9.5, smallFont.pointSize + Settings.fontScale.deltaPoints * 0.75)
+        return NSFont.systemFont(ofSize: size)
+    }
+    static var monoFont: NSFont {
+        let size = max(9.5, bodyFont.pointSize - 1 + Settings.fontScale.deltaPoints)
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
 
     /// Sidebar and list text follows System Settings → Appearance → Sidebar icon size (or Duhcord's compact
     /// layout, which picks the small size).
@@ -79,17 +91,36 @@ enum Theme {
         revealedSpoilers.removeAll()
     }
 
-    static let heading1Font = NSFont.systemFont(ofSize: bodyFont.pointSize + 6, weight: .bold)
-    static let heading2Font = NSFont.systemFont(ofSize: bodyFont.pointSize + 3.5, weight: .bold)
-    static let heading3Font = NSFont.systemFont(ofSize: bodyFont.pointSize + 1.5, weight: .semibold)
-    static let subtextFont = NSFont.systemFont(ofSize: max(10, bodyFont.pointSize - 2), weight: .regular)
+    static var heading1Font: NSFont {
+        NSFont.systemFont(ofSize: messageFont.pointSize + 6, weight: .bold)
+    }
+    static var heading2Font: NSFont {
+        NSFont.systemFont(ofSize: messageFont.pointSize + 3.5, weight: .bold)
+    }
+    static var heading3Font: NSFont {
+        NSFont.systemFont(ofSize: messageFont.pointSize + 1.5, weight: .semibold)
+    }
+    static var subtextFont: NSFont {
+        NSFont.systemFont(ofSize: max(10, messageFont.pointSize - 2), weight: .regular)
+    }
 
-    static let shortTimeFormatter: DateFormatter = {
+    private static let shortTimeFormatter12: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .none
         f.timeStyle = .short
         return f
     }()
+
+    private static let shortTimeFormatter24: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    static var shortTimeFormatter: DateFormatter {
+        Settings.use24HourTime ? shortTimeFormatter24 : shortTimeFormatter12
+    }
 
     static let dayDividerFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -149,13 +180,26 @@ enum Theme {
         return out
     }
 
-    static let timeFormatter: DateFormatter = {
+    private static let timeFormatter12: DateFormatter = {
         let f = DateFormatter()
         f.doesRelativeDateFormatting = true
         f.dateStyle = .short
         f.timeStyle = .short
         return f
     }()
+
+    private static let timeFormatter24: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.doesRelativeDateFormatting = true
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
+
+    static var timeFormatter: DateFormatter {
+        Settings.use24HourTime ? timeFormatter24 : timeFormatter12
+    }
 
     /// Adjusts a Discord `0xRRGGBB` role color so it stays comfortably legible in Dark and Light mode.
     static func legibleDiscordColor(_ value: Int, in appearance: NSAppearance? = nil) -> NSColor {
@@ -178,7 +222,7 @@ enum Theme {
                        appearance: NSAppearance? = nil) -> NSAttributedString {
         let shownName = displayName ?? message.author.displayName
         let nameColor: NSColor
-        if let roleColor, roleColor != 0 {
+        if Settings.showRoleColors, let roleColor, roleColor != 0 {
             nameColor = legibleDiscordColor(roleColor, in: appearance)
         } else {
             nameColor = .labelColor

@@ -37,6 +37,15 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
     var onSetGuildNotifications: ((Snowflake, Int) -> Void)?
     var onMuteChannel: ((Snowflake, Snowflake, Bool, Int?) -> Void)?
     var onSetChannelNotifications: ((Snowflake, Snowflake, Int) -> Void)?
+    /// Group DM / DM actions (`S-04`).
+    var onCreateGroupDM: (() -> Void)?
+    var onAddGroupDMRecipient: ((Snowflake) -> Void)?
+    var onRenameGroupDM: ((Snowflake) -> Void)?
+    var onCloseOrLeaveDM: ((Snowflake) -> Void)?
+    /// Voice moderation actions (`V-04`).
+    var onVoiceModMute: ((_ userID: Snowflake, _ guildID: Snowflake, _ muted: Bool) -> Void)?
+    var onVoiceModDeafen: ((_ userID: Snowflake, _ guildID: Snowflake, _ deafened: Bool) -> Void)?
+    var onVoiceModMove: ((_ userID: Snowflake, _ guildID: Snowflake, _ channelID: Snowflake?) -> Void)?
     /// Returns true if a channel has active Tier 3/4 Duhcord Private Mode encryption.
     var isPrivateE2EEChannel: ((Snowflake) -> Bool)?
 
@@ -111,6 +120,7 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: AccountBar.height + 16, right: 0)
 
         serverHeader.onClick = { [weak self] anchor in self?.showServerMenu(from: anchor) }
+        serverHeader.onAddDM = { [weak self] in self?.onCreateGroupDM?() }
 
         voiceBar.isHidden = true
         voiceBar.onMute = { [weak self] in self?.voice.toggleMute() }
@@ -178,11 +188,11 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
     func reload() {
         switch place {
         case .directMessages:
-            serverHeader.configure(title: "Direct Messages", interactive: false)
+            serverHeader.configure(title: "Direct Messages", interactive: false, showAddDM: true)
             items = store.privateChannels.map { .channel($0) }
         case .guild(let id):
             let name = store.guilds[id]?.name ?? ""
-            serverHeader.configure(title: name, interactive: !name.isEmpty)
+            serverHeader.configure(title: name, interactive: !name.isEmpty, showAddDM: false)
             items = store.channelList(guildID: id)
         }
         rows = buildRows()
@@ -381,9 +391,11 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         copyMenu.addItem(ActionMenuItem("Copy Server Link", symbol: "link") {
             Pasteboard.copy("https://discord.com/channels/\(guildID)")
         })
-        copyMenu.addItem(ActionMenuItem("Copy Server ID", symbol: "doc.on.doc") {
-            Pasteboard.copy(guildID)
-        })
+        if Settings.developerMode {
+            copyMenu.addItem(ActionMenuItem("Copy Server ID", symbol: "doc.on.doc") {
+                Pasteboard.copy(guildID)
+            })
+        }
         let copyItem = NSMenuItem(title: "Copy Server Info", action: nil, keyEquivalent: "")
         copyItem.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
@@ -560,8 +572,10 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         case .member(let state, let guildID):
             let user = state.member?.user ?? store.memberUser(state.userId, in: guildID)
                 ?? User(id: state.userId, username: "")
+            let locallyMuted = state.userId != store.me?.id && Settings.peerVolume(for: state.userId) <= 0.001
             cell.configureMember(name: name(of: state, in: guildID), user: user, size: table.effectiveRowSizeStyle,
-                                 speaking: voice.speaking.contains(state.userId), state: state)
+                                 speaking: voice.speaking.contains(state.userId), state: state,
+                                 locallyMuted: locallyMuted)
             let userID = state.userId
             cell.setAccessibilityCustomActions([NSAccessibilityCustomAction(name: "Show Profile") { [weak self] in
                 self?.showProfile(userID: userID, guildID: guildID)
@@ -608,10 +622,12 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
                 ActionMenuItem("Copy Link", symbol: "link") {
                     Pasteboard.copy(DiscordLink.channel(c.id, guildID: c.guildId))
                 },
-                ActionMenuItem("Copy Channel ID", symbol: "doc.on.doc") {
-                    Pasteboard.copy(c.id)
-                },
             ]
+            if Settings.developerMode {
+                items.append(ActionMenuItem("Copy Channel ID", symbol: "doc.on.doc") {
+                    Pasteboard.copy(c.id)
+                })
+            }
             if !c.isPrivate, store.canManageChannel(c.id) {
                 items += [
                     .separator(),
@@ -620,12 +636,30 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
                     },
                 ]
             }
-            if c.kind == .dm, let recipient = c.recipients?.first {
-                items += [.separator(), ActionMenuItem("Show \(recipient.displayName)'s Profile", symbol: "person.crop.circle") { [weak self] in
-                    guard let self, let index = self.rows.firstIndex(where: { if case .item(.channel(let x)) = $0 { return x.id == c.id }; return false })
-                    else { return }
-                    self.onShowProfile?(recipient.id, nil, self.table.rect(ofRow: index), self.table)
-                }]
+            if c.kind == .groupDM {
+                items += [
+                    .separator(),
+                    ActionMenuItem("Add Friend to Group…", symbol: "person.badge.plus") { [weak self] in
+                        self?.onAddGroupDMRecipient?(c.id)
+                    },
+                    ActionMenuItem("Rename Group…", symbol: "pencil") { [weak self] in
+                        self?.onRenameGroupDM?(c.id)
+                    },
+                    ActionMenuItem("Leave Group…", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in
+                        self?.onCloseOrLeaveDM?(c.id)
+                    },
+                ]
+            } else if c.kind == .dm {
+                if let recipient = c.recipients?.first {
+                    items += [.separator(), ActionMenuItem("Show \(recipient.displayName)'s Profile", symbol: "person.crop.circle") { [weak self] in
+                        guard let self, let index = self.rows.firstIndex(where: { if case .item(.channel(let x)) = $0 { return x.id == c.id }; return false })
+                        else { return }
+                        self.onShowProfile?(recipient.id, nil, self.table.rect(ofRow: index), self.table)
+                    }]
+                }
+                items.append(ActionMenuItem("Close DM", symbol: "xmark.circle") { [weak self] in
+                    self?.onCloseOrLeaveDM?(c.id)
+                })
             }
             return items
 
@@ -654,8 +688,10 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
             items += [
                 .separator(),
                 ActionMenuItem("Copy Link", symbol: "link") { Pasteboard.copy(DiscordLink.channel(c.id, guildID: c.guildId)) },
-                ActionMenuItem("Copy Channel ID", symbol: "doc.on.doc") { Pasteboard.copy(c.id) },
             ]
+            if Settings.developerMode {
+                items.append(ActionMenuItem("Copy Channel ID", symbol: "doc.on.doc") { Pasteboard.copy(c.id) })
+            }
             if store.canManageChannel(c.id) {
                 items += [
                     .separator(),
@@ -682,10 +718,12 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
                     self?.onEditChannel?(c.id)
                 })
             }
-            items += [
-                .separator(),
-                ActionMenuItem("Copy Category ID", symbol: "doc.on.doc") { Pasteboard.copy(c.id) },
-            ]
+            if Settings.developerMode {
+                items += [
+                    .separator(),
+                    ActionMenuItem("Copy Category ID", symbol: "doc.on.doc") { Pasteboard.copy(c.id) },
+                ]
+            }
             if store.canManageChannel(c.id) {
                 items += [
                     .separator(),
@@ -697,7 +735,7 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
             return items
 
         case .thread(let t):
-            return [
+            var items: [NSMenuItem] = [
                 ActionMenuItem("Mark as Read", symbol: "checkmark.circle", enabled: store.isUnread(t.id)) { [weak self] in
                     self?.onMarkRead?(t.id)
                 },
@@ -705,10 +743,13 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
                 ActionMenuItem("Copy Link", symbol: "link") {
                     Pasteboard.copy(DiscordLink.channel(t.id, guildID: t.guildId))
                 },
-                ActionMenuItem("Copy Thread ID", symbol: "doc.on.doc") {
-                    Pasteboard.copy(t.id)
-                },
             ]
+            if Settings.developerMode {
+                items.append(ActionMenuItem("Copy Thread ID", symbol: "doc.on.doc") {
+                    Pasteboard.copy(t.id)
+                })
+            }
+            return items
 
         case .member(let state, let guildID):
             let userID = state.userId
@@ -722,13 +763,84 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
                 items.append(ActionMenuItem("Message", symbol: "bubble.left") { [weak self] in
                     self?.onMessageUser?(userID)
                 })
+                // Per-User Volume & Local Mute (`V-01`)
+                let currentVol = Settings.peerVolume(for: userID)
+                let volMenu = NSMenu(title: "User Volume")
+                let presets: [(String, Float)] = [
+                    ("Mute Locally (0%)", 0.0),
+                    ("25%", 0.25),
+                    ("50%", 0.5),
+                    ("75%", 0.75),
+                    ("100% (Default)", 1.0),
+                    ("150%", 1.5),
+                    ("200%", 2.0),
+                ]
+                for (title, val) in presets {
+                    let mi = ActionMenuItem(title) { [weak self] in
+                        self?.voice.setPeerVolume(userID, volume: val)
+                        self?.refreshVisibleRows()
+                    }
+                    mi.state = abs(currentVol - val) < 0.05 ? .on : .off
+                    volMenu.addItem(mi)
+                }
+                let volItem = NSMenuItem(title: currentVol <= 0.001 ? "User Volume (Muted)" : "User Volume (\(Int(round(currentVol * 100)))%)",
+                                         action: nil, keyEquivalent: "")
+                volItem.image = NSImage(systemSymbolName: currentVol <= 0.001 ? "speaker.slash" : "speaker.wave.2",
+                                        accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+                volItem.submenu = volMenu
+                items.append(volItem)
+
+                // Voice Moderation (`V-04`)
+                let canMute = store.canMuteMembers(in: guildID)
+                let canDeaf = store.canDeafenMembers(in: guildID)
+                let canMove = store.canMoveMembers(in: guildID)
+                if canMute || canDeaf || canMove {
+                    items.append(.separator())
+                    if canMute {
+                        items.append(ActionMenuItem(state.mute ? "Remove Server Mute" : "Server Mute",
+                                                    symbol: state.mute ? "mic" : "mic.slash") { [weak self] in
+                            self?.onVoiceModMute?(userID, guildID, !state.mute)
+                        })
+                    }
+                    if canDeaf {
+                        items.append(ActionMenuItem(state.deaf ? "Remove Server Deafen" : "Server Deafen",
+                                                    symbol: state.deaf ? "speaker.wave.2" : "speaker.slash") { [weak self] in
+                            self?.onVoiceModDeafen?(userID, guildID, !state.deaf)
+                        })
+                    }
+                    if canMove {
+                        let voiceChannels = store.channelList(guildID: guildID).compactMap { item -> Channel? in
+                            if case .voiceChannel(let vc) = item, vc.id != state.channelId { return vc }
+                            return nil
+                        }
+                        if !voiceChannels.isEmpty {
+                            let moveMenu = NSMenu(title: "Move to Channel")
+                            for vc in voiceChannels {
+                                moveMenu.addItem(ActionMenuItem(vc.displayName, symbol: "speaker.wave.2") { [weak self] in
+                                    self?.onVoiceModMove?(userID, guildID, vc.id)
+                                })
+                            }
+                            let moveItem = NSMenuItem(title: "Move to Channel", action: nil, keyEquivalent: "")
+                            moveItem.image = NSImage(systemSymbolName: "arrow.right.arrow.left", accessibilityDescription: nil)?
+                                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+                            moveItem.submenu = moveMenu
+                            items.append(moveItem)
+                        }
+                        items.append(ActionMenuItem("Disconnect from Voice", symbol: "phone.down") { [weak self] in
+                            self?.onVoiceModMove?(userID, guildID, nil)
+                        })
+                    }
+                }
             }
             if let username = user?.username, !username.isEmpty {
                 items += [
                     .separator(),
                     ActionMenuItem("Copy Username", symbol: "at") { Pasteboard.copy(username) },
-                    ActionMenuItem("Copy User ID", symbol: "doc.on.doc") { Pasteboard.copy(userID) },
                 ]
+            }
+            if Settings.developerMode {
+                items.append(ActionMenuItem("Copy User ID", symbol: "doc.on.doc") { Pasteboard.copy(userID) })
             }
             return items
         }
@@ -941,9 +1053,11 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
 @MainActor
 private final class ServerHeaderButton: NSView {
     var onClick: ((NSView) -> Void)?
+    var onAddDM: (() -> Void)?
 
     private let titleLabel = NSTextField(labelWithString: "")
     private let chevron = NSImageView()
+    private let addDMButton = HoverIconButton(symbol: "plus", label: "New Group DM", pointSize: 12, cornerRadius: 5)
     private var interactive = false
     private var hovered = false { didSet { refreshFill() } }
     private var tracking: NSTrackingArea?
@@ -963,7 +1077,11 @@ private final class ServerHeaderButton: NSView {
         chevron.contentTintColor = .secondaryLabelColor
         chevron.setContentHuggingPriority(.required, for: .horizontal)
 
-        [titleLabel, chevron].forEach {
+        addDMButton.tintColor = .secondaryLabelColor
+        addDMButton.isHidden = true
+        addDMButton.onClick = { [weak self] _ in self?.onAddDM?() }
+
+        [titleLabel, chevron, addDMButton].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             addSubview($0)
         }
@@ -973,15 +1091,20 @@ private final class ServerHeaderButton: NSView {
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: chevron.leadingAnchor, constant: -6),
             chevron.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addDMButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            addDMButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addDMButton.widthAnchor.constraint(equalToConstant: 22),
+            addDMButton.heightAnchor.constraint(equalToConstant: 22),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func configure(title: String, interactive: Bool) {
+    func configure(title: String, interactive: Bool, showAddDM: Bool = false) {
         self.interactive = interactive
         titleLabel.stringValue = title
         chevron.isHidden = !interactive
+        addDMButton.isHidden = !showAddDM
         toolTip = interactive ? "Server Menu" : nil
         setAccessibilityElement(interactive)
         setAccessibilityRole(interactive ? .popUpButton : .staticText)
@@ -1389,14 +1512,15 @@ private final class ChannelCell: NSTableCellView {
         refreshHoverButtons()
     }
 
-    func configureMember(name: String, user: User, size: NSTableView.RowSizeStyle, speaking: Bool, state: VoiceState) {
+    func configureMember(name: String, user: User, size: NSTableView.RowSizeStyle, speaking: Bool,
+                         state: VoiceState, locallyMuted: Bool = false) {
         let side = Theme.IconSize.listAvatar
         addCategoryChannelBtn.isHidden = true
         e2eeBadge.isHidden = true
         showsVoiceChatAction = false
         showsInviteAction = false
         showsEditAction = false
-        alphaValue = 1.0
+        alphaValue = locallyMuted ? 0.65 : 1.0
         use(.avatar, avatarSize: side, indented: true)
         showAvatar(user, side: side)
         avatar.layer?.borderWidth = speaking ? 2 : 0
@@ -1405,17 +1529,17 @@ private final class ChannelCell: NSTableCellView {
         label.textColor = speaking ? .labelColor : .secondaryLabelColor
         badge.count = 0
 
-        let muted = state.selfMute || state.mute
+        let muted = state.selfMute || state.mute || locallyMuted
         let deafened = state.selfDeaf || state.deaf
         muteIcon.isHidden = !muted
         deafenIcon.isHidden = !deafened
-        muteIcon.contentTintColor = state.mute ? .systemRed : .labelColor
+        muteIcon.contentTintColor = (state.mute || locallyMuted) ? .systemRed : .labelColor
         deafenIcon.contentTintColor = state.deaf ? .systemRed : .labelColor
         voiceIcons.isHidden = !(muted || deafened)
 
         var spoken = name + (speaking ? ", speaking" : "")
         if deafened { spoken += state.deaf ? ", deafened by a moderator" : ", deafened" }
-        if muted { spoken += state.mute ? ", muted by a moderator" : ", muted" }
+        if muted { spoken += locallyMuted ? ", locally muted" : (state.mute ? ", muted by a moderator" : ", muted") }
         setAccessibilityLabel(spoken)
         refreshHoverButtons()
     }

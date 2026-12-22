@@ -50,6 +50,53 @@ enum Settings {
         }
     }
 
+    enum AppearanceMode: Int, CaseIterable {
+        case system = 0
+        case light = 1
+        case dark = 2
+
+        var title: String {
+            switch self {
+            case .system: return "System"
+            case .light: return "Light"
+            case .dark: return "Dark"
+            }
+        }
+
+        var nsAppearance: NSAppearance? {
+            switch self {
+            case .system: return nil
+            case .light: return NSAppearance(named: .aqua)
+            case .dark: return NSAppearance(named: .darkAqua)
+            }
+        }
+    }
+
+    enum FontScale: Int, CaseIterable {
+        case small = 0
+        case `default` = 1
+        case large = 2
+        case extraLarge = 3
+
+        var title: String {
+            switch self {
+            case .small: return "Small"
+            case .default: return "Default"
+            case .large: return "Large"
+            case .extraLarge: return "Extra Large"
+            }
+        }
+
+        var deltaPoints: CGFloat {
+            switch self {
+            case .small: return -1.5
+            case .default: return 0
+            case .large: return 2
+            case .extraLarge: return 4
+            }
+        }
+    }
+
     private static let defaults = UserDefaults.standard
 
     enum Key {
@@ -68,12 +115,25 @@ enum Settings {
         static let outputDevice = "outputDeviceUID"
         static let inputVolume = "inputVolume"
         static let outputVolume = "outputVolume"
+        static let peerVolumes = "peerVolumes"
+        static let vadThreshold = "vadThreshold"
+        static let pushToTalk = "pushToTalk"
+        static let voiceProcessing = "voiceProcessing"
         static let showClanTags = "showClanTags"
         static let showNameplates = "showNameplates"
+        static let showRoleColors = "showRoleColors"
+        static let appearanceMode = "appearanceMode"
+        static let fontScale = "fontScale"
+        static let use24HourTime = "use24HourTime"
+        static let developerMode = "developerMode"
         static let inspectorVisible = "inspectorVisible"
         static let inspectorMode = "inspectorMode"
         static let collapsedCategories = "collapsedCategories"
+        static let collapsedFolders = "collapsedFolders"
         static let hideMutedChannels = "hideMutedChannels"
+        static let muteKeybind = "muteKeybind"
+        static let deafenKeybind = "deafenKeybind"
+        static let pttKeybind = "pttKeybind"
     }
 
     static func registerDefaults() {
@@ -91,11 +151,20 @@ enum Settings {
             Key.compressVideos: true,
             Key.inputVolume: 1.0,
             Key.outputVolume: 1.0,
+            Key.vadThreshold: 0.01,
+            Key.pushToTalk: false,
+            Key.voiceProcessing: true,
             Key.showClanTags: true,
             Key.showNameplates: false,
+            Key.showRoleColors: true,
+            Key.appearanceMode: AppearanceMode.system.rawValue,
+            Key.fontScale: FontScale.default.rawValue,
+            Key.use24HourTime: false,
+            Key.developerMode: true,
             Key.inspectorVisible: true,
             Key.inspectorMode: "members",
         ])
+        NSApp?.appearance = appearanceMode.nsAppearance
     }
 
     static var notifications: NotificationLevel {
@@ -216,11 +285,124 @@ enum Settings {
         set { set(Array(newValue), for: Key.hideMutedChannels) }
     }
 
+    static var collapsedFolders: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.collapsedFolders) ?? []) }
+        set { defaults.set(Array(newValue), forKey: Key.collapsedFolders) }
+    }
+
+    static var peerVolumes: [String: Float] {
+        get {
+            guard let raw = defaults.dictionary(forKey: Key.peerVolumes) as? [String: NSNumber] else { return [:] }
+            return raw.mapValues { VoiceAudioSettings.peerVolume($0.floatValue) }
+        }
+        set {
+            let clean = newValue.filter { abs($0.value - 1.0) > 0.001 }
+            defaults.set(clean, forKey: Key.peerVolumes)
+            NotificationCenter.default.post(name: didChange, object: nil, userInfo: [keyInfo: Key.peerVolumes])
+        }
+    }
+
+    static func peerVolume(for userID: String) -> Float {
+        peerVolumes[userID] ?? 1.0
+    }
+
+    static func setPeerVolume(_ volume: Float, for userID: String) {
+        var map = peerVolumes
+        let clamped = VoiceAudioSettings.peerVolume(volume)
+        if abs(clamped - 1.0) < 0.001 {
+            map.removeValue(forKey: userID)
+        } else {
+            map[userID] = clamped
+        }
+        peerVolumes = map
+    }
+
+    static var vadThreshold: Double {
+        get {
+            guard defaults.object(forKey: Key.vadThreshold) != nil else { return 0.01 }
+            return Double(VoiceAudioSettings.clampVAD(Float(defaults.double(forKey: Key.vadThreshold))))
+        }
+        set { set(Double(VoiceAudioSettings.clampVAD(Float(newValue))), for: Key.vadThreshold) }
+    }
+
+    static var pushToTalk: Bool {
+        get { defaults.bool(forKey: Key.pushToTalk) }
+        set { set(newValue, for: Key.pushToTalk) }
+    }
+
+    static var voiceProcessing: Bool {
+        get { defaults.object(forKey: Key.voiceProcessing) == nil ? true : defaults.bool(forKey: Key.voiceProcessing) }
+        set { set(newValue, for: Key.voiceProcessing) }
+    }
+
+    static var appearanceMode: AppearanceMode {
+        get { AppearanceMode(rawValue: defaults.integer(forKey: Key.appearanceMode)) ?? .system }
+        set {
+            set(newValue.rawValue, for: Key.appearanceMode)
+            NSApp?.appearance = newValue.nsAppearance
+        }
+    }
+
+    static var fontScale: FontScale {
+        get { FontScale(rawValue: defaults.integer(forKey: Key.fontScale)) ?? .default }
+        set { set(newValue.rawValue, for: Key.fontScale) }
+    }
+
+    static var use24HourTime: Bool {
+        get { defaults.bool(forKey: Key.use24HourTime) }
+        set { set(newValue, for: Key.use24HourTime) }
+    }
+
+    static var showRoleColors: Bool {
+        get { defaults.object(forKey: Key.showRoleColors) == nil ? true : defaults.bool(forKey: Key.showRoleColors) }
+        set { set(newValue, for: Key.showRoleColors) }
+    }
+
+    static var developerMode: Bool {
+        get { defaults.object(forKey: Key.developerMode) == nil ? true : defaults.bool(forKey: Key.developerMode) }
+        set { set(newValue, for: Key.developerMode) }
+    }
+
+    static var muteKeybind: Keybind? {
+        get { decodeKeybind(Key.muteKeybind) }
+        set { encodeKeybind(newValue, for: Key.muteKeybind) }
+    }
+
+    static var deafenKeybind: Keybind? {
+        get { decodeKeybind(Key.deafenKeybind) }
+        set { encodeKeybind(newValue, for: Key.deafenKeybind) }
+    }
+
+    static var pttKeybind: Keybind? {
+        get { decodeKeybind(Key.pttKeybind) }
+        set { encodeKeybind(newValue, for: Key.pttKeybind) }
+    }
+
+    private static func decodeKeybind(_ key: String) -> Keybind? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(Keybind.self, from: data)
+    }
+
+    private static func encodeKeybind(_ value: Keybind?, for key: String) {
+        if let value, let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+        NotificationCenter.default.post(name: didChange, object: nil, userInfo: [keyInfo: key])
+    }
+
     /// Settings that change how messages are laid out.
-    static let messageLayoutKeys: Set<String> = [Key.compact, Key.mediaPreviews, Key.animateGIFs]
+    static let messageLayoutKeys: Set<String> = [
+        Key.compact, Key.mediaPreviews, Key.animateGIFs,
+        Key.fontScale, Key.use24HourTime, Key.showRoleColors,
+    ]
 
     /// Settings the voice helper needs to hear about.
-    static let audioKeys: Set<String> = [Key.inputDevice, Key.outputDevice, Key.inputVolume, Key.outputVolume]
+    static let audioKeys: Set<String> = [
+        Key.inputDevice, Key.outputDevice, Key.inputVolume, Key.outputVolume,
+        Key.peerVolumes, Key.vadThreshold, Key.pushToTalk, Key.voiceProcessing,
+    ]
 
     private static func volume(_ key: String) -> Double {
         guard defaults.object(forKey: key) != nil else { return 1 }

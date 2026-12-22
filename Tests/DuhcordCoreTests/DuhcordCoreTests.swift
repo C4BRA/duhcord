@@ -1893,3 +1893,121 @@ final class Wave2ParityTests: XCTestCase {
         XCTAssertEqual(store.customEmojis(preferring: "100").first?.emojis.first?.name, "party")
     }
 }
+
+final class Wave3ParityTests: XCTestCase {
+    func testRelationshipsNotesBansAuditLogAndDMCalls() throws {
+        let decoder = makeDiscordDecoder()
+        let readyJSON = """
+        {
+          "user": {"id": "1", "username": "me"},
+          "session_id": "s",
+          "private_channels": [{"id": "50", "type": 1, "recipients": [{"id": "2", "username": "alice"}]}],
+          "read_state": [],
+          "relationships": [
+            {"id": "2", "type": 1, "user": {"id": "2", "username": "alice"}},
+            {"id": "3", "type": 3, "user": {"id": "3", "username": "bob"}},
+            {"id": "4", "type": 2, "user": {"id": "4", "username": "troll"}}
+          ],
+          "notes": {"2": "Met at WWDC"},
+          "guilds": [{
+            "id": "100",
+            "name": "Alpha",
+            "owner_id": "1",
+            "roles": [{"id": "100", "name": "@everyone", "permissions": "1024", "position": 0, "color": 0}],
+            "channels": [],
+            "members": []
+          }, {
+            "id": "200",
+            "name": "Beta",
+            "roles": [],
+            "channels": [],
+            "members": []
+          }]
+        }
+        """
+        let store = Store()
+        store.apply(.ready(try decoder.decode(ReadyEvent.self, from: Data(readyJSON.utf8))))
+        XCTAssertEqual(store.friends.map(\.id), ["2"])
+        XCTAssertEqual(store.pendingRelationships.map(\.id), ["3"])
+        XCTAssertEqual(store.blockedRelationships.map(\.id), ["4"])
+        XCTAssertEqual(store.note(for: "2"), "Met at WWDC")
+        XCTAssertTrue(store.canKickMembers(in: "100"))
+        XCTAssertTrue(store.canBanMembers(in: "100"))
+        XCTAssertTrue(store.canViewAuditLog(in: "100"))
+
+        store.reorderGuild("200", toIndex: 0)
+        XCTAssertEqual(store.guildOrder, ["200", "100"])
+
+        let noteEvent = try decoder.decode(UserNoteUpdateEvent.self, from: Data(#"{"id": "2", "note": "Updated note"}"#.utf8))
+        store.apply(.userNoteUpdate(noteEvent))
+        XCTAssertEqual(store.note(for: "2"), "Updated note")
+
+        let callEvent = try decoder.decode(DMCallEvent.self, from: Data(#"{"channel_id": "50", "ringing": ["1"]}"#.utf8))
+        store.apply(.callCreate(callEvent))
+        XCTAssertEqual(store.activeDMCalls["50"]?.ringing, ["1"])
+        let callDel = try decoder.decode(DMCallDeleteEvent.self, from: Data(#"{"channel_id": "50"}"#.utf8))
+        store.apply(.callDelete(callDel))
+        XCTAssertNil(store.activeDMCalls["50"])
+
+        let auditJSON = """
+        {
+          "users": [{"id": "1", "username": "me"}],
+          "audit_log_entries": [
+            {"id": "1000000000000000000", "user_id": "1", "target_id": "4", "action_type": 22, "reason": "Spam",
+             "changes": [{"key": "name", "new_value": "general"}]}
+          ]
+        }
+        """
+        let audit = try decoder.decode(AuditLog.self, from: Data(auditJSON.utf8))
+        XCTAssertEqual(audit.auditLogEntries.count, 1)
+        XCTAssertEqual(audit.auditLogEntries.first?.actionDescription, "Banned Member")
+        XCTAssertEqual(audit.auditLogEntries.first?.changes.first?.summaryValue, "general")
+
+        let voiceSrv = try decoder.decode(VoiceServerUpdate.self, from: Data(#"{"token": "tok", "channel_id": "50", "endpoint": "us-east.discord.media"}"#.utf8))
+        XCTAssertNil(voiceSrv.guildId)
+        XCTAssertEqual(voiceSrv.channelId, "50")
+    }
+
+    func testPreloadedUserSettingsGuildFolderProtobufDecoder() {
+        // Construct PreloadedUserSettings { field 14 (guild_folders): { field 1 (folder): {
+        //   field 1 (packed fixed64 guild_ids): [100, 200],
+        //   field 2 (Int64Value id): 42,
+        //   field 3 (StringValue name): "Work",
+        //   field 4 (UInt64Value color): 0x336699
+        // }}}
+        func varint(_ v: UInt64) -> [UInt8] {
+            var n = v
+            var out: [UInt8] = []
+            repeat {
+                var b = UInt8(n & 0x7F)
+                n >>= 7
+                if n != 0 { b |= 0x80 }
+                out.append(b)
+            } while n != 0
+            return out
+        }
+        func fixed64(_ v: UInt64) -> [UInt8] {
+            (0..<8).map { UInt8((v >> ($0 * 8)) & 0xFF) }
+        }
+        func lenField(_ field: UInt64, _ payload: [UInt8]) -> [UInt8] {
+            varint((field << 3) | 2) + varint(UInt64(payload.count)) + payload
+        }
+        let guildIDsPacked = fixed64(100) + fixed64(200)
+        let idWrapper = varint((1 << 3) | 0) + varint(42)
+        let nameWrapper = lenField(1, Array("Work".utf8))
+        let colorWrapper = varint((1 << 3) | 0) + varint(0x336699)
+        let folderMsg = lenField(1, guildIDsPacked)
+            + lenField(2, idWrapper)
+            + lenField(3, nameWrapper)
+            + lenField(4, colorWrapper)
+        let guildFoldersMsg = lenField(1, folderMsg)
+        let rootMsg = lenField(14, guildFoldersMsg)
+
+        let decoded = PreloadedUserSettingsDecoder.decodeGuildFolders(from: Data(rootMsg))
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded.first?.id, 42)
+        XCTAssertEqual(decoded.first?.name, "Work")
+        XCTAssertEqual(decoded.first?.color, 0x336699)
+        XCTAssertEqual(decoded.first?.guildIDs, ["100", "200"])
+    }
+}

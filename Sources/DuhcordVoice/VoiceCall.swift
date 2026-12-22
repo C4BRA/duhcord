@@ -64,6 +64,7 @@ final class VoiceCall: @unchecked Sendable {
         var playback: Bool
         var inputUID: String?
         var outputUID: String?
+        var voiceProcessing: Bool
     }
 
     // Diagnostics: counts only, logged every 10 seconds while they change.
@@ -138,13 +139,17 @@ final class VoiceCall: @unchecked Sendable {
         runAudio()
     }
 
-    /// A new device rebuilds the engine. Volume is applied in place, on the samples and the mixer.
+    /// A new device or voice-processing toggle rebuilds the engine. Volume, per-user gain, VAD & PTT apply in place.
     func setAudio(_ settings: VoiceAudioSettings) {
-        let devicesChanged = settings.inputDeviceUID != audioSettings.inputDeviceUID
+        let engineChanged = settings.inputDeviceUID != audioSettings.inputDeviceUID
             || settings.outputDeviceUID != audioSettings.outputDeviceUID
+            || settings.voiceProcessing != audioSettings.voiceProcessing
         audioSettings = settings
         audio.setOutputVolume(settings.outputVolume)
-        guard devicesChanged else { return }
+        if settings.pushToTalk && !settings.pushToTalkActive && talking {
+            stopTalking()
+        }
+        guard engineChanged else { return }
         audioRun = nil
         runAudio()
     }
@@ -470,7 +475,16 @@ final class VoiceCall: @unchecked Sendable {
             decoders[packet.ssrc] = created
             decoder = created
         }
-        if let pcm = decoder.decode(frame) { audio.mixer.push(pcm, for: packet.ssrc) }
+        let peerGain = audioSettings.volume(forPeer: userID)
+        if peerGain <= 0.0001 { return }
+        if var pcm = decoder.decode(frame) {
+            if abs(peerGain - 1.0) > 0.001 {
+                for idx in pcm.indices {
+                    pcm[idx] = max(-1.0, min(1.0, pcm[idx] * peerGain))
+                }
+            }
+            audio.mixer.push(pcm, for: packet.ssrc)
+        }
     }
 
     /// Keeps the NAT mapping open while we're quiet, so other people's audio keeps reaching us.
@@ -525,25 +539,25 @@ final class VoiceCall: @unchecked Sendable {
         let capture = microphoneAllowed && !muted && !deafened
         let playback = !deafened
         let next = AudioRun(capture: capture, playback: playback, inputUID: audioSettings.inputDeviceUID,
-                            outputUID: audioSettings.outputDeviceUID)
+                            outputUID: audioSettings.outputDeviceUID, voiceProcessing: audioSettings.voiceProcessing)
         if audioRun == next { return }
         audioRun = next
         voiceLog.notice("audio: microphone \(capture, privacy: .public), speakers \(playback, privacy: .public)")
         let volume = audioSettings.outputVolume
         do {
             try audio.run(capture: capture, playback: playback, inputUID: next.inputUID, outputUID: next.outputUID,
-                          outputVolume: volume)
+                          outputVolume: volume, voiceProcessing: next.voiceProcessing)
         } catch {
             voiceLog.error("audio engine failed: \(error.localizedDescription, privacy: .public)")
-            // Keep hearing others even if the microphone side won't start. Remember what actually started, so the
-            // next mute or device change tries the microphone again instead of assuming this one succeeded.
             if capture, (try? audio.run(capture: false, playback: playback, inputUID: next.inputUID,
-                                        outputUID: next.outputUID, outputVolume: volume)) != nil {
+                                        outputUID: next.outputUID, outputVolume: volume, voiceProcessing: next.voiceProcessing)) != nil {
                 audioRun?.capture = false
                 return
             }
-            if (try? audio.run(capture: false, playback: playback, inputUID: nil, outputUID: nil, outputVolume: volume)) != nil {
-                audioRun = AudioRun(capture: false, playback: playback, inputUID: nil, outputUID: nil)
+            if (try? audio.run(capture: false, playback: playback, inputUID: nil, outputUID: nil, outputVolume: volume,
+                               voiceProcessing: next.voiceProcessing)) != nil {
+                audioRun = AudioRun(capture: false, playback: playback, inputUID: nil, outputUID: nil,
+                                    voiceProcessing: next.voiceProcessing)
             } else {
                 audioRun = nil
             }
@@ -562,7 +576,13 @@ final class VoiceCall: @unchecked Sendable {
             for index in samples.indices { samples[index] *= gain }
         }
         let level = (samples.reduce(0) { $0 + $1 * $1 } / Float(max(samples.count, 1))).squareRoot()
-        if level > Self.talkThreshold {
+        let activeVoice: Bool
+        if audioSettings.pushToTalk {
+            activeVoice = audioSettings.pushToTalkActive
+        } else {
+            activeVoice = level > audioSettings.vadThreshold
+        }
+        if activeVoice {
             quietFrames = 0
             if !talking {
                 talking = true
@@ -570,7 +590,7 @@ final class VoiceCall: @unchecked Sendable {
             }
         } else if talking {
             quietFrames += 1
-            if quietFrames > Self.hangoverFrames {
+            if audioSettings.pushToTalk || quietFrames > Self.hangoverFrames {
                 stopTalking()
                 return
             }

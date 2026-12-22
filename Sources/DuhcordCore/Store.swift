@@ -23,6 +23,12 @@ public final class Store {
         case memberList(guildID: Snowflake)
         /// Pinned messages changed in a channel.
         case pins(channelID: Snowflake)
+        /// Friends, requests, or blocked users changed (`S-01`).
+        case relationships
+        /// Private user note changed (`S-05`).
+        case note(userID: Snowflake)
+        /// DM or Group DM voice call started, updated, or ended (`V-02`).
+        case dmCall(channelID: Snowflake)
     }
 
     public var onChange: ((Change) -> Void)?
@@ -62,6 +68,14 @@ public final class Store {
     private var memberLists: [Snowflake: MemberListState] = [:]
     /// Per-server & per-channel mute / notification overrides (`@me` key for DM settings).
     private var guildSettings: [Snowflake: UserGuildSettings] = [:]
+    /// Friends, incoming/outgoing requests, and blocked users (`S-01`).
+    public private(set) var relationships: [Snowflake: Relationship] = [:]
+    /// Private user notes (`S-05`).
+    public private(set) var userNotes: [Snowflake: String] = [:]
+    /// Active DM / Group DM voice calls (`channelID` → call event) (`V-02`).
+    public private(set) var activeDMCalls: [Snowflake: DMCallEvent] = [:]
+    /// Server folders decoded from `PreloadedUserSettings` (`C-04`).
+    public private(set) var guildFolders: [GuildFolder] = []
     /// Status and activities for everyone we've been told is online. Offline people are dropped, so this only
     /// grows with the number of people online at once.
     private var presences: [Snowflake: Presence] = [:]
@@ -162,6 +176,73 @@ public final class Store {
 
     public func canManageRoles(in guildID: Snowflake) -> Bool {
         (guildBasePermissions(in: guildID) & Permissions.manageRoles) != 0
+    }
+
+    public func canKickMembers(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.kickMembers) != 0
+    }
+
+    public func canBanMembers(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.banMembers) != 0
+    }
+
+    public func canModerateMembers(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.moderateMembers) != 0
+    }
+
+    public func canViewAuditLog(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.viewAuditLog) != 0
+    }
+
+    public func canMuteMembers(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.muteMembers) != 0
+    }
+
+    public func canDeafenMembers(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.deafenMembers) != 0
+    }
+
+    public func canMoveMembers(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.moveMembers) != 0
+    }
+
+    public func relationship(with userID: Snowflake) -> Relationship? {
+        relationships[userID]
+    }
+
+    public var friends: [Relationship] {
+        relationships.values.filter { $0.kind == .friend }
+            .sorted { ($0.user?.displayName ?? $0.id).localizedCaseInsensitiveCompare($1.user?.displayName ?? $1.id) == .orderedAscending }
+    }
+
+    public var pendingRelationships: [Relationship] {
+        relationships.values.filter { $0.kind == .pendingIncoming || $0.kind == .pendingOutgoing }
+            .sorted { $0.type < $1.type }
+    }
+
+    public var blockedRelationships: [Relationship] {
+        relationships.values.filter { $0.kind == .blocked }
+            .sorted { ($0.user?.displayName ?? $0.id).localizedCaseInsensitiveCompare($1.user?.displayName ?? $1.id) == .orderedAscending }
+    }
+
+    public func note(for userID: Snowflake) -> String {
+        userNotes[userID] ?? ""
+    }
+
+    /// Reorders local guild sidebar order (persisted visually in session; `C-04`).
+    public func reorderGuild(_ guildID: Snowflake, toIndex index: Int) {
+        guard let from = guildOrder.firstIndex(of: guildID) else { return }
+        guildOrder.remove(at: from)
+        let clamped = max(0, min(index, guildOrder.count))
+        guildOrder.insert(guildID, at: clamped)
+        onChange?(.guilds)
+    }
+
+    /// Updates our own cached user object after global profile edits (`S-02`).
+    public func updateCurrentUser(_ updated: User) {
+        me = updated
+        remember(updated)
+        onChange?(.presence(userID: updated.id))
     }
 
     public func canCreateInvite(in channelID: Snowflake) -> Bool {
@@ -426,6 +507,11 @@ public final class Store {
         knownMembers[guildID]?[userID]?.user ?? user(userID)
     }
 
+    /// Role IDs held by `userID` in `guildID`, if cached.
+    public func memberRoles(_ userID: Snowflake, in guildID: Snowflake) -> [Snowflake] {
+        knownMembers[guildID]?[userID]?.roles ?? []
+    }
+
     /// Our own voice state in a guild, if we're in one of its voice channels.
     /// Someone's status and activities, if they're online and Discord has told us about them.
     public func presence(of userID: Snowflake) -> Presence? { presences[userID] }
@@ -556,6 +642,18 @@ public final class Store {
             for state in ready.readStates { readStates[state.id] = state }
             for s in ready.userGuildSettings {
                 guildSettings[s.guildId ?? Self.directMessagesKey] = s
+            }
+            for rel in ready.relationships {
+                relationships[rel.id] = rel
+                if let u = rel.user { remember(u) }
+            }
+            userNotes = ready.notes
+            guildFolders = ready.guildFolders
+            if !ready.guildFolders.isEmpty {
+                let orderedFromFolders = ready.guildFolders.flatMap(\.guildIDs).filter { guilds[$0] != nil }
+                let seen = Set(orderedFromFolders)
+                let remainder = guildOrder.filter { !seen.contains($0) }
+                guildOrder = orderedFromFolders + remainder
             }
             // No change events: the session reports READY itself, and the UI reloads everything once then.
 
@@ -874,6 +972,34 @@ public final class Store {
             readStates[ack.channelId] = ReadState(id: ack.channelId, lastMessageId: ack.messageId, mentionCount: 0)
             mentionTotals = nil
             onChange?(.unread(channelID: ack.channelId))
+
+        case .relationshipAdd(let rel):
+            relationships[rel.id] = rel
+            if let u = rel.user { remember(u) }
+            onChange?(.relationships)
+
+        case .relationshipRemove(let ev):
+            relationships.removeValue(forKey: ev.id)
+            onChange?(.relationships)
+
+        case .userNoteUpdate(let ev):
+            userNotes[ev.id] = ev.note.isEmpty ? nil : ev.note
+            onChange?(.note(userID: ev.id))
+
+        case .callCreate(let call), .callUpdate(let call):
+            activeDMCalls[call.channelId] = call
+            onChange?(.dmCall(channelID: call.channelId))
+
+        case .callDelete(let ev):
+            activeDMCalls.removeValue(forKey: ev.channelId)
+            onChange?(.dmCall(channelID: ev.channelId))
+
+        case .guildBanAdd(let ev):
+            knownMembers[ev.guildId]?[ev.user.id] = nil
+            onChange?(.memberList(guildID: ev.guildId))
+
+        case .guildBanRemove:
+            break
         }
     }
 
@@ -891,6 +1017,10 @@ public final class Store {
         knownMembers = [:]
         memberLists = [:]
         guildSettings = [:]
+        relationships = [:]
+        userNotes = [:]
+        activeDMCalls = [:]
+        guildFolders = []
         presences = [:]
         users = [:]
         cacheOrder = []

@@ -599,6 +599,203 @@ public actor RESTClient {
         return try decoder.decode(Channel.self, from: data)
     }
 
+    // MARK: - Friends & Relationships (`S-01`), Profile Editors (`S-02`), Group DMs (`S-04`), Notes (`S-05`), Mentions (`S-06`)
+
+    /// Sends a friend request by Discord username (e.g. `"alice"` or `"alice#1234"`).
+    public func sendFriendRequest(username: String) async throws {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "#", maxSplits: 1).map(String.init)
+        var body: [String: Any] = ["username": parts[0]]
+        if parts.count == 2, let disc = Int(parts[1]) {
+            body["discriminator"] = disc
+        } else {
+            body["discriminator"] = NSNull()
+        }
+        _ = try await request("POST", "/users/@me/relationships", body: body)
+    }
+
+    /// Accepts an incoming friend request or sends a friend request by user ID (`PUT /users/@me/relationships/{id}`).
+    public func acceptFriendRequest(userID: Snowflake) async throws {
+        _ = try await request("PUT", "/users/@me/relationships/\(userID)", body: [:] as [String: Any])
+    }
+
+    /// Blocks a user (`type = 2`).
+    public func blockUser(userID: Snowflake) async throws {
+        _ = try await request("PUT", "/users/@me/relationships/\(userID)", body: ["type": 2])
+    }
+
+    /// Removes a friend, declines/cancels a friend request, or unblocks a user.
+    public func removeRelationship(userID: Snowflake) async throws {
+        _ = try await request("DELETE", "/users/@me/relationships/\(userID)")
+    }
+
+    /// Saves or clears a private note about `userID` (`S-05`).
+    public func setUserNote(_ note: String, for userID: Snowflake) async throws {
+        _ = try await request("PUT", "/users/@me/notes/\(userID)", body: ["note": note])
+    }
+
+    /// Fetches recent mentions across all servers (`S-06`).
+    public func recentMentions(limit: Int = 25, roles: Bool = true, everyone: Bool = true) async throws -> [Message] {
+        let query = [
+            URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100))),
+            URLQueryItem(name: "roles", value: roles ? "true" : "false"),
+            URLQueryItem(name: "everyone", value: everyone ? "true" : "false"),
+        ]
+        let data = try await request("GET", "/users/@me/mentions", query: query)
+        return try decoder.decode(LossyArray<Message>.self, from: data).elements
+    }
+
+    /// Updates global display name and/or avatar (`S-02`).
+    public func updateCurrentUser(globalName: String?? = nil, avatarDataURI: String?? = nil) async throws -> User {
+        var body: [String: Any] = [:]
+        if let globalName { body["global_name"] = globalName as Any? ?? NSNull() }
+        if let avatarDataURI { body["avatar"] = avatarDataURI as Any? ?? NSNull() }
+        let data = try await request("PATCH", "/users/@me", body: body)
+        return try decoder.decode(User.self, from: data)
+    }
+
+    /// Updates global bio and pronouns (`S-02`).
+    public func updateCurrentProfile(bio: String? = nil, pronouns: String? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let bio { body["bio"] = bio }
+        if let pronouns { body["pronouns"] = pronouns }
+        _ = try await request("PATCH", "/users/@me/profile", body: body)
+    }
+
+    /// Updates per-server nickname and optional per-server bio (`S-02`).
+    public func updateMyGuildProfile(in guildID: Snowflake, nick: String?? = nil, bio: String? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let nick { body["nick"] = nick as Any? ?? NSNull() }
+        if let bio { body["bio"] = bio }
+        _ = try await request("PATCH", "/guilds/\(guildID)/members/@me", body: body)
+    }
+
+    /// Creates a new Group DM with the given friend user IDs (`S-04`).
+    public func createGroupDM(recipientIDs: [Snowflake]) async throws -> Channel {
+        let data = try await request("POST", "/users/@me/channels", body: ["recipients": recipientIDs])
+        return try decoder.decode(Channel.self, from: data)
+    }
+
+    public func addGroupDMRecipient(channelID: Snowflake, userID: Snowflake) async throws {
+        _ = try await request("PUT", "/channels/\(channelID)/recipients/\(userID)")
+    }
+
+    public func removeGroupDMRecipient(channelID: Snowflake, userID: Snowflake) async throws {
+        _ = try await request("DELETE", "/channels/\(channelID)/recipients/\(userID)")
+    }
+
+    public func renameGroupDM(channelID: Snowflake, name: String?) async throws -> Channel {
+        let val: Any = (name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? name!.trimmingCharacters(in: .whitespacesAndNewlines) : NSNull()
+        let data = try await request("PATCH", "/channels/\(channelID)", body: ["name": val])
+        return try decoder.decode(Channel.self, from: data)
+    }
+
+    /// Closes a DM or leaves a Group DM (`S-04`).
+    public func closeDM(channelID: Snowflake) async throws {
+        _ = try await request("DELETE", "/channels/\(channelID)")
+    }
+
+    // MARK: - Roles (`A-02`), Members & Moderation (`A-03`), Bans (`A-05`), Audit Log (`A-07`), Voice Mod (`V-04`), DM Calls (`V-02`)
+
+    public func createRole(in guildID: Snowflake, name: String, permissions: UInt64 = 0, color: Int = 0,
+                           hoist: Bool = false, mentionable: Bool = false) async throws -> Role {
+        let body: [String: Any] = [
+            "name": name,
+            "permissions": String(permissions),
+            "color": color,
+            "hoist": hoist,
+            "mentionable": mentionable,
+        ]
+        let data = try await request("POST", "/guilds/\(guildID)/roles", body: body)
+        return try decoder.decode(Role.self, from: data)
+    }
+
+    public func updateRole(_ roleID: Snowflake, in guildID: Snowflake, name: String? = nil,
+                           permissions: UInt64? = nil, color: Int? = nil, hoist: Bool? = nil,
+                           mentionable: Bool? = nil) async throws -> Role {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let permissions { body["permissions"] = String(permissions) }
+        if let color { body["color"] = color }
+        if let hoist { body["hoist"] = hoist }
+        if let mentionable { body["mentionable"] = mentionable }
+        let data = try await request("PATCH", "/guilds/\(guildID)/roles/\(roleID)", body: body)
+        return try decoder.decode(Role.self, from: data)
+    }
+
+    public func deleteRole(_ roleID: Snowflake, in guildID: Snowflake) async throws {
+        _ = try await request("DELETE", "/guilds/\(guildID)/roles/\(roleID)")
+    }
+
+    public func guildMembers(in guildID: Snowflake, limit: Int = 100, after: Snowflake? = nil) async throws -> [Member] {
+        var query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 1000)))]
+        if let after { query.append(URLQueryItem(name: "after", value: after)) }
+        let data = try await request("GET", "/guilds/\(guildID)/members", query: query)
+        return try decoder.decode(LossyArray<Member>.self, from: data).elements
+    }
+
+    public func searchGuildMembers(in guildID: Snowflake, query: String, limit: Int = 50) async throws -> [Member] {
+        let q = [
+            URLQueryItem(name: "query", value: query),
+            URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100))),
+        ]
+        let data = try await request("GET", "/guilds/\(guildID)/members/search", query: q)
+        return try decoder.decode(LossyArray<Member>.self, from: data).elements
+    }
+
+    public func updateMember(_ userID: Snowflake, in guildID: Snowflake, nick: String?? = nil,
+                             roles: [Snowflake]? = nil, mute: Bool? = nil, deaf: Bool? = nil,
+                             voiceChannelID: Snowflake?? = nil, timeoutUntilISO: String?? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let nick { body["nick"] = nick as Any? ?? NSNull() }
+        if let roles { body["roles"] = roles }
+        if let mute { body["mute"] = mute }
+        if let deaf { body["deaf"] = deaf }
+        if let voiceChannelID { body["channel_id"] = voiceChannelID as Any? ?? NSNull() }
+        if let timeoutUntilISO { body["communication_disabled_until"] = timeoutUntilISO as Any? ?? NSNull() }
+        _ = try await request("PATCH", "/guilds/\(guildID)/members/\(userID)", body: body)
+    }
+
+    public func kickMember(_ userID: Snowflake, from guildID: Snowflake) async throws {
+        _ = try await request("DELETE", "/guilds/\(guildID)/members/\(userID)")
+    }
+
+    public func banMember(_ userID: Snowflake, from guildID: Snowflake, deleteMessageSeconds: Int = 0) async throws {
+        _ = try await request("PUT", "/guilds/\(guildID)/bans/\(userID)",
+                              body: ["delete_message_seconds": min(max(deleteMessageSeconds, 0), 604_800)])
+    }
+
+    public func guildBans(in guildID: Snowflake, limit: Int = 100) async throws -> [GuildBan] {
+        let query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 1000)))]
+        let data = try await request("GET", "/guilds/\(guildID)/bans", query: query)
+        return try decoder.decode(LossyArray<GuildBan>.self, from: data).elements
+    }
+
+    public func unbanMember(_ userID: Snowflake, from guildID: Snowflake) async throws {
+        _ = try await request("DELETE", "/guilds/\(guildID)/bans/\(userID)")
+    }
+
+    public func auditLog(in guildID: Snowflake, actionType: Int? = nil, userID: Snowflake? = nil,
+                         limit: Int = 50) async throws -> AuditLog {
+        var query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
+        if let actionType { query.append(URLQueryItem(name: "action_type", value: String(actionType))) }
+        if let userID { query.append(URLQueryItem(name: "user_id", value: userID)) }
+        let data = try await request("GET", "/guilds/\(guildID)/audit-logs", query: query)
+        return try decoder.decode(AuditLog.self, from: data)
+    }
+
+    /// Rings recipients to start or alert a DM / Group DM voice call (`V-02`).
+    public func ringCall(in channelID: Snowflake, recipients: [Snowflake]? = nil) async throws {
+        let body: [String: Any] = ["recipients": recipients as Any? ?? NSNull()]
+        _ = try await request("POST", "/channels/\(channelID)/call/ring", body: body)
+    }
+
+    public func stopRingingCall(in channelID: Snowflake, recipients: [Snowflake]? = nil) async throws {
+        let body: [String: Any] = ["recipients": recipients as Any? ?? NSNull()]
+        _ = try await request("POST", "/channels/\(channelID)/call/stop-ringing", body: body)
+    }
+
     // MARK: - Data Discord collects
 
     /// Turns off every data-collection and marketing setting Discord offers on the account: the same switches as

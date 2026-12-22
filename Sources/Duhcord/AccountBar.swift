@@ -616,6 +616,7 @@ final class AudioOptionsViewController: NSViewController {
 @MainActor
 final class AccountCardViewController: NSViewController {
     var onOpenProfile: (() -> Void)?
+    var onEditProfile: ((Snowflake?) -> Void)?
     var onEditServerNickname: ((Snowflake) -> Void)?
     var currentGuildID: Snowflake?
 
@@ -827,7 +828,15 @@ final class AccountCardViewController: NSViewController {
             }
         }
 
-        // 2. Full Profile / Server Nickname
+        // 2. Edit Profile / Server Nickname (`S-02`)
+        rows.append(PopoverMenuRow(
+            leadingSymbol: "person.text.rectangle",
+            title: "Edit Profile…",
+            showsChevron: false
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.onEditProfile?(self.currentGuildID)
+        })
         if let guildID = currentGuildID, let guildName = session.store.guilds[guildID]?.name {
             rows.append(PopoverMenuRow(
                 leadingSymbol: "pencil",

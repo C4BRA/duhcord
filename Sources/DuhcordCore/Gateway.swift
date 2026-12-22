@@ -42,6 +42,14 @@ public enum GatewayEvent: Sendable {
     case guildMembersChunk(GuildMembersChunk)
     /// Someone's status or activities changed.
     case presenceUpdate(Presence)
+    case relationshipAdd(Relationship)
+    case relationshipRemove(RelationshipRemoveEvent)
+    case userNoteUpdate(UserNoteUpdateEvent)
+    case callCreate(DMCallEvent)
+    case callUpdate(DMCallEvent)
+    case callDelete(DMCallDeleteEvent)
+    case guildBanAdd(GuildBanEvent)
+    case guildBanRemove(GuildBanEvent)
 }
 
 @MainActor
@@ -198,13 +206,13 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Joins, moves between or (with a nil channel) leaves voice channels, and sets our mute and deafen.
-    public func updateVoiceState(guildID: Snowflake, channelID: Snowflake?, selfMute: Bool, selfDeaf: Bool) {
+    /// Joins, moves between or (with a nil channel) leaves voice channels (guild or DM when `guildID` is nil).
+    public func updateVoiceState(guildID: Snowflake?, channelID: Snowflake?, selfMute: Bool, selfDeaf: Bool) {
         queue.async {
             self.send([
                 "op": Op.voiceStateUpdate,
                 "d": [
-                    "guild_id": guildID,
+                    "guild_id": guildID.map { $0 as Any } ?? NSNull(),
                     "channel_id": channelID.map { $0 as Any } ?? NSNull(),
                     "self_mute": selfMute,
                     "self_deaf": selfDeaf,
@@ -444,6 +452,14 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "VOICE_SERVER_UPDATE": event = d(VoiceServerUpdate.self).map { .voiceServerUpdate($0) }
             case "GUILD_MEMBERS_CHUNK": event = d(GuildMembersChunk.self).map { .guildMembersChunk($0) }
             case "PRESENCE_UPDATE": event = d(RawPresence.self).map { .presenceUpdate($0.presence) }
+            case "RELATIONSHIP_ADD": event = d(Relationship.self).map { .relationshipAdd($0) }
+            case "RELATIONSHIP_REMOVE": event = d(RelationshipRemoveEvent.self).map { .relationshipRemove($0) }
+            case "USER_NOTE_UPDATE": event = d(UserNoteUpdateEvent.self).map { .userNoteUpdate($0) }
+            case "CALL_CREATE": event = d(DMCallEvent.self).map { .callCreate($0) }
+            case "CALL_UPDATE": event = d(DMCallEvent.self).map { .callUpdate($0) }
+            case "CALL_DELETE": event = d(DMCallDeleteEvent.self).map { .callDelete($0) }
+            case "GUILD_BAN_ADD": event = d(GuildBanEvent.self).map { .guildBanAdd($0) }
+            case "GUILD_BAN_REMOVE": event = d(GuildBanEvent.self).map { .guildBanRemove($0) }
             default: event = nil
             }
         }

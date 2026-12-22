@@ -50,6 +50,8 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     private var joinTimer: Timer?
     /// One audio update per turn, so dragging a volume slider doesn't send a message for every pixel.
     private var audioPushScheduled = false
+    /// Whether Push-to-Talk hotkey is currently held down (`V-03`).
+    private var pttActive = false
     /// Discord doesn't answer a join it won't allow (no permission, channel full), so give up after this.
     private static let joinTimeout: TimeInterval = 15
 
@@ -75,7 +77,6 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
 
     func join(_ channel: Channel) {
         guard let guildID = channel.guildId, channel.id != channelID else { return }
-        // One call at a time: a fresh helper session for the new channel.
         if isInCall { endHelperCall() }
         self.guildID = guildID
         channelID = channel.id
@@ -90,10 +91,38 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         onChange?()
     }
 
+    /// Joins or initiates a DM or Group DM voice call (`V-02`).
+    func joinDMCall(channelID targetChannelID: Snowflake, ring: Bool = false) {
+        guard targetChannelID != channelID else { return }
+        if isInCall { endHelperCall() }
+        self.guildID = nil
+        self.channelID = targetChannelID
+        voiceSessionID = nil
+        server = nil
+        status = .connecting
+        speaking = []
+        serverMuted = false
+        serverDeafened = false
+        session.updateVoiceState(guildID: nil, channelID: targetChannelID, muted: muted || deafened, deafened: deafened)
+        if ring {
+            Task { try? await session.rest.ringCall(in: targetChannelID) }
+        }
+        startJoinTimer()
+        onChange?()
+    }
+
+    func setPeerVolume(_ userID: Snowflake, volume: Float) {
+        Settings.setPeerVolume(volume, for: userID)
+    }
+
+    func setPushToTalkActive(_ active: Bool) {
+        guard pttActive != active else { return }
+        pttActive = active
+        pushAudioSettings()
+    }
+
     func leave() {
-        guard isInCall, let guildID else { return }
-        // Only take ourselves out if Discord still has the call on this device; if voice moved to another
-        // device, a leave from here would disconnect that one.
+        guard isInCall else { return }
         if voiceIsOnThisDevice {
             session.updateVoiceState(guildID: guildID, channelID: nil, muted: false, deafened: false)
         }
@@ -102,7 +131,8 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     }
 
     private var voiceIsOnThisDevice: Bool {
-        guard let guildID, let mine = session.store.myVoiceState(in: guildID) else { return true }
+        guard let guildID else { return true }
+        guard let mine = session.store.myVoiceState(in: guildID) else { return true }
         return mine.sessionId == nil || mine.sessionId == session.sessionID
     }
 
@@ -123,7 +153,7 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     }
 
     private func applyMuteState() {
-        if isInCall, let guildID, let channelID {
+        if isInCall, let channelID {
             session.updateVoiceState(guildID: guildID, channelID: channelID, muted: muted || deafened, deafened: deafened)
             updateHelperMuteState()
         }
@@ -154,14 +184,28 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     }
 
     private func currentAudioSettings() -> VoiceAudioSettings {
-        VoiceAudioSettings(inputDeviceUID: Settings.inputDeviceUID, outputDeviceUID: Settings.outputDeviceUID,
-                           inputVolume: Float(Settings.inputVolume), outputVolume: Float(Settings.outputVolume))
+        VoiceAudioSettings(
+            inputDeviceUID: Settings.inputDeviceUID,
+            outputDeviceUID: Settings.outputDeviceUID,
+            inputVolume: Float(Settings.inputVolume),
+            outputVolume: Float(Settings.outputVolume),
+            peerVolumes: Settings.peerVolumes,
+            vadThreshold: Float(Settings.vadThreshold),
+            pushToTalk: Settings.pushToTalk,
+            pushToTalkActive: pttActive,
+            voiceProcessing: Settings.voiceProcessing
+        )
     }
 
     // MARK: - Main gateway
 
     private func ownVoiceStateChanged(_ state: VoiceState) {
-        guard isInCall, state.guildId == guildID else { return }
+        guard isInCall else { return }
+        if let guildID {
+            guard state.guildId == guildID else { return }
+        } else {
+            guard state.guildId == nil, state.channelId == channelID || state.channelId == nil else { return }
+        }
         if let sessionID = state.sessionId, let ours = session.sessionID, sessionID != ours {
             // We joined voice on another device; Discord moved the call there. Don't send a leave from here.
             endHelperCall()
@@ -189,10 +233,14 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     }
 
     private func voiceServerChanged(_ update: VoiceServerUpdate) {
-        guard isInCall, update.guildId == guildID else { return }
+        guard isInCall else { return }
+        if let guildID {
+            guard update.guildId == guildID else { return }
+        } else {
+            guard update.guildId == nil && update.channelId == channelID else { return }
+        }
         server = update
         if update.endpoint == nil, status != .connecting {
-            // Discord is moving the call to another voice server; a new update follows.
             status = .connecting
             onChange?()
         }
@@ -201,12 +249,13 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
 
     /// Both halves are needed: our voice session ID and the voice server. They can arrive in either order.
     private func startHelperCallIfReady() {
-        guard let guildID, let channelID, let voiceSessionID, let server, let endpoint = server.endpoint,
+        guard let channelID, let voiceSessionID, let server, let endpoint = server.endpoint,
               let me = session.store.me else { return }
         self.server = nil
         joinTimer?.invalidate()
         joinTimer = nil
-        let request = VoiceJoinRequest(guildID: guildID, channelID: channelID, userID: me.id, sessionID: voiceSessionID,
+        let serverID = guildID ?? channelID
+        let request = VoiceJoinRequest(guildID: serverID, channelID: channelID, userID: me.id, sessionID: voiceSessionID,
                                        token: server.token, endpoint: endpoint, muted: effectiveMuted, deafened: effectiveDeafened,
                                        audio: currentAudioSettings())
         guard let data = try? JSONEncoder().encode(request) else { return }

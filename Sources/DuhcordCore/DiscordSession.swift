@@ -70,8 +70,8 @@ public final class DiscordSession: GatewayClientDelegate {
         gateway.disconnect()
     }
 
-    /// Joins or leaves (nil channel) a voice channel, or changes our mute and deafen.
-    public func updateVoiceState(guildID: Snowflake, channelID: Snowflake?, muted: Bool, deafened: Bool) {
+    /// Joins or leaves (nil channel) a voice channel (guild or DM when `guildID` is nil), or changes our mute and deafen.
+    public func updateVoiceState(guildID: Snowflake?, channelID: Snowflake?, muted: Bool, deafened: Bool) {
         gateway.updateVoiceState(guildID: guildID, channelID: channelID, selfMute: muted, selfDeaf: deafened)
     }
 

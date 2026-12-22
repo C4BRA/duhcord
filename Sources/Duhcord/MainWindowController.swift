@@ -70,6 +70,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var voiceDetails: VoiceDetailsWindowController?
     private var serverSettingsWindows: [Snowflake: ServerSettingsWindowController] = [:]
     private var channelSettingsWindows: [Snowflake: ChannelSettingsWindowController] = [:]
+    private var friendsWindow: FriendsWindowController?
+    private var inboxPopover: NSPopover?
     private let profiles: ProfileController
     private let ownStatus: OwnStatus
     private var accountPopover: NSPopover?
@@ -81,6 +83,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var privateSecurityItem: NSToolbarItem?
     private var membersToolbarItem: NSToolbarItem?
     private var pinsToolbarItem: NSToolbarItem?
+    private var callToolbarItem: NSToolbarItem?
+    private var inboxToolbarItem: NSToolbarItem?
+    private var ringingCallChannelID: Snowflake?
     /// The toolbar's search field: finds messages in the conversation on screen (⌘F).
     private let searchItem = NSSearchToolbarItem(itemIdentifier: .search)
     private let connectionLock = ConnectionLock()
@@ -190,6 +195,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
         // Guild sidebar callbacks
         guildList.onSelect = { [weak self] place in self?.select(place: place) }
+        guildList.onOpenFriends = { [weak self] in self?.showFriends(nil) }
         guildList.onMarkAllRead = { [weak self] place in
             switch place {
             case .directMessages: self?.session.markAllRead(guildID: nil)
@@ -249,6 +255,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelList.onSetChannelNotifications = { [weak self] chID, gid, level in
             self?.session.setChannelNotificationLevel(chID, in: gid, level: level)
         }
+        channelList.onCreateGroupDM = { [weak self] in self?.showCreateGroupDM(nil) }
+        channelList.onAddGroupDMRecipient = { [weak self] cid in self?.presentAddGroupDMRecipient(channelID: cid) }
+        channelList.onRenameGroupDM = { [weak self] cid in self?.presentRenameGroupDM(channelID: cid) }
+        channelList.onCloseOrLeaveDM = { [weak self] cid in self?.confirmCloseOrLeaveDM(channelID: cid) }
+        channelList.onVoiceModMute = { [weak self] uid, gid, muted in
+            self?.performVoiceMod { try await self?.session.rest.updateMember(uid, in: gid, mute: muted) }
+        }
+        channelList.onVoiceModDeafen = { [weak self] uid, gid, deaf in
+            self?.performVoiceMod { try await self?.session.rest.updateMember(uid, in: gid, deaf: deaf) }
+        }
+        channelList.onVoiceModMove = { [weak self] uid, gid, targetChID in
+            self?.performVoiceMod { try await self?.session.rest.updateMember(uid, in: gid, voiceChannelID: .some(targetChID)) }
+        }
         channelList.isPrivateE2EEChannel = { [weak self] chID in
             self?.privateV4.isChannelPrivate(chID) == true
         }
@@ -265,6 +284,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             guard let self else { return }
             self.jump(to: chID)
             self.messages.jumpToMessage(msgID)
+        }
+        inspector.onAddGroupDMRecipient = { [weak self] cid in self?.presentAddGroupDMRecipient(channelID: cid) }
+        inspector.onRemoveGroupDMRecipient = { [weak self] cid, uid in
+            Task { @MainActor [weak self] in
+                do {
+                    try await self?.session.rest.removeGroupDMRecipient(channelID: cid, userID: uid)
+                } catch {
+                    self?.showVoiceProblem(title: "Couldn't remove member", detail: error.localizedDescription)
+                }
+            }
         }
 
         // Own status & Profiles
@@ -287,6 +316,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             self?.window?.makeKeyAndOrderFront(nil)
         }
         profiles.onOpenDM = { [weak self] userID in self?.openDM(with: userID) }
+        profiles.onEditProfile = { [weak self] gid in self?.presentEditProfileSheet(guildID: gid) }
+
+        // Global & local voice keybinds (`P-04`, `V-03`)
+        GlobalKeybindManager.shared.onToggleMute = { [weak self] in self?.voice.toggleMute() }
+        GlobalKeybindManager.shared.onToggleDeafen = { [weak self] in self?.voice.toggleDeafen() }
+        GlobalKeybindManager.shared.onPushToTalkChanged = { [weak self] active in
+            self?.voice.setPushToTalkActive(active)
+        }
+        GlobalKeybindManager.shared.start()
 
         // Private v3 / v4 / Uploads
         messages.privateChat = privateChat
@@ -389,6 +427,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self?.accountPopover?.close()
                 guard let id = self?.session.store.me?.id else { return }
                 self?.profiles.showFullProfile(userID: id, guildID: nil)
+            }
+            created.onEditProfile = { [weak self] gid in
+                self?.accountPopover?.close()
+                self?.presentEditProfileSheet(guildID: gid)
             }
             created.onEditServerNickname = { [weak self] gid in
                 self?.accountPopover?.close()
@@ -562,6 +604,168 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         parentVC.presentAsSheet(sheet)
     }
 
+    @objc func showFriends(_ sender: Any?) {
+        if let existing = friendsWindow {
+            existing.reload()
+            existing.showWindow(nil)
+            return
+        }
+        let fc = FriendsWindowController(session: session)
+        fc.onClose = { [weak self] in self?.friendsWindow = nil }
+        fc.onOpenDM = { [weak self] uid in self?.openDM(with: uid) }
+        fc.onStartCall = { [weak self] uid in
+            guard let self else { return }
+            self.session.directMessageChannel(with: uid) { [weak self] chID in
+                guard let self, let chID else { return }
+                self.select(place: .directMessages)
+                self.select(channelID: chID)
+                self.voice.joinDMCall(channelID: chID, ring: true)
+            }
+        }
+        friendsWindow = fc
+        fc.showWindow(nil)
+    }
+
+    @objc func showEditProfile(_ sender: Any?) {
+        let gid: Snowflake? = {
+            if case .guild(let g) = place { return g }
+            return nil
+        }()
+        presentEditProfileSheet(guildID: gid)
+    }
+
+    private func presentEditProfileSheet(guildID: Snowflake?) {
+        guard let parentVC = window?.contentViewController else { return }
+        let sheet = EditProfileSheetController(session: session, guildID: guildID)
+        parentVC.presentAsSheet(sheet)
+    }
+
+    @objc func showCreateGroupDM(_ sender: Any?) {
+        guard let parentVC = window?.contentViewController else { return }
+        let sheet = CreateGroupDMSheetController(session: session, existingGroupID: nil)
+        sheet.onCreated = { [weak self] ch in
+            self?.select(place: .directMessages)
+            self?.select(channelID: ch.id)
+        }
+        parentVC.presentAsSheet(sheet)
+    }
+
+    private func presentAddGroupDMRecipient(channelID: Snowflake) {
+        guard let parentVC = window?.contentViewController else { return }
+        let sheet = CreateGroupDMSheetController(session: session, existingGroupID: channelID)
+        parentVC.presentAsSheet(sheet)
+    }
+
+    private func presentRenameGroupDM(channelID: Snowflake) {
+        guard let window, let ch = session.store.channel(channelID) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename Group DM"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = ch.name ?? ""
+        field.placeholderString = ch.displayName
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] res in
+            guard res == .alertFirstButtonReturn, let self else { return }
+            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor in
+                do {
+                    let updated = try await self.session.rest.renameGroupDM(channelID: channelID, name: name.isEmpty ? nil : name)
+                    self.session.store.apply(.channelUpdate(updated))
+                } catch {
+                    self.showVoiceProblem(title: "Couldn't rename group", detail: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func confirmCloseOrLeaveDM(channelID: Snowflake) {
+        guard let window, let ch = session.store.channel(channelID) else { return }
+        let isGroup = ch.kind == .groupDM
+        let alert = NSAlert()
+        alert.alertStyle = isGroup ? .warning : .informational
+        alert.messageText = isGroup ? "Leave “\(ch.displayName)”?" : "Close DM with \(ch.displayName)?"
+        alert.informativeText = isGroup
+            ? "You won't receive new messages from this group unless someone adds you back."
+            : "This hides the DM from your sidebar without deleting message history."
+        alert.addButton(withTitle: isGroup ? "Leave Group" : "Close DM").hasDestructiveAction = isGroup
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] res in
+            guard res == .alertFirstButtonReturn, let self else { return }
+            Task { @MainActor in
+                do {
+                    try await self.session.rest.closeDM(channelID: channelID)
+                } catch {
+                    self.showVoiceProblem(title: "Couldn't close conversation", detail: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    @objc func showInbox(_ sender: Any?) {
+        inboxPopover?.close()
+        let vc = InboxPopoverController(session: session)
+        vc.onJumpToMessage = { [weak self] chID, msgID in
+            self?.inboxPopover?.close()
+            self?.jump(to: chID)
+            self?.messages.jumpToMessage(msgID)
+        }
+        vc.onOpenChannel = { [weak self] chID in
+            self?.inboxPopover?.close()
+            self?.jump(to: chID)
+        }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = vc
+        inboxPopover = popover
+        if let anchor = (sender as? NSView) ?? window?.contentView {
+            let rect: NSRect
+            if anchor === window?.contentView {
+                rect = NSRect(x: anchor.bounds.maxX - 80, y: anchor.bounds.maxY - 2, width: 1, height: 1)
+            } else {
+                rect = anchor.bounds
+            }
+            popover.show(relativeTo: rect, of: anchor, preferredEdge: .minY)
+        }
+    }
+
+    @objc func startOrJoinDMCall(_ sender: Any?) {
+        guard let chID = session.store.focusedChannelID,
+              let ch = session.store.channel(chID), ch.isPrivate else { return }
+        if voice.channelID == chID {
+            voice.leave()
+        } else {
+            let active = session.store.activeDMCalls[chID] != nil
+            voice.joinDMCall(channelID: chID, ring: !active)
+            if ringingCallChannelID == chID {
+                ringingCallChannelID = nil
+                showBanner(nil)
+            }
+        }
+    }
+
+    private func performVoiceMod(_ work: @escaping () async throws -> Void) {
+        Task { @MainActor [weak self] in
+            do {
+                try await work()
+            } catch {
+                self?.showVoiceProblem(title: "Voice moderation failed", detail: error.localizedDescription)
+            }
+        }
+    }
+
+    private func refreshCallToolbarItem() {
+        guard let item = callToolbarItem else { return }
+        let ch = session.store.focusedChannelID.flatMap { session.store.channel($0) }
+        let isDM = ch?.isPrivate == true
+        let inThisCall = isDM && voice.channelID == ch?.id
+        item.isEnabled = isDM
+        item.image = NSImage(systemSymbolName: inThisCall ? "phone.down.fill" : "phone.fill",
+                             accessibilityDescription: inThisCall ? "Leave Call" : "Start Voice Call")
+        item.toolTip = inThisCall ? "Disconnect from DM Call" : (isDM ? "Start or Join DM Voice Call" : "DM Voice Call (open a DM)")
+    }
+
     // MARK: - Lock / Teardown
 
     var isLocked: Bool { connectionLock.isShown }
@@ -572,6 +776,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         profiles.closeAll()
         accountPopover?.close()
         audioPopover?.close()
+        inboxPopover?.close()
+        friendsWindow?.close()
         voiceDetails?.close()
         serverSettingsWindows.values.forEach { $0.close() }
         channelSettingsWindows.values.forEach { $0.close() }
@@ -590,10 +796,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     func closeAll() {
         switcher = nil
+        GlobalKeybindManager.shared.stop()
         messages.cancelAllJobs()
         profiles.closeAll()
         accountPopover?.close()
         audioPopover?.close()
+        inboxPopover?.close()
+        friendsWindow?.close()
         voiceDetails?.close()
         serverSettingsWindows.values.forEach { $0.close() }
         channelSettingsWindows.values.forEach { $0.close() }
@@ -637,6 +846,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             return true
         case #selector(leaveVoice(_:)):
             return voice.isInCall
+        case #selector(startOrJoinDMCall(_:)):
+            return session.store.focusedChannelID.flatMap { session.store.channel($0)?.isPrivate } == true
         default:
             return true
         }
@@ -737,6 +948,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case .presence(let userID):
             profiles.presenceChanged(userID)
             inspector.presenceDidUpdate(userID: userID)
+            friendsWindow?.reload()
             if userID == session.store.me?.id {
                 refreshAccount()
             } else {
@@ -746,6 +958,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             inspector.memberListDidUpdate(guildID: guildID)
         case .pins(let channelID):
             inspector.pinsDidUpdate(channelID: channelID)
+        case .relationships:
+            friendsWindow?.reload()
+            guildList.reload()
+            profiles.refreshSocial()
+        case .note(let userID):
+            profiles.refreshSocial(userID: userID)
+        case .dmCall(let channelID):
+            handleDMCallUpdate(channelID: channelID)
         case .messages(let channelID):
             privateChat.scan(channelID: channelID)
             messages.messagesChanged(in: channelID)
@@ -760,6 +980,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 updateDockBadge()
             }
         }
+    }
+
+    private func handleDMCallUpdate(channelID: Snowflake) {
+        let call = session.store.activeDMCalls[channelID]
+        let myID = session.store.me?.id
+        let isRingingMe = myID.map { call?.ringing?.contains($0) == true } ?? false
+        if isRingingMe && voice.channelID != channelID {
+            let name = session.store.channel(channelID)?.displayName ?? "Direct Message"
+            ringingCallChannelID = channelID
+            showBanner("Incoming call from \(name)…", tone: .info, action: "Join Call") { [weak self] in
+                guard let self else { return }
+                self.ringingCallChannelID = nil
+                self.showBanner(nil)
+                self.select(place: .directMessages)
+                self.select(channelID: channelID)
+                self.voice.joinDMCall(channelID: channelID, ring: false)
+            }
+        } else if ringingCallChannelID == channelID {
+            ringingCallChannelID = nil
+            showBanner(nil)
+        }
+        refreshCallToolbarItem()
     }
 
     @objc private func updateDockBadge() {
@@ -797,6 +1039,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         privateChat.scan(channelID: channelID)
         privateV4.scan(channelID: channelID)
         refreshPrivateModeItem()
+        refreshCallToolbarItem()
         updateTitle()
     }
 
@@ -950,6 +1193,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             }
         }
         for item in toolbar.items { configureVoiceItem(item) }
+        refreshCallToolbarItem()
     }
 
     private func configureVoiceItem(_ item: NSToolbarItem) {
@@ -988,8 +1232,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace,
-            .privateMode, .jumpTo, .search,
-            .threads, .pins, .privateSecurity, .members,
+            .privateMode, .call, .jumpTo, .search,
+            .inbox, .threads, .pins, .privateSecurity, .members,
         ]
     }
 
@@ -1026,6 +1270,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         item.target = self
         item.isBordered = true
         switch id {
+        case .call:
+            item.label = "Call"
+            item.toolTip = "Start or Join DM Voice Call"
+            item.image = NSImage(systemSymbolName: "phone.fill", accessibilityDescription: "Call")
+            item.action = #selector(startOrJoinDMCall(_:))
+            item.autovalidates = false
+            callToolbarItem = item
+            refreshCallToolbarItem()
+        case .inbox:
+            item.label = "Inbox"
+            item.toolTip = "Recent Mentions & Unreads (⇧⌘I)"
+            item.image = NSImage(systemSymbolName: "tray", accessibilityDescription: "Inbox")
+            item.action = #selector(showInbox(_:))
+            inboxToolbarItem = item
         case .threads:
             item.label = "Threads"
             item.toolTip = "Active & Archived Threads (⇧⌘T)"
@@ -1077,6 +1335,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
 extension NSToolbarItem.Identifier {
     static let jumpTo = Self("jumpTo")
+    static let call = Self("call")
+    static let inbox = Self("inbox")
     static let search = Self("search")
     static let threads = Self("threads")
     static let pins = Self("pins")

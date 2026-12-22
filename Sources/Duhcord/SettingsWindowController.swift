@@ -1,9 +1,11 @@
 import AppKit
+import AVFoundation
 import DuhcordCore
+import DuhcordVoiceKit
 
-/// ⌘, — one small window with every option.
+/// ⌘, — native macOS System Settings–style tabbed preferences window.
 @MainActor
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// Log out of the account with this ID (confirmed by the caller).
     var onLogOut: ((Snowflake) -> Void)?
     var onSwitch: ((Snowflake) -> Void)?
@@ -15,36 +17,73 @@ final class SettingsWindowController: NSWindowController {
     /// This Mac, then the account's other Macs that private messages may go to.
     private let deviceList = NSStackView()
     private weak var privateChat: PrivateChatController?
+
+    // General
     private let notifications = NSPopUpButton()
     private let sound = NSButton(checkboxWithTitle: "Play a sound", target: nil, action: nil)
     private let dockBadge = NSButton(checkboxWithTitle: "Show mention count on the Dock icon", target: nil, action: nil)
+    private let mediaPreviews = NSPopUpButton()
+    private let animateGIFs = NSPopUpButton()
+    private let compressVideos = NSButton(checkboxWithTitle: "Compress to fit my upload limit", target: nil, action: nil)
+    private let savedMediaSummary = NSTextField(labelWithString: "")
+
+    // Appearance (`P-01`, `P-02`, `P-03`)
+    private let appearancePopup = NSPopUpButton()
+    private let fontScalePopup = NSPopUpButton()
+    private let use24HourCheck = NSButton(checkboxWithTitle: "Use 24-hour clock", target: nil, action: nil)
+    private let showRoleColorsCheck = NSButton(checkboxWithTitle: "Show role colors in chat & members list", target: nil, action: nil)
     private let compact = NSButton(checkboxWithTitle: "Compact layout", target: nil, action: nil)
     private let showClanTags = NSButton(checkboxWithTitle: "Show server tags in Members List", target: nil, action: nil)
     private let showNameplates = NSButton(checkboxWithTitle: "Show Nitro nameplates in Members List", target: nil, action: nil)
-    private let mediaPreviews = NSPopUpButton()
+    private let developerModeCheck = NSButton(checkboxWithTitle: "Developer Mode (show Copy ID menu items)", target: nil, action: nil)
+
+    // Voice & Audio (`V-03`)
+    private let inputDevicePopup = NSPopUpButton()
+    private let inputVolumeSlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let outputDevicePopup = NSPopUpButton()
+    private let outputVolumeSlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let inputModeControl = NSSegmentedControl(labels: ["Voice Activity", "Push-to-Talk"],
+                                                      trackingMode: .selectOne, target: nil, action: nil)
+    private let vadSlider = NSSlider(value: 0.01, minValue: 0.001, maxValue: 0.12, target: nil, action: nil)
+    private let micMeter = MicLevelMeterView()
+    private let testMicButton = NSButton(title: "Test Microphone", target: nil, action: nil)
+    private let voiceProcessingCheck = NSButton(checkboxWithTitle: "Echo cancellation & noise suppression", target: nil, action: nil)
+    private var testAudioEngine: AVAudioEngine?
+    private var testingMic = false
+    private var suppressAudioSync = false
+
+    // Keybinds (`P-04`)
+    private let muteRecorder = KeybindRecorderControl()
+    private let deafenRecorder = KeybindRecorderControl()
+    private let pttRecorder = KeybindRecorderControl()
+    private let accessibilityLabel = NSTextField(wrappingLabelWithString: "")
+
+    // Privacy & Updates
     private let sendTyping = NSButton(checkboxWithTitle: "Show when I'm typing", target: nil, action: nil)
     private let allowCompanionChat = NSButton(
         checkboxWithTitle: "Allow private chat with Duhcord Private Companion users", target: nil, action: nil
     )
     private let limitData = NSButton(checkboxWithTitle: "Limit what Discord collects", target: nil, action: nil)
-    private let animateGIFs = NSPopUpButton()
-    private let compressVideos = NSButton(checkboxWithTitle: "Compress to fit my upload limit", target: nil, action: nil)
-    private let savedMediaSummary = NSTextField(labelWithString: "")
     private let checkForUpdates = NSButton(checkboxWithTitle: "Check for updates automatically", target: nil, action: nil)
     private let tabs = SettingsTabViewController()
     private static let lastPaneKey = "Settings.lastPane"
 
     init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 440),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 460),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Settings"
         super.init(window: window)
+        window.delegate = self
         buildUI()
         window.center()
         NotificationCenter.default.addObserver(self, selector: #selector(devicesChanged),
                                                name: PrivateChatController.devicesDidChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(savedMediaChanged),
                                                name: SavedMediaVault.didChange, object: nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        stopMicTest()
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -261,6 +300,14 @@ final class SettingsWindowController: NSWindowController {
         animateGIFs.action = #selector(changed)
         notifications.target = self
         notifications.action = #selector(changed)
+
+        appearancePopup.addItems(withTitles: Settings.AppearanceMode.allCases.map(\.title))
+        appearancePopup.target = self
+        appearancePopup.action = #selector(changed)
+        fontScalePopup.addItems(withTitles: Settings.FontScale.allCases.map(\.title))
+        fontScalePopup.target = self
+        fontScalePopup.action = #selector(changed)
+
         limitData.toolTip = "Turns off Discord's data use, tracking and marketing settings on your accounts: usage statistics, "
             + "personalisation, screen reader tracking, game and platform account detection, contact and phone number "
             + "matching, and marketing emails. Applied once per account; change them back in Discord's app if you like."
@@ -269,10 +316,48 @@ final class SettingsWindowController: NSWindowController {
             + "location and other details are left out."
         allowCompanionChat.toolTip = "The Companion lets people on Discord client mods (Vencord, BetterDiscord, Replugged) chat privately with you. "
             + "It doesn't have Duhcord's Mac protections, so you approve each Companion key yourself."
-        [sound, dockBadge, compact, showClanTags, showNameplates, checkForUpdates, sendTyping, limitData, allowCompanionChat, compressVideos].forEach {
+        [sound, dockBadge, compact, showClanTags, showNameplates, use24HourCheck, showRoleColorsCheck,
+         developerModeCheck, checkForUpdates, sendTyping, limitData, allowCompanionChat, compressVideos].forEach {
             $0.target = self
             $0.action = #selector(changed)
         }
+
+        // Audio controls setup
+        inputDevicePopup.target = self
+        inputDevicePopup.action = #selector(audioChanged)
+        outputDevicePopup.target = self
+        outputDevicePopup.action = #selector(audioChanged)
+        [inputVolumeSlider, outputVolumeSlider, vadSlider].forEach {
+            $0.target = self
+            $0.action = #selector(audioChanged)
+            $0.isContinuous = true
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            $0.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        }
+        [inputDevicePopup, outputDevicePopup].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            $0.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        }
+        inputModeControl.target = self
+        inputModeControl.action = #selector(audioChanged)
+        voiceProcessingCheck.target = self
+        voiceProcessingCheck.action = #selector(audioChanged)
+        testMicButton.bezelStyle = .rounded
+        testMicButton.controlSize = .small
+        testMicButton.target = self
+        testMicButton.action = #selector(toggleMicTest)
+        micMeter.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            micMeter.widthAnchor.constraint(equalToConstant: 240),
+            micMeter.heightAnchor.constraint(equalToConstant: 12),
+        ])
+
+        // Keybind recorders
+        muteRecorder.onChange = { kb in Settings.muteKeybind = kb }
+        deafenRecorder.onChange = { kb in Settings.deafenKeybind = kb }
+        pttRecorder.onChange = { kb in Settings.pttKeybind = kb }
+        accessibilityLabel.font = Theme.smallFont
+        accessibilityLabel.preferredMaxLayoutWidth = 310
 
         accountList.orientation = .vertical
         accountList.alignment = .leading
@@ -298,15 +383,59 @@ final class SettingsWindowController: NSWindowController {
             [label("Notifications:"), notifications],
             [NSGridCell.emptyContentView, sound],
             [NSGridCell.emptyContentView, dockBadge],
-            [label("Layout:"), compact],
-            [NSGridCell.emptyContentView, showClanTags],
-            [NSGridCell.emptyContentView, showNameplates],
             [label("Images:"), mediaPreviews],
             [label("Animate GIFs:"), animateGIFs],
             [label("Videos:"), compressVideos],
             [label("Saved Media:"), savedMediaControls],
         ])
         general.row(at: 3).topPadding = Theme.Spacing.group
+
+        let appearance = grid([
+            [label("Theme:"), appearancePopup],
+            [label("Message Text:"), fontScalePopup],
+            [label("Time Format:"), use24HourCheck],
+            [label("Display:"), showRoleColorsCheck],
+            [NSGridCell.emptyContentView, compact],
+            [NSGridCell.emptyContentView, showClanTags],
+            [NSGridCell.emptyContentView, showNameplates],
+            [label("Advanced:"), developerModeCheck],
+        ])
+        appearance.row(at: 3).topPadding = Theme.Spacing.group
+        appearance.row(at: 7).topPadding = Theme.Spacing.group
+
+        let micTestRow = stack([testMicButton])
+        let voiceAudio = grid([
+            [label("Input Device:"), inputDevicePopup],
+            [label("Input Volume:"), inputVolumeSlider],
+            [label("Output Device:"), outputDevicePopup],
+            [label("Output Volume:"), outputVolumeSlider],
+            [label("Input Mode:"), inputModeControl],
+            [label("VAD Threshold:"), vadSlider],
+            [label("Mic Level:"), micMeter],
+            [NSGridCell.emptyContentView, micTestRow],
+            [label("Processing:"), voiceProcessingCheck],
+        ])
+        voiceAudio.row(at: 2).topPadding = Theme.Spacing.tight
+        voiceAudio.row(at: 4).topPadding = Theme.Spacing.group
+
+        let accessButtons = stack([
+            button("Grant Global Access…") { [weak self] in
+                GlobalKeybindManager.shared.promptAccessibilityPermission()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self?.refreshAccessibilityStatus() }
+            },
+            button("Reload Hotkeys") { [weak self] in
+                GlobalKeybindManager.shared.start()
+                self?.refreshAccessibilityStatus()
+            },
+        ])
+        let keybinds = grid([
+            [label("Toggle Mute:"), muteRecorder],
+            [label("Toggle Deafen:"), deafenRecorder],
+            [label("Push-to-Talk:"), pttRecorder],
+            [label("Global Hotkeys:"), accessibilityLabel],
+            [NSGridCell.emptyContentView, accessButtons],
+        ])
+        keybinds.row(at: 3).topPadding = Theme.Spacing.group
 
         let accounts = grid([
             [label("Accounts:"), accountList],
@@ -327,11 +456,22 @@ final class SettingsWindowController: NSWindowController {
         tabs.tabStyle = .toolbar
         tabs.selectionChanged = { [weak self] item in
             guard let self, let item else { return }
+            if (item.identifier as? String) != "voice & audio" {
+                self.stopMicTest()
+            } else {
+                self.reloadAudioDevices()
+            }
+            if (item.identifier as? String) == "keybinds" {
+                self.refreshAccessibilityStatus()
+            }
             self.window?.title = item.label
             UserDefaults.standard.set(item.identifier as? String, forKey: Self.lastPaneKey)
             self.fitWindow()
         }
         addPane("General", symbol: "gearshape", grid: general)
+        addPane("Appearance", symbol: "paintbrush", grid: appearance)
+        addPane("Voice & Audio", symbol: "mic", grid: voiceAudio)
+        addPane("Keybinds", symbol: "keyboard", grid: keybinds)
         addPane("Accounts", symbol: "person.2", grid: accounts)
         addPane("Privacy", symbol: "hand.raised", grid: privacy)
         addPane("Updates", symbol: "arrow.down.circle", grid: updates)
@@ -383,9 +523,14 @@ final class SettingsWindowController: NSWindowController {
         notifications.selectItem(at: Settings.notifications.rawValue)
         sound.state = Settings.notificationSound ? .on : .off
         dockBadge.state = Settings.dockBadge ? .on : .off
+        appearancePopup.selectItem(at: Settings.appearanceMode.rawValue)
+        fontScalePopup.selectItem(at: Settings.fontScale.rawValue)
+        use24HourCheck.state = Settings.use24HourTime ? .on : .off
+        showRoleColorsCheck.state = Settings.showRoleColors ? .on : .off
         compact.state = Settings.compactLayout ? .on : .off
         showClanTags.state = Settings.showClanTags ? .on : .off
         showNameplates.state = Settings.showNameplates ? .on : .off
+        developerModeCheck.state = Settings.developerMode ? .on : .off
         checkForUpdates.state = Settings.checkForUpdates ? .on : .off
         mediaPreviews.selectItem(at: Settings.mediaPreviews.rawValue)
         sendTyping.state = Settings.sendTypingIndicator ? .on : .off
@@ -394,15 +539,133 @@ final class SettingsWindowController: NSWindowController {
         animateGIFs.selectItem(at: Settings.animateGIFs.rawValue)
         compressVideos.state = Settings.compressVideos ? .on : .off
         sound.isEnabled = Settings.notifications != .off
+        muteRecorder.keybind = Settings.muteKeybind
+        deafenRecorder.keybind = Settings.deafenKeybind
+        pttRecorder.keybind = Settings.pttKeybind
+        reloadAudioDevices()
+        refreshAccessibilityStatus()
+    }
+
+    private func reloadAudioDevices() {
+        suppressAudioSync = true
+        defer { suppressAudioSync = false }
+        populateDevicePopup(inputDevicePopup, input: true, selectedUID: Settings.inputDeviceUID)
+        populateDevicePopup(outputDevicePopup, input: false, selectedUID: Settings.outputDeviceUID)
+        inputVolumeSlider.doubleValue = Settings.inputVolume
+        outputVolumeSlider.doubleValue = Settings.outputVolume
+        inputModeControl.selectedSegment = Settings.pushToTalk ? 1 : 0
+        vadSlider.doubleValue = Settings.vadThreshold
+        vadSlider.isEnabled = !Settings.pushToTalk
+        micMeter.threshold = CGFloat(Settings.vadThreshold / 0.12)
+        voiceProcessingCheck.state = Settings.voiceProcessing ? .on : .off
+    }
+
+    private func populateDevicePopup(_ popup: NSPopUpButton, input: Bool, selectedUID: String?) {
+        popup.removeAllItems()
+        popup.addItem(withTitle: "System Default")
+        popup.lastItem?.representedObject = ""
+        var matched = selectedUID == nil
+        for dev in AudioDevices.devices(input: input) {
+            popup.addItem(withTitle: dev.name)
+            popup.lastItem?.representedObject = dev.uid
+            if dev.uid == selectedUID {
+                popup.select(popup.lastItem)
+                matched = true
+            }
+        }
+        if !matched, let selectedUID {
+            popup.addItem(withTitle: "Unavailable Device")
+            popup.lastItem?.representedObject = selectedUID
+            popup.select(popup.lastItem)
+        } else if selectedUID == nil {
+            popup.selectItem(at: 0)
+        }
+    }
+
+    @objc private func audioChanged() {
+        guard !suppressAudioSync else { return }
+        let inRaw = inputDevicePopup.selectedItem?.representedObject as? String
+        Settings.inputDeviceUID = (inRaw?.isEmpty == false) ? inRaw : nil
+        let outRaw = outputDevicePopup.selectedItem?.representedObject as? String
+        Settings.outputDeviceUID = (outRaw?.isEmpty == false) ? outRaw : nil
+        Settings.inputVolume = inputVolumeSlider.doubleValue
+        Settings.outputVolume = outputVolumeSlider.doubleValue
+        Settings.pushToTalk = inputModeControl.selectedSegment == 1
+        Settings.vadThreshold = vadSlider.doubleValue
+        vadSlider.isEnabled = !Settings.pushToTalk
+        micMeter.threshold = CGFloat(Settings.vadThreshold / 0.12)
+        Settings.voiceProcessing = voiceProcessingCheck.state == .on
+    }
+
+    @objc private func toggleMicTest() {
+        if testingMic {
+            stopMicTest()
+        } else {
+            startMicTest()
+        }
+    }
+
+    private func startMicTest() {
+        stopMicTest()
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else { return }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let ch = buffer.floatChannelData?[0] else { return }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
+            var sum: Float = 0
+            for i in 0..<count { sum += ch[i] * ch[i] }
+            let rms = sqrt(sum / Float(count))
+            let normalized = min(1.0, CGFloat(rms) / 0.12)
+            DispatchQueue.main.async { [weak self] in
+                self?.micMeter.level = normalized
+            }
+        }
+        do {
+            try engine.start()
+            testAudioEngine = engine
+            testingMic = true
+            testMicButton.title = "Stop Mic Test"
+        } catch {
+            input.removeTap(onBus: 0)
+        }
+    }
+
+    private func stopMicTest() {
+        if let engine = testAudioEngine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        testAudioEngine = nil
+        testingMic = false
+        testMicButton.title = "Test Microphone"
+        micMeter.level = 0
+    }
+
+    private func refreshAccessibilityStatus() {
+        if GlobalKeybindManager.shared.hasAccessibilityPermission {
+            accessibilityLabel.stringValue = "Accessibility granted ✓ Global shortcuts work in the background."
+            accessibilityLabel.textColor = .systemGreen
+        } else {
+            accessibilityLabel.stringValue = "Shortcuts work while Duhcord is focused. Grant Accessibility access for global background hotkeys."
+            accessibilityLabel.textColor = .secondaryLabelColor
+        }
     }
 
     @objc private func changed() {
         Settings.notifications = Settings.NotificationLevel(rawValue: notifications.indexOfSelectedItem) ?? .directMessagesAndMentions
         Settings.notificationSound = sound.state == .on
         Settings.dockBadge = dockBadge.state == .on
+        Settings.appearanceMode = Settings.AppearanceMode(rawValue: appearancePopup.indexOfSelectedItem) ?? .system
+        Settings.fontScale = Settings.FontScale(rawValue: fontScalePopup.indexOfSelectedItem) ?? .default
+        Settings.use24HourTime = use24HourCheck.state == .on
+        Settings.showRoleColors = showRoleColorsCheck.state == .on
         Settings.compactLayout = compact.state == .on
         Settings.showClanTags = showClanTags.state == .on
         Settings.showNameplates = showNameplates.state == .on
+        Settings.developerMode = developerModeCheck.state == .on
         Settings.checkForUpdates = checkForUpdates.state == .on
         Settings.mediaPreviews = Settings.MediaPreviews(rawValue: mediaPreviews.indexOfSelectedItem) ?? .always
         Settings.sendTypingIndicator = sendTyping.state == .on
@@ -445,4 +708,117 @@ private final class ClosureButton: NSButton {
     }
 
     @objc private func run() { handler?() }
+}
+
+/// Live microphone RMS bar with visual VAD threshold marker (`V-03`).
+@MainActor
+private final class MicLevelMeterView: NSView {
+    var level: CGFloat = 0 { didSet { needsDisplay = true } }
+    var threshold: CGFloat = 0.08 { didSet { needsDisplay = true } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4)
+        NSColor.quaternaryLabelColor.setFill()
+        track.fill()
+
+        let clampedLevel = min(1, max(0, level))
+        if clampedLevel > 0.005 {
+            let fillRect = NSRect(x: 0, y: 0, width: bounds.width * clampedLevel, height: bounds.height)
+            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 4, yRadius: 4)
+            (clampedLevel >= threshold ? NSColor.systemGreen : NSColor.systemOrange).setFill()
+            fillPath.fill()
+        }
+
+        let markerX = min(bounds.width - 2, max(1, bounds.width * min(1, max(0, threshold))))
+        NSColor.labelColor.withAlphaComponent(0.75).setFill()
+        NSRect(x: markerX, y: 0, width: 2, height: bounds.height).fill()
+    }
+}
+
+/// Interactive keyboard shortcut recorder control (`P-04`).
+@MainActor
+private final class KeybindRecorderControl: NSStackView {
+    var onChange: ((Keybind?) -> Void)?
+    var keybind: Keybind? { didSet { refreshTitle() } }
+
+    private let recordButton = NSButton(title: "Record Shortcut", target: nil, action: nil)
+    private let clearButton = NSButton(title: "Clear", target: nil, action: nil)
+    private var recording = false
+    nonisolated(unsafe) private var monitor: Any?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        orientation = .horizontal
+        spacing = 8
+        recordButton.bezelStyle = .rounded
+        recordButton.controlSize = .small
+        recordButton.target = self
+        recordButton.action = #selector(toggleRecord)
+        recordButton.translatesAutoresizingMaskIntoConstraints = false
+        recordButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 145).isActive = true
+
+        clearButton.bezelStyle = .rounded
+        clearButton.controlSize = .small
+        clearButton.target = self
+        clearButton.action = #selector(clearShortcut)
+
+        addArrangedSubview(recordButton)
+        addArrangedSubview(clearButton)
+        refreshTitle()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { stopRecording() }
+    }
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    private func refreshTitle() {
+        if recording {
+            recordButton.title = "Press shortcut… (Esc)"
+        } else if let keybind {
+            recordButton.title = keybind.displayString
+        } else {
+            recordButton.title = "Record Shortcut"
+        }
+        clearButton.isEnabled = keybind != nil && !recording
+    }
+
+    @objc private func toggleRecord() {
+        if recording {
+            stopRecording()
+            return
+        }
+        recording = true
+        refreshTitle()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 53 { // Escape cancels recording
+                self.stopRecording()
+                return nil
+            }
+            let kb = Keybind(keyCode: event.keyCode, modifiers: event.modifierFlags)
+            self.keybind = kb
+            self.stopRecording()
+            self.onChange?(kb)
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        recording = false
+        refreshTitle()
+    }
+
+    @objc private func clearShortcut() {
+        keybind = nil
+        onChange?(nil)
+    }
 }

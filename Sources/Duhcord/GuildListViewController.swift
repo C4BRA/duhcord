@@ -1,11 +1,16 @@
 import AppKit
 import DuhcordCore
 
-/// The sidebar: Direct Messages, then every server, as a standard macOS source list (like Mail's mailboxes).
-/// Rows follow System Settings → Appearance → Sidebar icon size, or the small size in compact layout.
+private extension NSPasteboard.PasteboardType {
+    static let duhcordGuildRow = NSPasteboard.PasteboardType("com.duhcord.guild-row")
+}
+
+/// The sidebar: Direct Messages, Friends, then collapsible Server Folders and servers,
+/// as a standard macOS source list with drag-and-drop server reordering (`C-04`, `S-01`).
 @MainActor
 final class GuildListViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     var onSelect: ((Place) -> Void)?
+    var onOpenFriends: (() -> Void)?
     /// "Mark as Read" on a server or on Direct Messages.
     var onMarkAllRead: ((Place) -> Void)?
     var onOpenServerSettings: ((Snowflake) -> Void)?
@@ -18,13 +23,16 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     var onSetGuildNotifications: ((Snowflake, Int) -> Void)?
 
     private enum Row: Equatable {
-        case place(Place)
+        case place(Place, indented: Bool = false)
+        case friends
         case header(String)
+        case folder(GuildFolder)
     }
 
     private let store: Store
     private let table = NSTableView()
     private var rows: [Row] = []
+    private var collapsedFolders: Set<String> = Settings.collapsedFolders
     private var suppressSelection = false
 
     init(store: Store) {
@@ -43,6 +51,10 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
         table.floatsGroupRows = false
         table.dataSource = self
         table.delegate = self
+        table.target = self
+        table.action = #selector(rowClicked)
+        table.registerForDraggedTypes([.duhcordGuildRow])
+        table.setDraggingSourceOperationMask(.move, forLocal: true)
         table.setAccessibilityLabel("Servers")
         let menu = NSMenu()
         menu.delegate = self
@@ -68,30 +80,95 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     }
 
     func reload() {
-        rows = [.place(.directMessages)]
+        let selectedPlace: Place? = {
+            guard table.selectedRow >= 0, table.selectedRow < rows.count,
+                  case .place(let p, _) = rows[table.selectedRow] else { return nil }
+            return p
+        }()
+
+        rows = [.place(.directMessages), .friends]
         if !store.guildOrder.isEmpty {
             rows.append(.header("Servers"))
-            rows += store.guildOrder.map { .place(.guild($0)) }
+            var emitted = Set<Snowflake>()
+            for folder in store.guildFolders {
+                let valid = folder.guildIDs.filter { store.guilds[$0] != nil && !emitted.contains($0) }
+                guard !valid.isEmpty else { continue }
+                if let fid = folder.id {
+                    let key = String(fid)
+                    rows.append(.folder(folder))
+                    let isCollapsed = collapsedFolders.contains(key)
+                    if !isCollapsed {
+                        for gid in valid {
+                            rows.append(.place(.guild(gid), indented: true))
+                        }
+                    }
+                    emitted.formUnion(valid)
+                } else {
+                    for gid in valid {
+                        rows.append(.place(.guild(gid)))
+                        emitted.insert(gid)
+                    }
+                }
+            }
+            for gid in store.guildOrder where !emitted.contains(gid) {
+                rows.append(.place(.guild(gid)))
+                emitted.insert(gid)
+            }
         }
-        let selected = table.selectedRow >= 0 && table.selectedRow < rows.count ? rows[table.selectedRow] : nil
         table.reloadData()
-        if case .place(let place)? = selected { select(place, scroll: false) }
+        if let selectedPlace { select(selectedPlace, scroll: false) }
     }
 
     func refreshIndicators() {
         table.enumerateAvailableRowViews { rowView, row in
-            guard row < rows.count, case .place(let place) = rows[row],
-                  let cell = rowView.view(atColumn: 0) as? PlaceCell else { return }
-            cell.configure(place: place, store: store, size: table.effectiveRowSizeStyle)
+            guard row < rows.count else { return }
+            switch rows[row] {
+            case .place(let place, let indented):
+                if let cell = rowView.view(atColumn: 0) as? PlaceCell {
+                    cell.configure(place: place, store: store, size: table.effectiveRowSizeStyle, indented: indented)
+                }
+            case .friends:
+                if let cell = rowView.view(atColumn: 0) as? PlaceCell {
+                    cell.configureFriends(store: store, size: table.effectiveRowSizeStyle)
+                }
+            case .folder(let folder):
+                if let cell = rowView.view(atColumn: 0) as? FolderCell {
+                    let key = folder.id.map(String.init) ?? ""
+                    cell.configure(folder: folder, collapsed: collapsedFolders.contains(key),
+                                   store: store, size: table.effectiveRowSizeStyle)
+                }
+            case .header:
+                break
+            }
         }
     }
 
     func select(_ place: Place, scroll: Bool = true) {
-        guard let row = rows.firstIndex(of: .place(place)) else { return }
+        guard let row = rows.firstIndex(where: {
+            if case .place(let p, _) = $0 { return p == place }
+            return false
+        }) else { return }
         suppressSelection = true
         table.selectRowIndexes([row], byExtendingSelection: false)
         if scroll { table.scrollRowToVisible(row) }
         suppressSelection = false
+    }
+
+    @objc private func rowClicked() {
+        let row = table.clickedRow
+        guard row >= 0, row < rows.count else { return }
+        switch rows[row] {
+        case .friends:
+            onOpenFriends?()
+        case .folder(let folder):
+            guard let fid = folder.id else { return }
+            let key = String(fid)
+            if collapsedFolders.contains(key) { collapsedFolders.remove(key) } else { collapsedFolders.insert(key) }
+            Settings.collapsedFolders = collapsedFolders
+            reload()
+        default:
+            break
+        }
     }
 
     @objc private func settingsChanged() {
@@ -104,7 +181,12 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let row = table.clickedRow
-        guard row >= 0, row < rows.count, case .place(let place) = rows[row] else { return }
+        guard row >= 0, row < rows.count else { return }
+        if case .friends = rows[row] {
+            menu.addItem(ActionMenuItem("Open Friends…", symbol: "person.2") { [weak self] in self?.onOpenFriends?() })
+            return
+        }
+        guard case .place(let place, _) = rows[row] else { return }
         let unread: Bool
         switch place {
         case .directMessages: unread = store.privateUnreadCount > 0
@@ -136,9 +218,11 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
             menu.addItem(ActionMenuItem("Copy Server Link", symbol: "link") {
                 Pasteboard.copy("https://discord.com/channels/\(id)")
             })
-            menu.addItem(ActionMenuItem("Copy Server ID", symbol: "doc.on.doc") {
-                Pasteboard.copy(id)
-            })
+            if Settings.developerMode {
+                menu.addItem(ActionMenuItem("Copy Server ID", symbol: "doc.on.doc") {
+                    Pasteboard.copy(id)
+                })
+            }
             if !store.isServerOwner(in: id) {
                 menu.addItem(.separator())
                 menu.addItem(ActionMenuItem("Leave Server…", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in
@@ -199,9 +283,19 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
             header.textField?.stringValue = title
             header.onAdd = { [weak self] in self?.onAddServer?() }
             return header
-        case .place(let place):
+        case .friends:
             let cell = tableView.makeView(withIdentifier: PlaceCell.identifier, owner: nil) as? PlaceCell ?? PlaceCell()
-            cell.configure(place: place, store: store, size: tableView.effectiveRowSizeStyle)
+            cell.configureFriends(store: store, size: tableView.effectiveRowSizeStyle)
+            return cell
+        case .folder(let folder):
+            let cell = tableView.makeView(withIdentifier: FolderCell.identifier, owner: nil) as? FolderCell ?? FolderCell()
+            let key = folder.id.map(String.init) ?? ""
+            cell.configure(folder: folder, collapsed: collapsedFolders.contains(key),
+                           store: store, size: tableView.effectiveRowSizeStyle)
+            return cell
+        case .place(let place, let indented):
+            let cell = tableView.makeView(withIdentifier: PlaceCell.identifier, owner: nil) as? PlaceCell ?? PlaceCell()
+            cell.configure(place: place, store: store, size: tableView.effectiveRowSizeStyle, indented: indented)
             return cell
         }
     }
@@ -217,8 +311,95 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !suppressSelection, table.selectedRow >= 0, case .place(let place) = rows[table.selectedRow] else { return }
+        guard !suppressSelection, table.selectedRow >= 0, case .place(let place, _) = rows[table.selectedRow] else { return }
         onSelect?(place)
+    }
+
+    // MARK: - Drag-and-Drop Server Reordering (`C-04`)
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard row >= 0, row < rows.count, case .place(.guild(let gid), _) = rows[row] else { return nil }
+        let item = NSPasteboardItem()
+        item.setString(gid, forType: .duhcordGuildRow)
+        return item
+    }
+
+    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
+                   proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
+        guard info.draggingPasteboard.string(forType: .duhcordGuildRow) != nil else { return [] }
+        if dropOperation == .on { tableView.setDropRow(row, dropOperation: .above) }
+        return .move
+    }
+
+    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
+                   dropOperation: NSTableView.DropOperation) -> Bool {
+        guard let draggedID = info.draggingPasteboard.string(forType: .duhcordGuildRow) else { return false }
+        let guildsBefore = rows.prefix(max(0, min(row, rows.count))).reduce(0) { count, r in
+            if case .place(.guild(let g), _) = r, g != draggedID { return count + 1 }
+            return count
+        }
+        store.reorderGuild(draggedID, toIndex: guildsBefore)
+        reload()
+        return true
+    }
+}
+
+/// Collapsible server folder row (`C-04`).
+@MainActor
+private final class FolderCell: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("FolderCell")
+
+    private let chevron = NSImageView()
+    private let icon = NSImageView()
+    private let name = NSTextField(labelWithString: "")
+    private let badge = BadgeView()
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.identifier
+        chevron.symbolConfiguration = .init(pointSize: 9, weight: .semibold)
+        chevron.contentTintColor = .secondaryLabelColor
+        icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+        name.lineBreakMode = .byTruncatingTail
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        badge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        [chevron, icon, name, badge].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            addSubview($0)
+        }
+        NSLayoutConstraint.activate([
+            chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: 10),
+            icon.leadingAnchor.constraint(equalTo: chevron.trailingAnchor, constant: 3),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: Theme.IconSize.sidebar),
+            name.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Theme.Spacing.related),
+            name.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badge.leadingAnchor.constraint(greaterThanOrEqualTo: name.trailingAnchor, constant: Theme.Spacing.tight),
+            badge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Spacing.related),
+            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func configure(folder: GuildFolder, collapsed: Bool, store: Store, size: NSTableView.RowSizeStyle) {
+        chevron.image = NSImage(systemSymbolName: collapsed ? "chevron.right" : "chevron.down", accessibilityDescription: nil)
+        icon.image = NSImage(systemSymbolName: collapsed ? "folder.fill" : "folder", accessibilityDescription: nil)
+        if let color = folder.color, color != 0 {
+            icon.contentTintColor = Theme.legibleDiscordColor(color)
+        } else {
+            icon.contentTintColor = .controlAccentColor
+        }
+        let folderTitle = (folder.name?.isEmpty == false) ? folder.name! : "Folder (\(folder.guildIDs.count))"
+        let mentions = collapsed ? folder.guildIDs.reduce(0) { $0 + store.guildMentionCount($1) } : 0
+        let unread = collapsed && folder.guildIDs.contains { store.guildHasUnread($0) }
+        name.stringValue = folderTitle
+        name.font = Theme.listFont(for: size, bold: unread)
+        name.textColor = .labelColor
+        badge.count = mentions
+        setAccessibilityLabel("\(folderTitle), server folder" + (collapsed ? ", collapsed" : ""))
     }
 }
 
@@ -264,6 +445,7 @@ private final class PlaceCell: NSTableCellView {
     private let monogram = NSTextField(labelWithString: "")
     private let name = NSTextField(labelWithString: "")
     private let badge = BadgeView()
+    private var iconLeading: NSLayoutConstraint!
 
     init() {
         super.init(frame: .zero)
@@ -284,8 +466,9 @@ private final class PlaceCell: NSTableCellView {
             addSubview($0)
         }
         let size = Theme.IconSize.sidebar
+        iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.tight)
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.Spacing.tight),
+            iconLeading,
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: size),
             icon.heightAnchor.constraint(equalToConstant: size),
@@ -311,7 +494,24 @@ private final class PlaceCell: NSTableCellView {
         }
     }
 
-    func configure(place: Place, store: Store, size: NSTableView.RowSizeStyle) {
+    func configureFriends(store: Store, size: NSTableView.RowSizeStyle) {
+        iconLeading.constant = Theme.Spacing.tight
+        symbol.image = NSImage(systemSymbolName: "person.2.fill", accessibilityDescription: "Friends")
+        symbol.isHidden = false
+        icon.setImage(nil, pointSize: .zero)
+        icon.isHidden = true
+        monogram.isHidden = true
+        let incoming = store.pendingRelationships.filter { $0.kind == .pendingIncoming }.count
+        name.stringValue = "Friends"
+        name.font = Theme.listFont(for: size, bold: incoming > 0)
+        name.textColor = .labelColor
+        alphaValue = 1.0
+        badge.count = incoming
+        setAccessibilityLabel(incoming > 0 ? "Friends, \(incoming) pending requests" : "Friends")
+    }
+
+    func configure(place: Place, store: Store, size: NSTableView.RowSizeStyle, indented: Bool = false) {
+        iconLeading.constant = indented ? (Theme.Spacing.tight + 14) : Theme.Spacing.tight
         let unread: Bool
         let mentions: Int
         let title: String

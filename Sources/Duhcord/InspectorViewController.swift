@@ -30,6 +30,8 @@ final class InspectorViewController: NSViewController {
     var onJumpToMessage: ((Snowflake) -> Void)?
     var onOpenChannel: ((Snowflake) -> Void)?
     var onJumpToSearchResult: ((_ channelID: Snowflake, _ messageID: Snowflake) -> Void)?
+    var onAddGroupDMRecipient: ((Snowflake) -> Void)?
+    var onRemoveGroupDMRecipient: ((_ channelID: Snowflake, _ userID: Snowflake) -> Void)?
 
     private let session: DiscordSession
     private let privateV4: PrivateV4Controller
@@ -99,6 +101,8 @@ final class InspectorViewController: NSViewController {
         membersVC.onShowProfile = { [weak self] uid, gid, rect, view in self?.onShowProfile?(uid, gid, rect, view) }
         membersVC.onMessageUser = { [weak self] uid in self?.onMessageUser?(uid) }
         membersVC.onMentionUser = { [weak self] uid in self?.onMentionUser?(uid) }
+        membersVC.onAddGroupDMRecipient = { [weak self] cid in self?.onAddGroupDMRecipient?(cid) }
+        membersVC.onRemoveGroupDMRecipient = { [weak self] cid, uid in self?.onRemoveGroupDMRecipient?(cid, uid) }
         membersVC.onCountChanged = { [weak self] text in
             guard let self, self.mode == .members else { return }
             self.countLabel.stringValue = text
@@ -251,6 +255,8 @@ final class MembersListViewController: NSViewController, NSTableViewDataSource, 
     var onMessageUser: ((Snowflake) -> Void)?
     var onMentionUser: ((Snowflake) -> Void)?
     var onCountChanged: ((String) -> Void)?
+    var onAddGroupDMRecipient: ((Snowflake) -> Void)?
+    var onRemoveGroupDMRecipient: ((_ channelID: Snowflake, _ userID: Snowflake) -> Void)?
 
     private enum DisplayRow {
         case header(title: String, count: Int, roleID: Snowflake?, roleIcon: String?, unicodeEmoji: String?)
@@ -552,15 +558,28 @@ final class MembersListViewController: NSViewController, NSTableViewDataSource, 
         menu.addItem(ActionMenuItem("Mention", symbol: "at") { [weak self] in
             self?.onMentionUser?(uid)
         })
+        if let cid = channelID, let ch = store.channel(cid), ch.kind == .groupDM {
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem("Add Friend to Group…", symbol: "person.badge.plus") { [weak self] in
+                self?.onAddGroupDMRecipient?(cid)
+            })
+            if ch.ownerId == store.me?.id && uid != store.me?.id {
+                menu.addItem(ActionMenuItem("Remove from Group", symbol: "person.fill.xmark") { [weak self] in
+                    self?.onRemoveGroupDMRecipient?(cid, uid)
+                })
+            }
+        }
         menu.addItem(.separator())
         if let username = user?.username, !username.isEmpty {
             menu.addItem(ActionMenuItem("Copy Username", symbol: "person.text.rectangle") {
                 Pasteboard.copy(username)
             })
         }
-        menu.addItem(ActionMenuItem("Copy User ID", symbol: "doc.on.doc") {
-            Pasteboard.copy(uid)
-        })
+        if Settings.developerMode {
+            menu.addItem(ActionMenuItem("Copy User ID", symbol: "doc.on.doc") {
+                Pasteboard.copy(uid)
+            })
+        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -604,7 +623,7 @@ final class MembersListViewController: NSViewController, NSTableViewDataSource, 
         let presence = entry.presence ?? store.presence(of: uid)
         let status = presence?.status ?? .offline
         let displayName = member.displayName ?? user.displayName
-        let roleColor = store.highestRoleColor(for: uid, in: guildID)
+        let roleColor = Settings.showRoleColors ? store.highestRoleColor(for: uid, in: guildID) : nil
         let subtitle = presence?.customStatus?.headline.nonEmpty ?? presence?.shownActivities.first?.headline.nonEmpty
         let isOwner = store.guilds[guildID]?.ownerId == uid
         let isBooster = member.premiumSince != nil

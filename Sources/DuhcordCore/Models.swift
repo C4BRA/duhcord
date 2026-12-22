@@ -442,10 +442,11 @@ public struct VoiceState: Decodable, Hashable, Sendable {
     public var displayName: String? { member?.displayName }
 }
 
-/// Where to connect for voice in a guild. `endpoint` is nil while Discord picks a server.
+/// Where to connect for voice in a guild or DM call. `endpoint` is nil while Discord picks a server.
 public struct VoiceServerUpdate: Decodable, Sendable {
     public let token: String
     public let guildId: Snowflake?
+    public let channelId: Snowflake?
     public let endpoint: String?
 }
 
@@ -930,10 +931,16 @@ public struct ReadyEvent: Decodable, Sendable {
     public let presences: [Presence]
     /// Per-server & per-channel mute and notification overrides.
     public let userGuildSettings: [UserGuildSettings]
+    /// Friends, incoming/outgoing requests, and blocked users (`S-01`).
+    public let relationships: [Relationship]
+    /// Private per-user notes (`userID` → note text) (`S-05`).
+    public let notes: [Snowflake: String]
+    /// Decoded server folders & custom ordering from `user_settings_proto` (`C-04`).
+    public let guildFolders: [GuildFolder]
 
     private enum CodingKeys: String, CodingKey {
         case user, sessionId, resumeGatewayUrl, guilds, privateChannels, readState, mergedMembers, users, presences,
-             userGuildSettings
+             userGuildSettings, relationships, notes, userSettingsProto
     }
 
     private struct ReadStateContainer: Decodable { let entries: [ReadState] }
@@ -985,6 +992,25 @@ public struct ReadyEvent: Decodable, Sendable {
         } else {
             userGuildSettings = []
         }
+
+        let rawRelationships = (try? c.decodeIfPresent(LossyArray<RawRelationship>.self, forKey: .relationships))?.elements ?? []
+        relationships = rawRelationships.map { r in
+            Relationship(id: r.id, type: r.type, nickname: r.nickname, user: r.user ?? usersByID[r.id])
+        }
+        notes = (try? c.decodeIfPresent([Snowflake: String].self, forKey: .notes)) ?? [:]
+        if let protoBase64 = try? c.decodeIfPresent(String.self, forKey: .userSettingsProto),
+           let protoData = Data(base64Encoded: protoBase64) {
+            guildFolders = PreloadedUserSettingsDecoder.decodeGuildFolders(from: protoData)
+        } else {
+            guildFolders = []
+        }
+    }
+
+    private struct RawRelationship: Decodable {
+        let id: Snowflake
+        let type: Int
+        let nickname: String?
+        let user: User?
     }
 }
 
@@ -1178,11 +1204,21 @@ public struct CustomStatusSetting: Codable, Equatable, Sendable {
 public struct GuildRoleEvent: Decodable, Sendable {
     public let guildId: Snowflake
     public let role: Role
+
+    public init(guildId: Snowflake, role: Role) {
+        self.guildId = guildId
+        self.role = role
+    }
 }
 
 public struct GuildRoleDeleteEvent: Decodable, Sendable {
     public let guildId: Snowflake
     public let roleId: Snowflake
+
+    public init(guildId: Snowflake, roleId: Snowflake) {
+        self.guildId = guildId
+        self.roleId = roleId
+    }
 }
 
 public struct ChannelPinsUpdateEvent: Decodable, Sendable {
@@ -1200,6 +1236,332 @@ public struct ThreadDeleteEvent: Decodable, Sendable {
     public let id: Snowflake
     public let guildId: Snowflake?
     public let parentId: Snowflake?
+}
+
+// MARK: - Wave 3 Models (Relationships, Notes, Bans, Audit Log, Calls, Server Folders)
+
+/// Discord social relationship: 1 = Friend, 2 = Blocked, 3 = Pending Incoming, 4 = Pending Outgoing (`S-01`).
+public struct Relationship: Decodable, Equatable, Sendable {
+    public enum Kind: Int, Sendable {
+        case friend = 1
+        case blocked = 2
+        case pendingIncoming = 3
+        case pendingOutgoing = 4
+        case unknown = 0
+    }
+
+    public let id: Snowflake
+    public let type: Int
+    public let nickname: String?
+    public let user: User?
+
+    public var kind: Kind { Kind(rawValue: type) ?? .unknown }
+
+    public init(id: Snowflake, type: Int, nickname: String? = nil, user: User? = nil) {
+        self.id = id
+        self.type = type
+        self.nickname = nickname
+        self.user = user
+    }
+}
+
+public struct RelationshipRemoveEvent: Decodable, Sendable {
+    public let id: Snowflake
+    public let type: Int?
+}
+
+public struct UserNoteUpdateEvent: Decodable, Sendable {
+    public let id: Snowflake
+    public let note: String
+}
+
+public struct GuildBan: Decodable, Equatable, Sendable {
+    public let reason: String?
+    public let user: User
+}
+
+public struct GuildBanEvent: Decodable, Sendable {
+    public let guildId: Snowflake
+    public let user: User
+}
+
+/// Discord Audit Log response (`A-07`).
+public struct AuditLog: Decodable, Sendable {
+    public let users: [User]
+    public let auditLogEntries: [AuditLogEntry]
+
+    private enum CodingKeys: String, CodingKey { case users, auditLogEntries }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        users = (try? c.decodeIfPresent(LossyArray<User>.self, forKey: .users))?.elements ?? []
+        auditLogEntries = (try? c.decodeIfPresent(LossyArray<AuditLogEntry>.self, forKey: .auditLogEntries))?.elements ?? []
+    }
+}
+
+public struct AuditLogEntry: Decodable, Equatable, Sendable {
+    public let id: Snowflake
+    public let targetId: Snowflake?
+    public let userId: Snowflake?
+    public let actionType: Int
+    public let reason: String?
+    public let changes: [AuditLogChange]
+
+    private enum CodingKeys: String, CodingKey { case id, targetId, userId, actionType, reason, changes }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Snowflake.self, forKey: .id)
+        targetId = try? c.decodeIfPresent(Snowflake.self, forKey: .targetId)
+        userId = try? c.decodeIfPresent(Snowflake.self, forKey: .userId)
+        actionType = (try? c.decode(Int.self, forKey: .actionType)) ?? 0
+        reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        changes = (try? c.decodeIfPresent(LossyArray<AuditLogChange>.self, forKey: .changes))?.elements ?? []
+    }
+
+    public var date: Date {
+        let ms = (id.snowflakeValue >> 22) + 1_420_070_400_000
+        return Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
+    }
+
+    public var actionDescription: String {
+        switch actionType {
+        case 1: return "Updated Server Settings"
+        case 10: return "Created Channel"
+        case 11: return "Updated Channel"
+        case 12: return "Deleted Channel"
+        case 13: return "Created Channel Overwrite"
+        case 14: return "Updated Channel Overwrite"
+        case 15: return "Deleted Channel Overwrite"
+        case 20: return "Kicked Member"
+        case 21: return "Pruned Members"
+        case 22: return "Banned Member"
+        case 23: return "Unbanned Member"
+        case 24: return "Updated Member"
+        case 25: return "Updated Member Roles"
+        case 26: return "Moved Member in Voice"
+        case 27: return "Disconnected Member from Voice"
+        case 28: return "Added Bot"
+        case 30: return "Created Role"
+        case 31: return "Updated Role"
+        case 32: return "Deleted Role"
+        case 40: return "Created Invite"
+        case 41: return "Updated Invite"
+        case 42: return "Deleted Invite"
+        case 50: return "Created Webhook"
+        case 51: return "Updated Webhook"
+        case 52: return "Deleted Webhook"
+        case 60: return "Created Emoji"
+        case 61: return "Updated Emoji"
+        case 62: return "Deleted Emoji"
+        case 72: return "Deleted Message"
+        case 73: return "Bulk Deleted Messages"
+        case 74: return "Pinned Message"
+        case 75: return "Unpinned Message"
+        case 110: return "Created Thread"
+        case 111: return "Updated Thread"
+        case 112: return "Deleted Thread"
+        default: return "Action #\(actionType)"
+        }
+    }
+}
+
+public struct AuditLogChange: Decodable, Equatable, Sendable {
+    public let key: String
+    public let summaryValue: String?
+
+    private enum CodingKeys: String, CodingKey { case key, newValue }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        if let str = try? c.decode(String.self, forKey: .newValue) {
+            summaryValue = str
+        } else if let num = try? c.decode(Int.self, forKey: .newValue) {
+            summaryValue = String(num)
+        } else if let b = try? c.decode(Bool.self, forKey: .newValue) {
+            summaryValue = b ? "true" : "false"
+        } else {
+            summaryValue = nil
+        }
+    }
+}
+
+/// Active DM or Group DM voice call state (`V-02`).
+public struct DMCallEvent: Decodable, Equatable, Sendable {
+    public let channelId: Snowflake
+    public let messageId: Snowflake?
+    public let region: String?
+    public let ringing: [Snowflake]?
+    public let voiceStates: [VoiceState]?
+}
+
+public struct DMCallDeleteEvent: Decodable, Sendable {
+    public let channelId: Snowflake
+}
+
+/// Server folder parsed from Discord's `PreloadedUserSettings` protobuf (`C-04`).
+public struct GuildFolder: Equatable, Sendable {
+    public let id: Int64?
+    public let guildIDs: [Snowflake]
+    public let name: String?
+    public let color: Int?
+
+    public init(id: Int64? = nil, guildIDs: [Snowflake], name: String? = nil, color: Int? = nil) {
+        self.id = id
+        self.guildIDs = guildIDs
+        self.name = name
+        self.color = color
+    }
+}
+
+/// Minimal zero-dependency protobuf wire-format decoder for `PreloadedUserSettings.guild_folders` (field 14).
+public enum PreloadedUserSettingsDecoder {
+    public static func decodeGuildFolders(from data: Data) -> [GuildFolder] {
+        var folders: [GuildFolder] = []
+        let bytes = [UInt8](data)
+        var i = 0
+        while i < bytes.count {
+            guard let tag = readVarint(bytes, &i) else { break }
+            let field = tag >> 3
+            let wire = tag & 0x7
+            if field == 14 && wire == 2, let slice = readLengthDelimited(bytes, &i) {
+                folders.append(contentsOf: decodeGuildFoldersMessage(slice))
+            } else if !skipField(wire: wire, bytes: bytes, index: &i) {
+                break
+            }
+        }
+        return folders
+    }
+
+    private static func decodeGuildFoldersMessage(_ bytes: [UInt8]) -> [GuildFolder] {
+        var out: [GuildFolder] = []
+        var i = 0
+        while i < bytes.count {
+            guard let tag = readVarint(bytes, &i) else { break }
+            let field = tag >> 3
+            let wire = tag & 0x7
+            if field == 1 && wire == 2, let slice = readLengthDelimited(bytes, &i) {
+                if let folder = decodeOneFolder(slice) { out.append(folder) }
+            } else if !skipField(wire: wire, bytes: bytes, index: &i) {
+                break
+            }
+        }
+        return out
+    }
+
+    private static func decodeOneFolder(_ bytes: [UInt8]) -> GuildFolder? {
+        var guildIDs: [Snowflake] = []
+        var id: Int64?
+        var name: String?
+        var color: Int?
+        var i = 0
+        while i < bytes.count {
+            guard let tag = readVarint(bytes, &i) else { break }
+            let field = tag >> 3
+            let wire = tag & 0x7
+            switch (field, wire) {
+            case (1, 1): // fixed64 single guild_id
+                if let v = readFixed64(bytes, &i) { guildIDs.append(String(v)) }
+            case (1, 2): // packed repeated fixed64 guild_ids
+                if let packed = readLengthDelimited(bytes, &i) {
+                    var p = 0
+                    while p + 8 <= packed.count {
+                        if let v = readFixed64(packed, &p) { guildIDs.append(String(v)) }
+                    }
+                }
+            case (2, 2): // Int64Value id
+                if let wrap = readLengthDelimited(bytes, &i) {
+                    id = readWrapperInt64(wrap)
+                }
+            case (3, 2): // StringValue name
+                if let wrap = readLengthDelimited(bytes, &i) {
+                    name = readWrapperString(wrap)
+                }
+            case (4, 2): // UInt64Value color
+                if let wrap = readLengthDelimited(bytes, &i), let v = readWrapperUInt64(wrap) {
+                    color = Int(v)
+                }
+            default:
+                if !skipField(wire: wire, bytes: bytes, index: &i) { return nil }
+            }
+        }
+        guard !guildIDs.isEmpty else { return nil }
+        return GuildFolder(id: id, guildIDs: guildIDs, name: name, color: color)
+    }
+
+    private static func readWrapperInt64(_ bytes: [UInt8]) -> Int64? {
+        var i = 0
+        while i < bytes.count {
+            guard let tag = readVarint(bytes, &i) else { break }
+            if (tag >> 3) == 1 && (tag & 0x7) == 0, let v = readVarint(bytes, &i) { return Int64(bitPattern: v) }
+            if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) { break }
+        }
+        return nil
+    }
+
+    private static func readWrapperUInt64(_ bytes: [UInt8]) -> UInt64? {
+        var i = 0
+        while i < bytes.count {
+            guard let tag = readVarint(bytes, &i) else { break }
+            if (tag >> 3) == 1 && (tag & 0x7) == 0, let v = readVarint(bytes, &i) { return v }
+            if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) { break }
+        }
+        return nil
+    }
+
+    private static func readWrapperString(_ bytes: [UInt8]) -> String? {
+        var i = 0
+        while i < bytes.count {
+            guard let tag = readVarint(bytes, &i) else { break }
+            if (tag >> 3) == 1 && (tag & 0x7) == 2, let s = readLengthDelimited(bytes, &i) {
+                return String(bytes: s, encoding: .utf8)
+            }
+            if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) { break }
+        }
+        return nil
+    }
+
+    private static func readVarint(_ bytes: [UInt8], _ i: inout Int) -> UInt64? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while i < bytes.count && shift < 64 {
+            let b = bytes[i]
+            i += 1
+            result |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 { return result }
+            shift += 7
+        }
+        return nil
+    }
+
+    private static func readFixed64(_ bytes: [UInt8], _ i: inout Int) -> UInt64? {
+        guard i + 8 <= bytes.count else { return nil }
+        var v: UInt64 = 0
+        for shift in 0..<8 {
+            v |= UInt64(bytes[i + shift]) << UInt64(shift * 8)
+        }
+        i += 8
+        return v
+    }
+
+    private static func readLengthDelimited(_ bytes: [UInt8], _ i: inout Int) -> [UInt8]? {
+        guard let len64 = readVarint(bytes, &i), len64 <= UInt64(bytes.count - i) else { return nil }
+        let len = Int(len64)
+        let slice = Array(bytes[i..<(i + len)])
+        i += len
+        return slice
+    }
+
+    private static func skipField(wire: UInt64, bytes: [UInt8], index i: inout Int) -> Bool {
+        switch wire {
+        case 0: return readVarint(bytes, &i) != nil
+        case 1: guard i + 8 <= bytes.count else { return false }; i += 8; return true
+        case 2: return readLengthDelimited(bytes, &i) != nil
+        case 5: guard i + 4 <= bytes.count else { return false }; i += 4; return true
+        default: return false
+        }
+    }
 }
 
 /// Decodes an array, skipping elements that fail instead of failing the whole array.

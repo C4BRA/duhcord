@@ -168,7 +168,8 @@ final class AudioIO {
 
     /// `inputUID` and `outputUID` nil keep the system default. A device that can't be opened is skipped, and the
     /// call stays on the default, so a missing microphone doesn't end it.
-    func run(capture: Bool, playback: Bool, inputUID: String?, outputUID: String?, outputVolume: Float) throws {
+    func run(capture: Bool, playback: Bool, inputUID: String?, outputUID: String?, outputVolume: Float,
+             voiceProcessing: Bool = true) throws {
         stop()
         guard capture || playback else { return }
         setOutputVolume(outputVolume)
@@ -176,8 +177,8 @@ final class AudioIO {
 
         if capture {
             let input = engine.inputNode
-            try input.setVoiceProcessingEnabled(true)
-            if #available(macOS 14.0, *) {
+            try input.setVoiceProcessingEnabled(voiceProcessing)
+            if voiceProcessing, #available(macOS 14.0, *) {
                 // Voice processing lowers other apps' audio by default; keep that to a minimum.
                 input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)
             }

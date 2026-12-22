@@ -177,7 +177,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     private static let sidePadding = Theme.Spacing.edge
     /// Room between the newest message and the message box.
     private static let bottomInset: CGFloat = 10
-    private static let headerHeight = ceil(Theme.messageBoldFont.pointSize * 1.4)
+    private static var headerHeight: CGFloat { ceil(Theme.messageBoldFont.pointSize * 1.4) }
     private static let groupWindow: TimeInterval = 7 * 60
 
     init(session: DiscordSession) {
@@ -2442,9 +2442,13 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             ActionMenuItem("Copy Message Link", symbol: "link") {
                 Pasteboard.copy(DiscordLink.message(message.id, channelID: message.channelId, guildID: guildID))
             },
-            ActionMenuItem("Copy Message ID", symbol: "doc.on.doc") {
+        ]
+        if Settings.developerMode {
+            items.append(ActionMenuItem("Copy Message ID", symbol: "doc.on.doc") {
                 Pasteboard.copy(message.id)
-            },
+            })
+        }
+        items += [
             .separator(),
             ActionMenuItem("Show \(message.author.displayName)'s Profile", symbol: "person.crop.circle") { [weak cell] in
                 guard let cell else { return }

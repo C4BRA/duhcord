@@ -17,6 +17,8 @@ final class ProfileController {
     var onOpenGuild: ((Snowflake) -> Void)?
     /// "Message" in a full profile: show the DM with this person.
     var onOpenDM: ((Snowflake) -> Void)?
+    /// "Edit Profile…" clicked on own profile card/window.
+    var onEditProfile: ((Snowflake?) -> Void)?
     /// True while the app is locked because Discord can't be reached: nothing opens then.
     var isLocked: () -> Bool = { false }
     /// True when the DM with `userID` is in Private or Keychain-locked mode (quick-message must not send plaintext).
@@ -145,6 +147,17 @@ final class ProfileController {
     func presenceChanged(_ userID: Snowflake) {
         if card?.userID == userID { card?.render() }
         windows[userID]?.render()
+    }
+
+    /// Relationship or private user note changed: refresh open card/windows.
+    func refreshSocial(userID: Snowflake? = nil) {
+        if let userID {
+            if card?.userID == userID { card?.render() }
+            windows[userID]?.render()
+        } else {
+            card?.render()
+            windows.values.forEach { $0.render() }
+        }
     }
 }
 

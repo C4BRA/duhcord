@@ -44,12 +44,28 @@ public struct VoiceAudioSettings: Codable, Equatable, Sendable {
     public var outputDeviceUID: String?
     public var inputVolume: Float
     public var outputVolume: Float
+    /// Per-user playback gain (`userID` → 0.0...2.0, where 0.0 is locally muted and 1.0 is unity) (`V-01`).
+    public var peerVolumes: [String: Float]
+    /// Voice Activity Detection RMS threshold (`0.001...0.25`, default `0.01`) (`V-03`).
+    public var vadThreshold: Float
+    /// Push-to-Talk mode: microphone only transmits while `pushToTalkActive` is true (`V-03`).
+    public var pushToTalk: Bool
+    public var pushToTalkActive: Bool
+    /// Apple CoreAudio Voice Processing (echo cancellation & noise suppression) (`V-03`).
+    public var voiceProcessing: Bool
 
-    public init(inputDeviceUID: String? = nil, outputDeviceUID: String? = nil, inputVolume: Float = 1, outputVolume: Float = 1) {
+    public init(inputDeviceUID: String? = nil, outputDeviceUID: String? = nil, inputVolume: Float = 1, outputVolume: Float = 1,
+                peerVolumes: [String: Float] = [:], vadThreshold: Float = 0.01, pushToTalk: Bool = false,
+                pushToTalkActive: Bool = false, voiceProcessing: Bool = true) {
         self.inputDeviceUID = Self.uid(inputDeviceUID)
         self.outputDeviceUID = Self.uid(outputDeviceUID)
         self.inputVolume = Self.volume(inputVolume)
         self.outputVolume = Self.volume(outputVolume)
+        self.peerVolumes = peerVolumes.mapValues { Self.peerVolume($0) }
+        self.vadThreshold = Self.clampVAD(vadThreshold)
+        self.pushToTalk = pushToTalk
+        self.pushToTalkActive = pushToTalkActive
+        self.voiceProcessing = voiceProcessing
     }
 
     public init(from decoder: Decoder) throws {
@@ -57,11 +73,17 @@ public struct VoiceAudioSettings: Codable, Equatable, Sendable {
         self.init(inputDeviceUID: try container.decodeIfPresent(String.self, forKey: .inputDeviceUID),
                   outputDeviceUID: try container.decodeIfPresent(String.self, forKey: .outputDeviceUID),
                   inputVolume: try container.decodeIfPresent(Float.self, forKey: .inputVolume) ?? 1,
-                  outputVolume: try container.decodeIfPresent(Float.self, forKey: .outputVolume) ?? 1)
+                  outputVolume: try container.decodeIfPresent(Float.self, forKey: .outputVolume) ?? 1,
+                  peerVolumes: try container.decodeIfPresent([String: Float].self, forKey: .peerVolumes) ?? [:],
+                  vadThreshold: try container.decodeIfPresent(Float.self, forKey: .vadThreshold) ?? 0.01,
+                  pushToTalk: try container.decodeIfPresent(Bool.self, forKey: .pushToTalk) ?? false,
+                  pushToTalkActive: try container.decodeIfPresent(Bool.self, forKey: .pushToTalkActive) ?? false,
+                  voiceProcessing: try container.decodeIfPresent(Bool.self, forKey: .voiceProcessing) ?? true)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case inputDeviceUID, outputDeviceUID, inputVolume, outputVolume
+        case inputDeviceUID, outputDeviceUID, inputVolume, outputVolume, peerVolumes,
+             vadThreshold, pushToTalk, pushToTalkActive, voiceProcessing
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -70,6 +92,25 @@ public struct VoiceAudioSettings: Codable, Equatable, Sendable {
         try container.encodeIfPresent(outputDeviceUID, forKey: .outputDeviceUID)
         try container.encode(inputVolume, forKey: .inputVolume)
         try container.encode(outputVolume, forKey: .outputVolume)
+        try container.encode(peerVolumes, forKey: .peerVolumes)
+        try container.encode(vadThreshold, forKey: .vadThreshold)
+        try container.encode(pushToTalk, forKey: .pushToTalk)
+        try container.encode(pushToTalkActive, forKey: .pushToTalkActive)
+        try container.encode(voiceProcessing, forKey: .voiceProcessing)
+    }
+
+    public func volume(forPeer userID: String) -> Float {
+        peerVolumes[userID].map(Self.peerVolume) ?? 1.0
+    }
+
+    public static func peerVolume(_ raw: Float) -> Float {
+        guard raw.isFinite else { return 1 }
+        return min(2.0, max(0.0, raw))
+    }
+
+    public static func clampVAD(_ raw: Float) -> Float {
+        guard raw.isFinite else { return 0.01 }
+        return min(0.25, max(0.001, raw))
     }
 
     /// A device ID Core Audio would actually return: short, printable ASCII, with no path characters.

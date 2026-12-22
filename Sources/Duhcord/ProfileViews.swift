@@ -82,12 +82,15 @@ final class ProfileCardViewController: NSViewController, NSTextFieldDelegate {
 
     private let header = ProfileHeaderView(avatarSize: 80, bannerHeight: 105)
     private let stack = NSStackView()
+    private let noteTitle = NSTextField.sectionTitle("Note")
+    private let noteField = NSTextField()
     private let messageField = NSTextField()
     /// "Sent" or why sending failed, under the message field.
     private let sendStatus = NSTextField.profileText("", font: Theme.smallFont, color: .secondaryLabelColor)
     private var profile: UserProfile?
     private var failed = false
     private var sending = false
+    private var lastSavedNote = ""
 
     init(controller: ProfileController, userID: Snowflake, guildID: Snowflake?) {
         self.controller = controller
@@ -103,16 +106,27 @@ final class ProfileCardViewController: NSViewController, NSTextFieldDelegate {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = Theme.Spacing.related
-        // The message field sits outside the part that's rebuilt, so a status change doesn't take away its focus.
-        let body = NSStackView(views: [stack, messageField, sendStatus])
+        // The note & message fields sit outside the part that's rebuilt, so a status change doesn't take away focus.
+        noteField.placeholderString = "Click to add a private note…"
+        noteField.font = Theme.smallFont
+        noteField.controlSize = .small
+        noteField.delegate = self
+        noteField.target = self
+        noteField.action = #selector(saveNote)
+        lastSavedNote = store.note(for: userID)
+        noteField.stringValue = lastSavedNote
+
+        let body = NSStackView(views: [stack, noteTitle, noteField, messageField, sendStatus])
         sendStatus.isHidden = true
         body.orientation = .vertical
         body.alignment = .leading
         body.spacing = Theme.Spacing.group
         body.detachesHiddenViews = true
         let contentWidth = Self.width - 2 * Theme.Spacing.edge
+        noteField.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
         messageField.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
         sendStatus.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        body.setCustomSpacing(Theme.Spacing.tight, after: noteTitle)
         body.setCustomSpacing(Theme.Spacing.tight, after: messageField)
         [header, body].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
@@ -172,6 +186,7 @@ final class ProfileCardViewController: NSViewController, NSTextFieldDelegate {
         let contentWidth = Self.width - 2 * Theme.Spacing.edge
         var views = ProfileParts.identity(user: user, profile: profile, nameFont: Theme.titleFont.withWeight(.semibold))
         views += ProfileParts.status(presence)
+        if let actionRow = socialAndModRow(user: user) { views.append(actionRow) }
         views += ProfileParts.bio(profile, store: store, maxLines: 6)
         views += ProfileParts.roles(profile, guildID: guildID, store: store, width: contentWidth)
         if let mutuals = mutualsRow() { views.append(mutuals) }
@@ -187,7 +202,17 @@ final class ProfileCardViewController: NSViewController, NSTextFieldDelegate {
                 views.append(spinner)
             }
         }
-        messageField.isHidden = userID == store.me?.id || controller.isDirectMessagePrivateOrLocked(userID)
+        let isMe = userID == store.me?.id
+        noteTitle.isHidden = isMe
+        noteField.isHidden = isMe
+        if !isMe, view.window?.firstResponder !== noteField.currentEditor() {
+            let latest = store.note(for: userID)
+            if latest != lastSavedNote {
+                lastSavedNote = latest
+                noteField.stringValue = latest
+            }
+        }
+        messageField.isHidden = isMe || controller.isDirectMessagePrivateOrLocked(userID)
         messageField.placeholderString = "Message @\(user.username)"
         messageField.setAccessibilityLabel("Message \(user.displayName)")
         for subview in views {
@@ -234,6 +259,127 @@ final class ProfileCardViewController: NSViewController, NSTextFieldDelegate {
 
     private func openFullProfile(_ tab: ProfileController.Tab) {
         controller.showFullProfile(userID: userID, guildID: guildID, tab: tab)
+    }
+
+    private func socialAndModRow(user: User) -> NSView? {
+        if userID == store.me?.id {
+            let editBtn = ClosureActionButton(title: "Edit Profile…") { [weak self] in
+                guard let self else { return }
+                self.controller.closeCard()
+                self.controller.onEditProfile?(self.guildID)
+            }
+            editBtn.bezelStyle = .rounded
+            editBtn.controlSize = .small
+            return editBtn
+        }
+        var buttons: [NSView] = []
+        let rel = store.relationship(with: userID)
+        switch rel?.kind {
+        case .friend:
+            let btn = ClosureActionButton(title: "Remove Friend") { [weak self] in
+                self?.runSocialAction { try await self?.controller.session.rest.removeRelationship(userID: user.id) }
+            }
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            buttons.append(btn)
+        case .pendingIncoming:
+            let btn = ClosureActionButton(title: "Accept Friend") { [weak self] in
+                self?.runSocialAction { try await self?.controller.session.rest.acceptFriendRequest(userID: user.id) }
+            }
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            buttons.append(btn)
+        case .pendingOutgoing:
+            let btn = ClosureActionButton(title: "Cancel Request") { [weak self] in
+                self?.runSocialAction { try await self?.controller.session.rest.removeRelationship(userID: user.id) }
+            }
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            buttons.append(btn)
+        case .blocked:
+            let btn = ClosureActionButton(title: "Unblock") { [weak self] in
+                self?.runSocialAction { try await self?.controller.session.rest.removeRelationship(userID: user.id) }
+            }
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            buttons.append(btn)
+        default:
+            if !user.username.isEmpty && user.bot != true {
+                let btn = ClosureActionButton(title: "Add Friend") { [weak self] in
+                    self?.runSocialAction { try await self?.controller.session.rest.sendFriendRequest(username: user.username) }
+                }
+                btn.bezelStyle = .rounded
+                btn.controlSize = .small
+                buttons.append(btn)
+            }
+        }
+
+        if rel?.kind != .blocked {
+            let blockBtn = ClosureActionButton(title: "Block") { [weak self] in
+                self?.runSocialAction { try await self?.controller.session.rest.blockUser(userID: user.id) }
+            }
+            blockBtn.bezelStyle = .rounded
+            blockBtn.controlSize = .small
+            blockBtn.contentTintColor = .systemRed
+            buttons.append(blockBtn)
+        }
+
+        if let gid = guildID,
+           (store.canManageRoles(in: gid) || store.canModerateMembers(in: gid)
+            || store.canKickMembers(in: gid) || store.canBanMembers(in: gid)) {
+            let modBtn = ClosureActionButton(title: "Mod ▾") { [weak self] in
+                guard let self else { return }
+                let roles = self.profile?.guildMember?.roles ?? self.store.memberRoles(self.userID, in: gid)
+                let menu = ModerationMenuHelper.buildMenu(
+                    userID: self.userID,
+                    displayName: self.profile?.displayName ?? user.displayName,
+                    currentRoles: roles,
+                    guildID: gid,
+                    session: self.controller.session,
+                    window: self.view.window?.parent ?? self.view.window,
+                    onDidMutate: { [weak self] in self?.render() }
+                )
+                let loc = self.view.window?.mouseLocationOutsideOfEventStream ?? .zero
+                menu.popUp(positioning: nil, at: self.view.convert(loc, from: nil), in: self.view)
+            }
+            modBtn.bezelStyle = .rounded
+            modBtn.controlSize = .small
+            buttons.append(modBtn)
+        }
+
+        guard !buttons.isEmpty else { return nil }
+        let row = NSStackView(views: buttons)
+        row.orientation = .horizontal
+        row.spacing = 6
+        return row
+    }
+
+    private func runSocialAction(_ work: @escaping () async throws -> Void) {
+        Task { @MainActor [weak self] in
+            do {
+                try await work()
+            } catch {
+                self?.sendStatus.stringValue = error.localizedDescription
+                self?.sendStatus.textColor = .systemRed
+                self?.sendStatus.isHidden = false
+            }
+        }
+    }
+
+    @objc private func saveNote() {
+        let text = noteField.stringValue
+        guard text != lastSavedNote else { return }
+        lastSavedNote = text
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.controller.session.rest.setUserNote(text, for: self.userID)
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if (obj.object as? NSTextField) === noteField {
+            saveNote()
+        }
     }
 
     @objc private func send() {
@@ -391,11 +537,101 @@ final class ProfileWindowController: NSWindowController, NSWindowDelegate {
         summary.arrangedSubviews.forEach { $0.removeFromSuperview() }
         var views = ProfileParts.identity(user: user, profile: profile, nameFont: Theme.titleFont.withWeight(.bold))
         views += ProfileParts.status(presence)
-        if userID != store.me?.id {
-            views.append(NSButton(title: "Message", target: self, action: #selector(message)))
+        var actionButtons: [NSView] = []
+        if userID == store.me?.id {
+            let editBtn = ClosureActionButton(title: "Edit Profile…") { [weak self] in
+                guard let self else { return }
+                self.controller.onEditProfile?(self.guildID)
+            }
+            editBtn.bezelStyle = .rounded
+            actionButtons.append(editBtn)
+        } else {
+            let msgBtn = NSButton(title: "Message", target: self, action: #selector(message))
+            msgBtn.bezelStyle = .rounded
+            actionButtons.append(msgBtn)
+
+            let rel = store.relationship(with: userID)
+            switch rel?.kind {
+            case .friend:
+                let btn = ClosureActionButton(title: "Remove Friend") { [weak self] in
+                    self?.runSocial { try await self?.controller.session.rest.removeRelationship(userID: user.id) }
+                }
+                btn.bezelStyle = .rounded
+                actionButtons.append(btn)
+            case .pendingIncoming:
+                let btn = ClosureActionButton(title: "Accept Friend Request") { [weak self] in
+                    self?.runSocial { try await self?.controller.session.rest.acceptFriendRequest(userID: user.id) }
+                }
+                btn.bezelStyle = .rounded
+                actionButtons.append(btn)
+            case .pendingOutgoing:
+                let btn = ClosureActionButton(title: "Cancel Friend Request") { [weak self] in
+                    self?.runSocial { try await self?.controller.session.rest.removeRelationship(userID: user.id) }
+                }
+                btn.bezelStyle = .rounded
+                actionButtons.append(btn)
+            case .blocked:
+                let btn = ClosureActionButton(title: "Unblock") { [weak self] in
+                    self?.runSocial { try await self?.controller.session.rest.removeRelationship(userID: user.id) }
+                }
+                btn.bezelStyle = .rounded
+                actionButtons.append(btn)
+            default:
+                if !user.username.isEmpty && user.bot != true {
+                    let btn = ClosureActionButton(title: "Add Friend") { [weak self] in
+                        self?.runSocial { try await self?.controller.session.rest.sendFriendRequest(username: user.username) }
+                    }
+                    btn.bezelStyle = .rounded
+                    actionButtons.append(btn)
+                }
+            }
+            if rel?.kind != .blocked {
+                let blk = ClosureActionButton(title: "Block") { [weak self] in
+                    self?.runSocial { try await self?.controller.session.rest.blockUser(userID: user.id) }
+                }
+                blk.bezelStyle = .rounded
+                blk.contentTintColor = .systemRed
+                actionButtons.append(blk)
+            }
+            if let gid = guildID,
+               (store.canManageRoles(in: gid) || store.canModerateMembers(in: gid)
+                || store.canKickMembers(in: gid) || store.canBanMembers(in: gid)) {
+                let modBtn = ClosureActionButton(title: "Moderate ▾") { [weak self] in
+                    guard let self, let window = self.window, let cv = window.contentView else { return }
+                    let roles = self.profile?.guildMember?.roles ?? self.store.memberRoles(self.userID, in: gid)
+                    let menu = ModerationMenuHelper.buildMenu(
+                        userID: self.userID,
+                        displayName: self.profile?.displayName ?? user.displayName,
+                        currentRoles: roles,
+                        guildID: gid,
+                        session: self.controller.session,
+                        window: window,
+                        onDidMutate: { [weak self] in self?.render() }
+                    )
+                    menu.popUp(positioning: nil, at: cv.convert(window.mouseLocationOutsideOfEventStream, from: nil), in: cv)
+                }
+                modBtn.bezelStyle = .rounded
+                actionButtons.append(modBtn)
+            }
+        }
+        if !actionButtons.isEmpty {
+            let row = NSStackView(views: actionButtons)
+            row.orientation = .horizontal
+            row.spacing = 8
+            views.append(row)
         }
         if let bio = ProfileParts.bio(profile, store: store, maxLines: 0).first {
             views += [NSTextField.sectionTitle("About Me"), bio]
+        }
+        if userID != store.me?.id {
+            let noteTitle = NSTextField.sectionTitle("Note")
+            let field = NSTextField()
+            field.stringValue = store.note(for: userID)
+            field.placeholderString = "Click to add a private note (press Return to save)…"
+            field.font = Theme.smallFont
+            field.target = self
+            field.action = #selector(fullNoteEdited(_:))
+            views += [noteTitle, field]
         }
         views.append(NSTextField.sectionTitle("Member Since"))
         var since = "Discord: " + ProfileText.dayFormatter.string(from: ProfileText.accountCreated(userID))
@@ -434,6 +670,28 @@ final class ProfileWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func message() {
         controller.onOpenDM?(userID)
+    }
+
+    @objc private func fullNoteEdited(_ sender: NSTextField) {
+        let text = sender.stringValue
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.controller.session.rest.setUserNote(text, for: self.userID)
+        }
+    }
+
+    private func runSocial(_ work: @escaping () async throws -> Void) {
+        Task { @MainActor [weak self] in
+            do {
+                try await work()
+            } catch {
+                guard let window = self?.window else { return }
+                let alert = NSAlert()
+                alert.messageText = "Action failed"
+                alert.informativeText = error.localizedDescription
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
     }
 
     private func renderTab() {
