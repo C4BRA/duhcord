@@ -282,7 +282,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         let withMembers = channelID != nil && ranges?.isEmpty == false
         var options: [String: Any] = [
             "typing": true,
-            "threads": true,
+            "threads": withMembers,
             "activities": withMembers,
             "member_updates": withMembers,
         ]
