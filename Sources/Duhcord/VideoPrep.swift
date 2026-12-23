@@ -415,7 +415,7 @@ final class VideoPrep: @unchecked Sendable {
         let tolerance = 0.05
         if abs(angle - .pi / 2) < tolerance { return .right }
         if abs(angle + .pi / 2) < tolerance { return .left }
-        if abs(abs(angle) - .pi) < tolerance { return .down }
+        if abs(abs(angle) - CGFloat.pi) < tolerance { return .down }
         return .up
     }
 
