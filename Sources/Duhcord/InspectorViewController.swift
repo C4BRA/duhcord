@@ -397,10 +397,11 @@ final class MembersListViewController: NSViewController, NSTableViewDataSource, 
                     let start = chunkIndex * 100
                     ranges.append([start, start + 99])
                 }
-                let key = "\(gid)/\(ch.id)/\(ranges)"
+                let targetChID = ch.isThread ? (ch.parentId ?? ch.id) : ch.id
+                let key = "\(gid)/\(targetChID)/\(ranges)"
                 guard key != self.lastSubscribedKey else { return }
                 self.lastSubscribedKey = key
-                self.session.subscribeMemberList(guildID: gid, channelID: ch.id, ranges: ranges)
+                self.session.subscribeMemberList(guildID: gid, channelID: targetChID, ranges: ranges)
             }
         }
     }
@@ -985,8 +986,13 @@ final class PinsViewController: NSViewController {
         view = root
     }
 
+    private var loadTask: Task<Void, Never>?
+
     func setChannel(_ channelID: Snowflake?, loadImmediately: Bool) {
         if self.channelID != channelID {
+            loadTask?.cancel()
+            loadTask = nil
+            isLoading = false
             self.channelID = channelID
             self.loadedChannelID = nil
             self.pins = []
@@ -996,6 +1002,9 @@ final class PinsViewController: NSViewController {
 
     func pinsDidUpdate(channelID: Snowflake) {
         guard channelID == self.channelID else { return }
+        loadTask?.cancel()
+        loadTask = nil
+        isLoading = false
         loadedChannelID = nil
         reloadIfNeeded()
     }
@@ -1010,21 +1019,23 @@ final class PinsViewController: NSViewController {
             render()
             return
         }
+        loadTask?.cancel()
         isLoading = true
         emptyLabel.stringValue = "Loading pinned messages…"
         emptyLabel.isHidden = false
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        Task { @MainActor [weak self] in
+        let targetID = channelID
+        loadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let fetched = try await self.session.rest.pins(in: channelID)
-                guard self.channelID == channelID else { return }
+                let fetched = try await self.session.rest.pins(in: targetID)
+                guard !Task.isCancelled, self.channelID == targetID else { return }
                 self.pins = fetched
-                self.loadedChannelID = channelID
+                self.loadedChannelID = targetID
                 self.isLoading = false
                 self.render()
             } catch {
-                guard self.channelID == channelID else { return }
+                guard !Task.isCancelled, self.channelID == targetID else { return }
                 self.isLoading = false
                 self.emptyLabel.stringValue = error.localizedDescription
                 self.emptyLabel.isHidden = false
@@ -1228,8 +1239,13 @@ final class ThreadsInspectorViewController: NSViewController {
         view = root
     }
 
+    private var loadTask: Task<Void, Never>?
+
     func setChannel(_ channelID: Snowflake?, loadImmediately: Bool) {
         if self.channelID != channelID {
+            loadTask?.cancel()
+            loadTask = nil
+            isLoadingArchived = false
             self.channelID = channelID
             self.archivedLoadedFor = nil
             self.archivedThreads = []
@@ -1262,19 +1278,22 @@ final class ThreadsInspectorViewController: NSViewController {
             render()
             return
         }
+        loadTask?.cancel()
         isLoadingArchived = true
         emptyLabel.stringValue = "Loading archived threads…"
         emptyLabel.isHidden = false
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        Task { @MainActor [weak self] in
+        loadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let list = try await self.session.rest.archivedThreads(in: parentID, isPrivate: false)
+                guard !Task.isCancelled, self.channelID == cid else { return }
                 self.archivedThreads = list
                 self.archivedLoadedFor = parentID
                 self.isLoadingArchived = false
                 self.render()
             } catch {
+                guard !Task.isCancelled, self.channelID == cid else { return }
                 self.isLoadingArchived = false
                 self.emptyLabel.stringValue = error.localizedDescription
                 self.emptyLabel.isHidden = false

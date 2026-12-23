@@ -574,22 +574,25 @@ final class AudioOptionsViewController: NSViewController {
     private func reloadDevices() {
         suppress = true
         devices.removeAllItems()
-        devices.addItem(withTitle: "System Default")
-        devices.item(at: 0)?.representedObject = ""
+        let defaultItem = NSMenuItem(title: "System Default", action: nil, keyEquivalent: "")
+        defaultItem.representedObject = ""
+        devices.menu?.addItem(defaultItem)
         let selected = input ? Settings.inputDeviceUID : Settings.outputDeviceUID
         var matched = selected == nil
         for device in AudioDevices.devices(input: input) {
-            devices.addItem(withTitle: device.name)
-            devices.lastItem?.representedObject = device.uid
+            let item = NSMenuItem(title: device.name, action: nil, keyEquivalent: "")
+            item.representedObject = device.uid
+            devices.menu?.addItem(item)
             if device.uid == selected {
-                devices.select(devices.lastItem)
+                devices.select(item)
                 matched = true
             }
         }
         if !matched, let selected {
-            devices.addItem(withTitle: "Unavailable Device")
-            devices.lastItem?.representedObject = selected
-            devices.select(devices.lastItem)
+            let unavail = NSMenuItem(title: "Unavailable Device", action: nil, keyEquivalent: "")
+            unavail.representedObject = selected
+            devices.menu?.addItem(unavail)
+            devices.select(unavail)
         } else if selected == nil {
             devices.selectItem(at: 0)
         }

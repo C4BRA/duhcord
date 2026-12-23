@@ -1616,7 +1616,7 @@ final class VideoEncodeTests: XCTestCase {
         let hevc = VideoEncode.picture(width: 1920, height: 1080, videoBitrate: VideoEncode.minVideoBitrate,
                                        sourceFPS: 30, hevc: true)
         XCTAssertEqual(h264.fps, 15)
-        XCTAssertEqual(hevc.fps, 24)
+        XCTAssertEqual(hevc.fps, 30)
         XCTAssertGreaterThanOrEqual(hevc.longest, h264.longest)
     }
 
@@ -1634,10 +1634,12 @@ final class VoiceAudioSettingsTests: XCTestCase {
         XCTAssertNil(VoiceAudioSettings.uid(""))
         XCTAssertNil(VoiceAudioSettings.uid(" "))
         XCTAssertNil(VoiceAudioSettings.uid(String(repeating: "a", count: 257)))
-        XCTAssertNil(VoiceAudioSettings.uid("Built-in/Mic"))
+        XCTAssertEqual(VoiceAudioSettings.uid("Built-in/Mic"), "Built-in/Mic")
+        XCTAssertNil(VoiceAudioSettings.uid("../mic"))
         XCTAssertNil(VoiceAudioSettings.uid("..\\mic"))
         XCTAssertNil(VoiceAudioSettings.uid("mic\nname"))
-        XCTAssertNil(VoiceAudioSettings.uid("mïc"))
+        XCTAssertNil(VoiceAudioSettings.uid("mic\u{0000}x"))
+        XCTAssertEqual(VoiceAudioSettings.uid("RØDE NT-USB+"), "RØDE NT-USB+")
         XCTAssertEqual(VoiceAudioSettings.uid(" Built-in Microphone "), "Built-in Microphone")
     }
 
@@ -2100,5 +2102,145 @@ final class Wave4ParityTests: XCTestCase {
         XCTAssertEqual(result.annexB, annexB)
         XCTAssertEqual(result.timestamp, 90_000)
         XCTAssertTrue(result.isKeyframe)
+    }
+}
+
+final class ReleaseAuditRegressionTests: XCTestCase {
+    func testRESTBuildURLPreservesPreEncodedUnicodePath() throws {
+        let url = try XCTUnwrap(RESTClient.buildURL(
+            path: "/channels/123/messages/456/reactions/%F0%9F%91%8D/@me",
+            query: [URLQueryItem(name: "limit", value: "50")]
+        ))
+        XCTAssertEqual(
+            url.absoluteString,
+            "https://discord.com/api/v9/channels/123/messages/456/reactions/%F0%9F%91%8D/@me?limit=50"
+        )
+    }
+
+    func testIsRoleRestrictedChannelFailsClosedOnMissingParentOrUnknownChannel() throws {
+        let readyJSON = """
+        {
+          "user": {"id": "1", "username": "me"},
+          "session_id": "s",
+          "private_channels": [],
+          "read_state": [],
+          "guilds": [{
+            "id": "100",
+            "name": "Server",
+            "roles": [{"id": "100", "name": "@everyone", "permissions": "1024", "position": 0, "color": 0}],
+            "channels": [{"id": "101", "type": 0, "name": "general", "position": 0}],
+            "threads": [{"id": "102", "type": 11, "name": "orphan-thread", "parent_id": "999"}],
+            "members": []
+          }]
+        }
+        """
+        let store = Store()
+        store.apply(.ready(try makeDiscordDecoder().decode(ReadyEvent.self, from: Data(readyJSON.utf8))))
+        XCTAssertFalse(store.isRoleRestrictedChannel("101"))
+        XCTAssertTrue(store.isRoleRestrictedChannel("102"))
+        XCTAssertTrue(store.isRoleRestrictedChannel("nonexistent"))
+    }
+
+    func testPreloadedUserSettingsDecoderHandlesHighBitColorAndEmptyWrappers() {
+        func varint(_ v: UInt64) -> [UInt8] {
+            var n = v
+            var out: [UInt8] = []
+            repeat {
+                var b = UInt8(n & 0x7F)
+                n >>= 7
+                if n != 0 { b |= 0x80 }
+                out.append(b)
+            } while n != 0
+            return out
+        }
+        func fixed64(_ v: UInt64) -> [UInt8] {
+            (0..<8).map { UInt8((v >> ($0 * 8)) & 0xFF) }
+        }
+        func lenField(_ field: UInt64, _ payload: [UInt8]) -> [UInt8] {
+            varint((field << 3) | 2) + varint(UInt64(payload.count)) + payload
+        }
+        let guildIDsPacked = fixed64(100)
+        // Empty Int64Value wrapper (proto3 default 0) and bit-63 color value (must not trap on Int(bitPattern:))
+        let colorWrapper = varint((1 << 3) | 0) + varint(UInt64.max)
+        let folderMsg = lenField(1, guildIDsPacked)
+            + lenField(2, [])
+            + lenField(4, colorWrapper)
+        let rootMsg = lenField(14, lenField(1, folderMsg))
+
+        let decoded = PreloadedUserSettingsDecoder.decodeGuildFolders(from: Data(rootMsg))
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded.first?.id, 0)
+        XCTAssertNil(decoded.first?.color)
+        XCTAssertEqual(decoded.first?.guildIDs, ["100"])
+
+        // Truncated varint/payload returns safely without crashing.
+        XCTAssertEqual(PreloadedUserSettingsDecoder.decodeGuildFolders(from: Data([0x72, 0xFF, 0xFF])), [])
+    }
+
+    func testMarkUnreadLocallyPreventsUnderflowAndZeroesMentions() {
+        let store = Store()
+        XCTAssertNil(store.markUnreadLocally("10", before: "0"))
+        XCTAssertEqual(store.markUnreadLocally("10", before: "100"), "99")
+        XCTAssertEqual(store.lastReadMessageID(in: "10"), "99")
+        XCTAssertEqual(store.mentionCount("10"), 0)
+    }
+
+    func testDetachedAroundHistorySuppressesLiveMessageAppend() throws {
+        let decoder = makeDiscordDecoder()
+        let readyJSON = """
+        {
+          "user": {"id": "1", "username": "me"},
+          "session_id": "s",
+          "private_channels": [{"id": "10", "type": 1, "recipients": [{"id": "2", "username": "bob"}]}],
+          "read_state": [],
+          "guilds": []
+        }
+        """
+        let msg1 = try decoder.decode(Message.self, from: Data(#"{"id":"100","channel_id":"10","author":{"id":"2","username":"bob"},"content":"old","timestamp":"2026-01-01T00:00:00Z"}"#.utf8))
+        let msg2 = try decoder.decode(Message.self, from: Data(#"{"id":"200","channel_id":"10","author":{"id":"2","username":"bob"},"content":"live","timestamp":"2026-01-01T00:01:00Z"}"#.utf8))
+        let store = Store()
+        store.apply(.ready(try decoder.decode(ReadyEvent.self, from: Data(readyJSON.utf8))))
+        store.setAroundHistory([msg1], for: "10")
+        XCTAssertTrue(store.isDetachedHistory("10"))
+        store.apply(.messageCreate(msg2))
+        XCTAssertEqual(store.messages(in: "10")?.map(\.id), ["100"])
+
+        store.replaceHistory([msg2], for: "10", requestedLimit: 50)
+        XCTAssertFalse(store.isDetachedHistory("10"))
+        XCTAssertEqual(store.messages(in: "10")?.map(\.id), ["200"])
+    }
+
+    func testH264DepacketizerDropsCorruptedFrameOnSequenceGapAndOversize() {
+        let idr: [UInt8] = [0x65] + (0..<3500).map { UInt8($0 & 0xFF) }
+        let annexB: [UInt8] = [0, 0, 0, 1] + idr
+        let fragments = H264RTP.packetize(annexB: annexB, mtu: 1000)
+        XCTAssertGreaterThanOrEqual(fragments.count, 3)
+
+        let depack = H264RTP.Depacketizer()
+        // Feed first fragment (seq 10), skip seq 11, feed remaining (seq 12...) -> frame must be dropped
+        XCTAssertNil(depack.push(payload: fragments[0].payload, timestamp: 90_000, marker: fragments[0].marker, sequence: 10))
+        var emitted: (annexB: [UInt8], timestamp: UInt32, isKeyframe: Bool)?
+        for idx in 2..<fragments.count {
+            if let out = depack.push(payload: fragments[idx].payload, timestamp: 90_000, marker: fragments[idx].marker,
+                                     sequence: UInt16(10 + idx)) {
+                emitted = out
+            }
+        }
+        XCTAssertNil(emitted)
+
+        // Oversized single frame (> 2 MB) must be rejected cleanly
+        let huge = [UInt8](repeating: 0xAA, count: 2_100_000)
+        XCTAssertNil(depack.push(payload: [0x65] + huge, timestamp: 180_000, marker: true, sequence: 50))
+    }
+
+    func testUpdateKitListsAllBundledHelpers() {
+        let helpers = [
+            UpdateKit.serviceName,
+            UpdateKit.voiceServiceName,
+            UpdateKit.mediaDecoderServiceName,
+            UpdateKit.cryptoServiceName,
+        ]
+        XCTAssertEqual(Set(helpers).count, 4)
+        XCTAssertTrue(helpers.allSatisfy { $0.hasPrefix("com.duhcord.app.") })
     }
 }

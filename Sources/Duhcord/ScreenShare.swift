@@ -3,6 +3,7 @@ import AppKit
 import CoreMedia
 import DuhcordCore
 import DuhcordVoiceKit
+import os
 @preconcurrency import ScreenCaptureKit
 import VideoToolbox
 
@@ -38,13 +39,25 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
     var onError: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "duhcord.screencapture", qos: .userInteractive)
+    private let stateLock = OSAllocatedUnfairLock(initialState: false) // true once stopped
     private var stream: SCStream?
     private var compressionSession: VTCompressionSession?
     private var startPTS: Double?
     private var paused = false
-    private var stopped = false
+    private var forceNextKeyframe = true
+
+    deinit {
+        if let session = compressionSession {
+            VTCompressionSessionInvalidate(session)
+        }
+    }
+
+    private var isStopped: Bool {
+        stateLock.withLock { $0 }
+    }
 
     func start(config: ScreenShareConfig) async throws {
+        guard !isStopped else { return }
         let filter: SCContentFilter
         switch config.source {
         case .display(let display):
@@ -56,6 +69,7 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let scConfig = SCStreamConfiguration()
         scConfig.width = config.width
         scConfig.height = config.height
+        scConfig.scalesToFit = true
         scConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, config.fps)))
         scConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         scConfig.queueDepth = 4
@@ -66,6 +80,11 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let scStream = SCStream(filter: filter, configuration: scConfig, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await scStream.startCapture()
+        if isStopped {
+            // Stop raced with startCapture(): immediately tear down so macOS doesn't keep recording.
+            try? await scStream.stopCapture()
+            return
+        }
         stream = scStream
     }
 
@@ -73,11 +92,16 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         queue.async { self.paused = paused }
     }
 
+    /// Forces the next encoded frame to be an IDR keyframe with SPS+PPS (called once DAVE E2EE goes live).
+    func requestKeyframe() {
+        queue.async { self.forceNextKeyframe = true }
+    }
+
     func stop() {
+        stateLock.withLock { $0 = true }
         let currentStream = stream
         stream = nil
         queue.async {
-            self.stopped = true
             if let session = self.compressionSession {
                 VTCompressionSessionInvalidate(session)
                 self.compressionSession = nil
@@ -90,11 +114,6 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     private func setupEncoder(width: Int32, height: Int32, fps: Int) throws {
         var session: VTCompressionSession?
-        let callback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
-            guard status == noErr, let refcon, let sampleBuffer else { return }
-            let encoder = Unmanaged<ScreenCaptureEncoder>.fromOpaque(refcon).takeUnretainedValue()
-            encoder.handleEncodedSampleBuffer(sampleBuffer)
-        }
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: width,
@@ -103,8 +122,8 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             encoderSpecification: nil,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
-            outputCallback: callback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            outputCallback: nil,
+            refcon: nil,
             compressionSessionOut: &session
         )
         guard status == noErr, let session else {
@@ -123,30 +142,46 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !stopped, !paused, sampleBuffer.isValid,
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+        guard type == .screen, !isStopped, !paused, sampleBuffer.isValid else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let frameStatus = SCFrameStatus(rawValue: statusRaw),
+           frameStatus != .complete {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               let session = compressionSession else { return }
         onLocalPreviewBuffer?(sampleBuffer)
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let duration = CMSampleBufferGetDuration(sampleBuffer)
-        VTCompressionSessionEncodeFrame(
+        var props: CFDictionary?
+        if forceNextKeyframe {
+            forceNextKeyframe = false
+            props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        }
+        _ = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: duration,
-            frameProperties: nil,
-            sourceFrameRefcon: nil,
+            frameProperties: props,
             infoFlagsOut: nil
-        )
+        ) { [weak self] status, _, encodedSampleBuffer in
+            guard status == noErr, let encodedSampleBuffer, let self, !self.isStopped,
+                  let extracted = Self.extractAnnexBFrame(from: encodedSampleBuffer) else { return }
+            self.queue.async {
+                self.deliverEncodedFrame(extracted.annexB, ptsSec: extracted.ptsSec, isKeyframe: extracted.isKeyframe)
+            }
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        guard !stopped else { return }
+        guard !isStopped else { return }
         onError?(error.localizedDescription)
     }
 
-    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard !stopped, let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+    private static func extractAnnexBFrame(from sampleBuffer: CMSampleBuffer) -> (annexB: Data, ptsSec: Double, isKeyframe: Bool)? {
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
 
         var isKeyframe = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
@@ -178,27 +213,58 @@ final class ScreenCaptureEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             }
         }
 
-        // Convert length-prefixed AVCC NALUs into Annex-B
-        var totalLength = 0
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil,
-                                          totalLengthOut: &totalLength, dataPointerOut: &dataPointer) == kCMBlockBufferNoErr,
-              let base = dataPointer else { return }
-        var offset = 0
-        while offset + 4 <= totalLength {
-            var naluLenBE: UInt32 = 0
-            memcpy(&naluLenBE, base.advanced(by: offset), 4)
-            let naluLen = Int(UInt32(bigEndian: naluLenBE))
-            offset += 4
-            guard naluLen > 0, offset + naluLen <= totalLength else { break }
-            annexB.append(contentsOf: startCode)
-            let rawPtr = UnsafeRawPointer(base.advanced(by: offset)).assumingMemoryBound(to: UInt8.self)
-            annexB.append(rawPtr, count: naluLen)
-            offset += naluLen
+        // Convert length-prefixed AVCC NALUs into Annex-B (handling discontiguous CMBlockBuffers safely).
+        let totalLength = CMBlockBufferGetDataLength(dataBuffer)
+        guard totalLength > 4 else { return nil }
+        var contiguousCopy: [UInt8]?
+        var rawBase: UnsafePointer<UInt8>?
+        if CMBlockBufferIsRangeContiguous(dataBuffer, atOffset: 0, length: totalLength) {
+            var ptr: UnsafeMutablePointer<Int8>?
+            var len = 0
+            if CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil,
+                                           totalLengthOut: &len, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+               let ptr, len >= totalLength {
+                rawBase = UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self)
+            }
+        }
+        if rawBase == nil {
+            var buf = [UInt8](repeating: 0, count: totalLength)
+            let copyErr = buf.withUnsafeMutableBytes { raw in
+                CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: totalLength, destination: raw.baseAddress!)
+            }
+            guard copyErr == kCMBlockBufferNoErr else { return nil }
+            contiguousCopy = buf
         }
 
-        guard !annexB.isEmpty else { return }
+        let appendNALUs: (UnsafePointer<UInt8>, Int) -> Void = { base, count in
+            var offset = 0
+            while offset + 4 <= count {
+                var naluLenBE: UInt32 = 0
+                memcpy(&naluLenBE, base.advanced(by: offset), 4)
+                let naluLen = Int(UInt32(bigEndian: naluLenBE))
+                offset += 4
+                guard naluLen > 0, offset + naluLen <= count else { break }
+                annexB.append(contentsOf: startCode)
+                annexB.append(base.advanced(by: offset), count: naluLen)
+                offset += naluLen
+            }
+        }
+        if let rawBase {
+            appendNALUs(rawBase, totalLength)
+        } else if let copy = contiguousCopy {
+            copy.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress { appendNALUs(base, copy.count) }
+            }
+        }
+
+        guard !annexB.isEmpty else { return nil }
         let ptsSec = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        guard ptsSec.isFinite else { return nil }
+        return (annexB, ptsSec, isKeyframe)
+    }
+
+    private func deliverEncodedFrame(_ annexB: Data, ptsSec: Double, isKeyframe: Bool) {
+        guard !isStopped else { return }
         if startPTS == nil { startPTS = ptsSec }
         let elapsed = max(0, ptsSec - (startPTS ?? ptsSec))
         let ts90k = UInt32(truncatingIfNeeded: UInt64(elapsed * 90_000.0))
@@ -212,17 +278,24 @@ final class H264SampleBufferBuilder {
     private var sps: [UInt8]?
     private var pps: [UInt8]?
     private var formatDesc: CMVideoFormatDescription?
+    private var awaitingIDR = true
 
     func reset() {
         sps = nil
         pps = nil
         formatDesc = nil
+        awaitingIDR = true
+    }
+
+    func requireIDR() {
+        awaitingIDR = true
     }
 
     func makeSampleBuffer(fromAnnexB data: Data, timestamp90k: UInt32) -> CMSampleBuffer? {
         let nalus = H264RTP.splitAnnexBNALUs([UInt8](data))
         var videoNALUs: [[UInt8]] = []
         var paramsChanged = false
+        var hasIDR = false
 
         for nalu in nalus where !nalu.isEmpty {
             let nalType = nalu[0] & 0x1F
@@ -231,14 +304,20 @@ final class H264SampleBufferBuilder {
             } else if nalType == 8 {
                 if pps != nalu { pps = nalu; paramsChanged = true }
             } else if nalType == 1 || nalType == 5 {
+                if nalType == 5 { hasIDR = true }
                 videoNALUs.append(nalu)
             }
         }
 
         if paramsChanged, let sps, let pps {
             formatDesc = Self.createFormatDescription(sps: sps, pps: pps)
+            awaitingIDR = true
         }
         guard let formatDesc, !videoNALUs.isEmpty else { return nil }
+        if awaitingIDR {
+            guard hasIDR else { return nil }
+            awaitingIDR = false
+        }
 
         // Pack into AVCC 4-byte big-endian length-prefixed buffer
         var avcc = Data()
@@ -348,6 +427,9 @@ final class ShareScreenPickerSheetController: NSViewController {
         openPrefsButton.action = #selector(openScreenRecordingPrefs)
         openPrefsButton.isHidden = true
 
+        let refreshBtn = NSButton(title: "Refresh", target: self, action: #selector(refreshClicked))
+        refreshBtn.bezelStyle = .rounded
+        refreshBtn.controlSize = .small
         let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
         cancelBtn.keyEquivalent = "\u{1b}"
         startButton.bezelStyle = .rounded
@@ -356,7 +438,7 @@ final class ShareScreenPickerSheetController: NSViewController {
         startButton.action = #selector(startClicked)
         startButton.isEnabled = false
 
-        let footer = NSStackView(views: [openPrefsButton, NSView(), cancelBtn, startButton])
+        let footer = NSStackView(views: [openPrefsButton, refreshBtn, NSView(), cancelBtn, startButton])
         footer.orientation = .horizontal
         footer.spacing = 8
 
@@ -401,8 +483,15 @@ final class ShareScreenPickerSheetController: NSViewController {
                 list += usefulWindows.prefix(20).map { .window($0) }
                 self.sources = list
                 self.sourcePopup.removeAllItems()
-                for src in list { self.sourcePopup.addItem(withTitle: src.label) }
+                for (index, src) in list.enumerated() {
+                    let item = NSMenuItem(title: src.label, action: nil, keyEquivalent: "")
+                    item.tag = index
+                    self.sourcePopup.menu?.addItem(item)
+                }
+                if !list.isEmpty { self.sourcePopup.selectItem(at: 0) }
                 self.startButton.isEnabled = !list.isEmpty
+                self.statusLabel.textColor = .secondaryLabelColor
+                self.openPrefsButton.isHidden = true
                 self.statusLabel.stringValue = list.isEmpty
                     ? "No shareable displays or windows found."
                     : "Video is hardware-encoded with Apple VideoToolbox and encrypted end-to-end with DAVE."
@@ -418,6 +507,12 @@ final class ShareScreenPickerSheetController: NSViewController {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func refreshClicked() {
+        statusLabel.stringValue = "Refreshing displays & windows…"
+        statusLabel.textColor = .secondaryLabelColor
+        loadSources()
     }
 
     @objc private func cancelClicked() { dismiss(self) }
@@ -491,10 +586,11 @@ final class StreamViewerWindowController: NSWindowController, NSWindowDelegate {
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.black.cgColor
 
-        videoHostView.wantsLayer = true
+        // Layer-hosting rule: assign custom AVSampleBufferDisplayLayer BEFORE setting wantsLayer = true.
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         videoHostView.layer = displayLayer
+        videoHostView.wantsLayer = true
 
         hudBar.material = .hudWindow
         hudBar.blendingMode = .withinWindow
@@ -584,6 +680,17 @@ final class StreamViewerWindowController: NSWindowController, NSWindowDelegate {
     func enqueueSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         if displayLayer.status == .failed {
             displayLayer.flush()
+            decoder.requireIDR()
+        }
+        // ScreenCaptureKit local preview buffers carry host-clock PTS; display immediately without timebase skew.
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
         }
         displayLayer.enqueue(sampleBuffer)
         framesInSecond += 1

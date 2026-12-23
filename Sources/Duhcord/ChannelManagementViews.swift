@@ -46,13 +46,15 @@ final class CreateChannelSheetController: NSViewController {
         nameField.translatesAutoresizingMaskIntoConstraints = false
         nameField.widthAnchor.constraint(equalToConstant: 320).isActive = true
 
-        categoryPopup.addItem(withTitle: "No Category")
-        categoryPopup.lastItem?.representedObject = ""
+        let noCat = NSMenuItem(title: "No Category", action: nil, keyEquivalent: "")
+        noCat.representedObject = ""
+        categoryPopup.menu?.addItem(noCat)
         for cat in session.store.categories(in: guildID) {
-            categoryPopup.addItem(withTitle: cat.displayName)
-            categoryPopup.lastItem?.representedObject = cat.id
+            let item = NSMenuItem(title: cat.displayName, action: nil, keyEquivalent: "")
+            item.representedObject = cat.id
+            categoryPopup.menu?.addItem(item)
             if cat.id == initialCategoryID {
-                categoryPopup.select(categoryPopup.lastItem)
+                categoryPopup.select(item)
             }
         }
 
@@ -279,9 +281,9 @@ final class ChannelSettingsWindowController: NSWindowController, NSWindowDelegat
 
         var rows: [[NSView]] = [[gridLabel("Name:"), nameField]]
 
-        if ch.kind == .text || ch.kind == .announcement {
+        if ch.kind == .text || ch.kind == .announcement || ch.isForumOrMedia {
             topicField.stringValue = ch.topic ?? ""
-            topicField.placeholderString = "Optional channel topic"
+            topicField.placeholderString = ch.isForumOrMedia ? "Post guidelines / topic" : "Optional channel topic"
             topicField.isEnabled = canManage
             topicField.translatesAutoresizingMaskIntoConstraints = false
             topicField.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
@@ -366,10 +368,10 @@ final class ChannelSettingsWindowController: NSWindowController, NSWindowDelegat
         guard let ch = store.channel(channelID) else { return }
         var newName = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty else { NSSound.beep(); return }
-        if ch.kind == .text || ch.kind == .announcement {
+        if ch.kind == .text || ch.kind == .announcement || ch.isForumOrMedia {
             newName = newName.lowercased().replacingOccurrences(of: " ", with: "-")
         }
-        let isText = ch.kind == .text || ch.kind == .announcement
+        let isText = ch.kind == .text || ch.kind == .announcement || ch.isForumOrMedia
         let isVoice = ch.kind == .voice
         let topicVal: String?? = isText ? .some(topicField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
         let slowVal: Int? = isText ? ((slowmodePopup.selectedItem?.representedObject as? Int) ?? 0) : nil
@@ -623,11 +625,23 @@ final class ChannelSettingsWindowController: NSWindowController, NSWindowDelegat
             guard let self else { return }
             do {
                 try await self.session.rest.putChannelOverwrite(overwrite, in: self.channelID)
+                if var ch = self.store.channel(self.channelID) {
+                    var list = ch.permissionOverwrites ?? []
+                    if let idx = list.firstIndex(where: { $0.id == overwrite.id }) {
+                        list[idx] = overwrite
+                    } else {
+                        list.append(overwrite)
+                    }
+                    ch.permissionOverwrites = list
+                    self.session.store.apply(.channelUpdate(ch))
+                }
                 self.permStatus.stringValue = "Saved."
                 self.permStatus.textColor = .systemGreen
+                self.rebuildPermissionsUI()
             } catch {
                 self.permStatus.stringValue = error.localizedDescription
                 self.permStatus.textColor = .systemRed
+                self.rebuildPermissionsUI()
             }
         }
     }
@@ -638,7 +652,12 @@ final class ChannelSettingsWindowController: NSWindowController, NSWindowDelegat
             guard let self else { return }
             do {
                 try await self.session.rest.deleteChannelOverwrite(overwriteID, in: self.channelID)
+                if var ch = self.store.channel(self.channelID) {
+                    ch.permissionOverwrites?.removeAll { $0.id == overwriteID }
+                    self.session.store.apply(.channelUpdate(ch))
+                }
                 self.permStatus.stringValue = "Removed."
+                self.permStatus.textColor = .systemGreen
                 self.rebuildPermissionsUI()
             } catch {
                 self.permStatus.stringValue = error.localizedDescription

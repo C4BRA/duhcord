@@ -947,7 +947,7 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
         var categories = store.categories(in: guildID)
         guard let fromIdx = categories.firstIndex(where: { $0.id == dragged.id }) else { return false }
         let targetCatBefore = rows.prefix(max(0, min(dropRow, rows.count))).compactMap { row -> Snowflake? in
-            if case .item(.category(let c)) = row { return c.id }
+            if case .item(.category(let c)) = row, c.id != dragged.id { return c.id }
             return nil
         }.last
         categories.remove(at: fromIdx)
@@ -983,24 +983,39 @@ final class ChannelListViewController: NSViewController, NSTableViewDataSource, 
             targetParentID = foundCat
         }
 
-        // Collect sibling channels of the same kind (text vs voice) in targetParentID in display order
+        // Source all siblings from the store so collapsed or filtered channels aren't omitted from position numbering.
         let sameKindIsVoice = dragged.isVoice
-        var siblings: [Channel] = []
-        var insertionIndex = 0
-        var seenBeforeDrop = 0
-        for (idx, r) in rows.enumerated() {
+        var siblings: [Channel] = store.channelList(guildID: guildID).compactMap { item -> Channel? in
+            switch item {
+            case .channel(let c), .voiceChannel(let c):
+                guard c.parentId == targetParentID, c.isVoice == sameKindIsVoice, c.id != dragged.id else { return nil }
+                return c
+            case .category:
+                return nil
+            }
+        }
+        var visibleSiblingsBeforeDrop: [Snowflake] = []
+        for (idx, r) in rows.enumerated() where idx < dropRow {
             let ch: Channel
             switch r {
             case .item(.channel(let c)): ch = c
             case .item(.voiceChannel(let c)): ch = c
             default: continue
             }
-            guard ch.parentId == targetParentID, ch.isVoice == sameKindIsVoice, ch.id != dragged.id else { continue }
-            siblings.append(ch)
-            if idx < dropRow { seenBeforeDrop += 1 }
+            if ch.parentId == targetParentID, ch.isVoice == sameKindIsVoice, ch.id != dragged.id {
+                visibleSiblingsBeforeDrop.append(ch.id)
+            }
         }
-        insertionIndex = dropOperation == .on ? siblings.count : min(seenBeforeDrop, siblings.count)
-        siblings.insert(dragged, at: insertionIndex)
+        let insertionIndex: Int
+        if dropOperation == .on {
+            insertionIndex = siblings.count
+        } else if let lastVisibleID = visibleSiblingsBeforeDrop.last,
+                  let idx = siblings.firstIndex(where: { $0.id == lastVisibleID }) {
+            insertionIndex = idx + 1
+        } else {
+            insertionIndex = 0
+        }
+        siblings.insert(dragged, at: min(insertionIndex, siblings.count))
 
         let updates = siblings.enumerated().map { pos, ch in
             RESTClient.ChannelPositionUpdate(
@@ -1344,6 +1359,12 @@ private final class ChannelCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isHovered = false
+        refreshHoverButtons()
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
@@ -1474,7 +1495,7 @@ private final class ChannelCell: NSTableCellView {
                 if isMuted {
                     symbolName = "bell.slash"
                 } else if c.kind == .forum {
-                    symbolName = "bubble.left.and.text.bubble.right"
+                    symbolName = Theme.threadsSymbol
                 } else if c.kind == .media {
                     symbolName = "photo.stack"
                 } else if c.kind == .announcement {

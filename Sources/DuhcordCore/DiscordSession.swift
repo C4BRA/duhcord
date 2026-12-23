@@ -207,6 +207,8 @@ public final class DiscordSession: GatewayClientDelegate {
         if store.channel(channelID)?.isForumOrMedia != true {
             if store.messages(in: channelID) == nil {
                 loadHistory(channelID: channelID, before: nil)
+            } else if store.isDetachedHistory(channelID) {
+                jumpToPresent(channelID: channelID)
             }
             markRead(channelID: channelID)
         }
@@ -300,20 +302,42 @@ public final class DiscordSession: GatewayClientDelegate {
         }
     }
 
+    /// Reloads the live message tail for `channelID`, exiting any historical jump-to-message view.
+    public func jumpToPresent(channelID: Snowflake, completion: ((Bool) -> Void)? = nil) {
+        guard !loading.contains(channelID) else { completion?(false); return }
+        loading.insert(channelID)
+        Task { @MainActor in
+            defer { loading.remove(channelID) }
+            do {
+                let page = try await rest.messages(in: channelID, before: nil, limit: Self.pageSize)
+                store.replaceHistory(page, for: channelID, requestedLimit: Self.pageSize)
+                completion?(true)
+            } catch {
+                reportIfUnreachable(error)
+                completion?(false)
+            }
+        }
+    }
+
     public func markUnread(channelID: Snowflake, from messageID: Snowflake) {
-        store.markUnreadLocally(channelID, before: messageID)
-        Task { try? await rest.markUnread(channelID: channelID, messageID: messageID) }
+        pendingAck[channelID] = nil
+        guard let prevID = store.markUnreadLocally(channelID, before: messageID) else { return }
+        Task { try? await rest.markUnread(channelID: channelID, messageID: prevID) }
     }
 
     public func togglePollVote(answerID: Int, on message: Message, completion: ((Error?) -> Void)? = nil) {
-        let alreadyVoted = message.poll?.results?.answerCounts.first(where: { $0.id == answerID })?.meVoted ?? false
+        var selected = Set((message.poll?.results?.answerCounts ?? []).filter(\.meVoted).map(\.id))
+        if selected.contains(answerID) {
+            selected.remove(answerID)
+        } else if message.poll?.allowMultiselect == true {
+            selected.insert(answerID)
+        } else {
+            selected = [answerID]
+        }
+        let nextIDs = Array(selected).sorted()
         Task { @MainActor in
             do {
-                if alreadyVoted {
-                    try await rest.unvotePollAnswer(answerID, on: message.id, in: message.channelId)
-                } else {
-                    try await rest.votePollAnswer(answerID, on: message.id, in: message.channelId)
-                }
+                try await rest.setPollAnswers(nextIDs, on: message.id, in: message.channelId)
                 completion?(nil)
             } catch {
                 reportIfUnreachable(error)
@@ -477,6 +501,10 @@ public final class DiscordSession: GatewayClientDelegate {
             subscribedGuilds = []
             requestedMembers = []
             presenceRequests = [:]
+            if let focused = store.focusedChannelID, let gid = store.channel(focused)?.guildId {
+                subscribedGuilds.insert(gid)
+                gateway.subscribe(toGuild: gid)
+            }
             delegate?.sessionDidBecomeReady(self)
         case .typingStart(let event):
             guard event.userId != store.me?.id else { break }

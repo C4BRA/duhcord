@@ -82,6 +82,14 @@ enum Theme {
     /// The row size lists use: the system's sidebar setting, or small in compact layout.
     static var listRowSize: NSTableView.RowSizeStyle { Settings.compactLayout ? .small : .default }
 
+    /// SF Symbol name for Threads/Forum icons (falls back cleanly on macOS 13 where `bubble.left.and.text.bubble.right` is unavailable).
+    static var threadsSymbol: String {
+        if #available(macOS 14.0, *) {
+            return "bubble.left.and.text.bubble.right"
+        }
+        return "bubble.left.and.bubble.right"
+    }
+
     static let customEmojiDidLoad = Notification.Name("DuhcordCustomEmojiDidLoad")
     /// Revealed inline text spoilers keyed by `"messageID/index"`. Cleared on account switch/logout.
     static var revealedSpoilers: Set<String> = []
@@ -113,8 +121,8 @@ enum Theme {
 
     private static let shortTimeFormatter24: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "en_GB")
-        f.dateFormat = "HH:mm"
+        f.locale = Locale.current
+        f.dateFormat = DateFormatter.dateFormat(fromTemplate: "HHmm", options: 0, locale: Locale.current) ?? "HH:mm"
         return f
     }()
 
@@ -303,8 +311,9 @@ enum Theme {
     }
 
     /// The text of a link preview or rich card: site, author, title, description, fields (grouping inline fields) and footer.
-    static func embedText(_ embed: Embed, resolver: Markdown.Resolver) -> NSAttributedString {
+    static func embedText(_ embed: Embed, resolver: Markdown.Resolver, messageID: Snowflake? = nil) -> NSAttributedString {
         let out = NSMutableAttributedString()
+        let embedKey = messageID.map { "\($0)-embed" } ?? "embed"
         func line(_ text: NSAttributedString) {
             if out.length > 0 { out.append(NSAttributedString(string: "\n")) }
             out.append(text)
@@ -327,7 +336,7 @@ enum Theme {
             line(plain(title, font: messageBoldFont, color: embed.url == nil ? .labelColor : .linkColor, link: embed.url))
         }
         if let description = embed.description, !description.isEmpty {
-            line(render(Markdown.parse(description, resolver: resolver, rich: true)))
+            line(render(Markdown.parse(description, resolver: resolver, rich: true), messageID: embedKey))
         }
         let fields = embed.fields ?? []
         var idx = 0
@@ -342,13 +351,13 @@ enum Theme {
                 for (col, f) in group.enumerated() {
                     if col > 0 { row.append(NSAttributedString(string: "   ·   ", attributes: [.font: messageSmallFont, .foregroundColor: NSColor.tertiaryLabelColor])) }
                     row.append(plain(f.name + ": ", font: NSFont.boldSystemFont(ofSize: messageSmallFont.pointSize), color: .labelColor))
-                    row.append(render(Markdown.parse(f.value, resolver: resolver, rich: true)))
+                    row.append(render(Markdown.parse(f.value, resolver: resolver, rich: true), messageID: "\(embedKey)-f\(idx)-\(col)"))
                 }
                 line(row)
             } else {
                 let field = fields[idx]
                 line(plain(field.name, font: NSFont.boldSystemFont(ofSize: messageSmallFont.pointSize), color: .labelColor))
-                line(render(Markdown.parse(field.value, resolver: resolver, rich: true)))
+                line(render(Markdown.parse(field.value, resolver: resolver, rich: true), messageID: "\(embedKey)-f\(idx)"))
                 idx += 1
             }
         }
@@ -369,10 +378,10 @@ enum Theme {
                let url = MediaRequest.emojiURL(id: emojiID, animated: false, pixels: 48) {
                 if let img = MediaLoader.shared.cachedImage(for: url) {
                     let attachment = NSTextAttachment()
-                    let iconImg = NSImage(size: NSSize(width: 18, height: 18))
-                    iconImg.lockFocus()
-                    img.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
-                    iconImg.unlockFocus()
+                    let iconImg = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+                        img.draw(in: rect)
+                        return true
+                    }
                     attachment.image = iconImg
                     attachment.bounds = NSRect(x: 0, y: -4, width: 18, height: 18)
                     let emojiAttr = NSMutableAttributedString(attachment: attachment)
@@ -382,8 +391,11 @@ enum Theme {
                 } else if !requestedEmojiURLs.contains(url) {
                     requestedEmojiURLs.insert(url)
                     MediaLoader.shared.load(url, pointSize: NSSize(width: 18, height: 18), scale: 2) { loaded in
-                        guard loaded != nil else { return }
-                        NotificationCenter.default.post(name: Self.customEmojiDidLoad, object: nil)
+                        if loaded != nil {
+                            NotificationCenter.default.post(name: Self.customEmojiDidLoad, object: nil)
+                        } else {
+                            requestedEmojiURLs.remove(url)
+                        }
                     }
                 }
             }
@@ -425,6 +437,7 @@ enum Theme {
                     attrs[.link] = url
                 }
             }
+            var spoilerHidden = false
             if style.contains(.spoiler) {
                 let key = "\(messageID ?? "embed")/\(spoilerIndex)"
                 spoilerIndex += 1
@@ -433,8 +446,9 @@ enum Theme {
                     attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.08)
                     attrs[.foregroundColor] = NSColor.labelColor
                 } else {
-                    attrs[.foregroundColor] = NSColor.tertiaryLabelColor
-                    attrs[.backgroundColor] = NSColor.tertiaryLabelColor
+                    spoilerHidden = true
+                    attrs[.foregroundColor] = NSColor.clear
+                    attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.22)
                     attrs[.toolTip] = "Click to reveal spoiler"
                 }
                 if let url = URL(string: "duhcord-spoiler://\(key)") {
@@ -445,8 +459,9 @@ enum Theme {
                 attrs[.foregroundColor] = NSColor.secondaryLabelColor
                 attrs[.font] = messageSmallFont
             }
-            if let urlString = span.url, let url = URL(string: urlString) {
+            if !spoilerHidden, let urlString = span.url, let url = URL(string: urlString) {
                 attrs[.link] = url
+                attrs[.foregroundColor] = NSColor.linkColor
             }
 
             var text = span.text

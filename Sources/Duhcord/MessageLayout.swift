@@ -235,7 +235,7 @@ enum MessageLayoutBuilder {
             let textWidth = max(40, boxWidth - bar - 2 * pad - (small != nil ? thumbnailSize + pad : 0))
             var cursor = boxTop + pad
 
-            let text = Theme.embedText(embed, resolver: resolver)
+            let text = Theme.embedText(embed, resolver: resolver, messageID: message.id)
             if text.length > 0 {
                 let height = measure(text, width: textWidth)
                 layout.texts.append(MessageLayout.Text(frame: NSRect(x: textX, y: cursor, width: textWidth, height: height), text: text))
@@ -1520,13 +1520,18 @@ final class MediaView: NSView, Playable {
             PrivateImagePreview.show(image, from: window)
         } else if !item.externalVideo, still != nil {
             let isGIF: Bool
+            let previewProxy: URL?
             switch item.kind {
-            case .gif, .loopingVideo: isGIF = true
-            default: isGIF = false
+            case .gif(let gifURL):
+                isGIF = true
+                previewProxy = gifURL ?? item.request
+            default:
+                isGIF = false
+                previewProxy = item.request
             }
             StandardImagePreviewWindow.show(
                 still: still,
-                proxyURL: item.request,
+                proxyURL: previewProxy,
                 openURL: item.open,
                 name: item.filename,
                 isGIF: isGIF,
@@ -1585,8 +1590,16 @@ final class MediaView: NSView, Playable {
 
     private func saveCurrentMediaToVault(isGIF: Bool, isVideoLoop: Bool, overrideURL: URL? = nil) {
         guard let item else { return }
-        let target = overrideURL ?? item.open ?? item.request
-        guard let target else { return }
+        let candidates = [overrideURL, item.open, item.request].compactMap { $0 }
+        let target = candidates.first { url in
+            isVideoLoop
+                ? MediaRequest.isAllowedVideoURL(url)
+                : (MediaRequest.isAllowedImageURL(url) || MediaRequest.isAllowedAttachmentURL(url))
+        }
+        guard let target else {
+            showSavedFeedback("Blocked")
+            return
+        }
         showSavedFeedback("Saving…")
         Task { @MainActor [weak self] in
             guard let self else { return }

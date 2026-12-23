@@ -433,10 +433,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         profiles.isLocked = { [weak self] in self?.isLocked ?? false }
         profiles.isDirectMessagePrivateOrLocked = { [weak self] userID in
             guard let self else { return false }
-            if self.privateChat.keychainLocked { return true }
+            if self.privateChat.keychainLocked || self.privateV4.vaultLocked { return true }
             guard let dm = self.session.store.privateChannels.first(where: {
                 $0.kind == .dm && $0.recipients?.first?.id == userID
             }) else { return false }
+            if self.privateV4.isChannelPrivate(dm.id) || self.privateV4.mustBlockPlaintext(in: dm.id) {
+                return true
+            }
             return self.privateChat.mode(for: dm.id) != .standard
         }
         profiles.onOpenGuild = { [weak self] guildID in
@@ -499,7 +502,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self.stopScreenShareAndViewer(notifyVoice: false)
             case .connecting:
                 self.streamViewer?.updateConnection(connected: false, endToEndEncrypted: false)
-            case .live(_, _, let e2ee):
+            case .live(_, let isHosting, let e2ee):
+                if isHosting && e2ee {
+                    self.screenEncoder?.requestKeyframe()
+                }
                 self.streamViewer?.updateConnection(connected: true, endToEndEncrypted: e2ee)
             }
         }
@@ -865,7 +871,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         popover.behavior = .transient
         popover.contentViewController = vc
         inboxPopover = popover
-        if let anchor = (sender as? NSView) ?? window?.contentView {
+        if let anchor = (sender as? NSView) ?? inboxToolbarItem?.view ?? window?.contentView {
             let rect: NSRect
             if anchor === window?.contentView {
                 rect = NSRect(x: anchor.bounds.maxX - 80, y: anchor.bounds.maxY - 2, width: 1, height: 1)
@@ -1208,6 +1214,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             handleDMCallUpdate(channelID: channelID)
         case .messages(let channelID):
             privateChat.scan(channelID: channelID)
+            privateV4.scan(channelID: channelID)
             messages.messagesChanged(in: channelID)
         case .unread:
             guard !indicatorRefreshPending else { return }
@@ -1260,9 +1267,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         } else if let first = channelList.channelIDs.first {
             select(channelID: first)
         } else {
+            session.store.focusedChannelID = nil
             centerContent.showMessages()
             messages.show(channelID: nil)
             inspector.setChannel(nil)
+            refreshPrivateModeItem()
+            refreshCallToolbarItem()
             updateTitle()
         }
     }
@@ -1276,6 +1286,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         channelList.select(channelID)
         let ch = session.store.channel(channelID)
         if ch?.isForumOrMedia == true {
+            messages.show(channelID: nil)
             centerContent.showForum(channelID: channelID)
         } else {
             let parentForum: Channel? = {
@@ -1533,13 +1544,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case .inbox:
             item.label = "Inbox"
             item.toolTip = "Recent Mentions & Unreads (⇧⌘I)"
-            item.image = NSImage(systemSymbolName: "tray", accessibilityDescription: "Inbox")
-            item.action = #selector(showInbox(_:))
+            let inboxBtn = NSButton(image: NSImage(systemSymbolName: "tray", accessibilityDescription: "Inbox") ?? NSImage(),
+                                    target: self, action: #selector(showInbox(_:)))
+            inboxBtn.bezelStyle = .texturedRounded
+            item.view = inboxBtn
             inboxToolbarItem = item
         case .threads:
             item.label = "Threads"
             item.toolTip = "Active & Archived Threads (⇧⌘T)"
-            item.image = NSImage(systemSymbolName: "bubble.left.and.text.bubble.right", accessibilityDescription: "Threads")
+            item.image = NSImage(systemSymbolName: Theme.threadsSymbol, accessibilityDescription: "Threads")
             item.action = #selector(toggleThreadsInspector(_:))
         case .pins:
             item.label = "Pinned Messages"

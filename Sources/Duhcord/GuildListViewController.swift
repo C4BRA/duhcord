@@ -76,6 +76,13 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
     /// rows and clipped anything on the right (mute icons, mention badges).
     override func viewDidLayout() {
         super.viewDidLayout()
+        if let scroll = view as? NSScrollView {
+            let top = scroll.safeAreaInsets.top
+            let bottom = AccountBar.height + 16
+            if scroll.contentInsets.top != top || scroll.contentInsets.bottom != bottom {
+                scroll.contentInsets = NSEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
+            }
+        }
         table.sizeLastColumnToFit()
     }
 
@@ -324,17 +331,28 @@ final class GuildListViewController: NSViewController, NSTableViewDataSource, NS
         return item
     }
 
+    private var firstServerRow: Int {
+        if let headerIdx = rows.firstIndex(where: { if case .header = $0 { return true }; return false }) {
+            return headerIdx + 1
+        }
+        return rows.count
+    }
+
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
                    proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
         guard info.draggingPasteboard.string(forType: .duhcordGuildRow) != nil else { return [] }
-        if dropOperation == .on { tableView.setDropRow(row, dropOperation: .above) }
+        let clampedRow = max(firstServerRow, row)
+        if dropOperation == .on || clampedRow != row {
+            tableView.setDropRow(clampedRow, dropOperation: .above)
+        }
         return .move
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
                    dropOperation: NSTableView.DropOperation) -> Bool {
         guard let draggedID = info.draggingPasteboard.string(forType: .duhcordGuildRow) else { return false }
-        let guildsBefore = rows.prefix(max(0, min(row, rows.count))).reduce(0) { count, r in
+        let clampedRow = max(firstServerRow, min(row, rows.count))
+        let guildsBefore = rows.prefix(clampedRow).reduce(0) { count, r in
             if case .place(.guild(let g), _) = r, g != draggedID { return count + 1 }
             return count
         }

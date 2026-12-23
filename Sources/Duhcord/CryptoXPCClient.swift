@@ -76,6 +76,10 @@ final class CryptoXPCClient: @unchecked Sendable {
 
     func callEngine<T: Decodable>(_ payload: [String: Any], as type: T.Type) async throws -> T {
         let reqData = try JSONSerialization.data(withJSONObject: payload)
+        return try await callEngineData(reqData, as: type)
+    }
+
+    func callEngineData<T: Decodable>(_ reqData: Data, as type: T.Type) async throws -> T {
         let respData = try await rawCallEngine(reqData)
         return try decodeEnvelope(respData, as: type)
     }
@@ -92,8 +96,16 @@ final class CryptoXPCClient: @unchecked Sendable {
         return (obj["result"] as? [String: Any]) ?? [:]
     }
 
+    func callEngineRawData(_ reqData: Data) async throws -> Data {
+        try await rawCallEngine(reqData)
+    }
+
     func callReel<T: Decodable>(_ payload: [String: Any], as type: T.Type) async throws -> T {
         let reqData = try JSONSerialization.data(withJSONObject: payload)
+        return try await callReelData(reqData, as: type)
+    }
+
+    func callReelData<T: Decodable>(_ reqData: Data, as type: T.Type) async throws -> T {
         let respData = try await rawCallReel(reqData)
         return try decodeEnvelope(respData, as: type)
     }

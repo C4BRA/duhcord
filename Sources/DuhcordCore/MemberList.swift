@@ -159,7 +159,8 @@ public struct MemberListState: Equatable, Sendable {
                 }
                 // Trim tail beyond the end of the synced range if Discord returned fewer items than the requested window.
                 let rangeEnd = max(start, range[1])
-                if start == 0 && items.count <= rangeEnd, endExclusive < slots.count {
+                let windowSize = rangeEnd - start + 1
+                if items.count < windowSize, endExclusive < slots.count {
                     slots.removeSubrange(endExclusive..<slots.count)
                 }
 

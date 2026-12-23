@@ -150,7 +150,10 @@ final class SavedMediaVault {
     /// Imports a local GIF, MP4/MOV clip, or static image from Finder into the vault.
     func importFile(at url: URL, customName: String? = nil) async throws -> SavedMediaItem {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size > 0, size <= Self.maxItemBytes else {
+        guard size > 0 else {
+            throw SavedMediaError.unsupportedFormat
+        }
+        guard size <= Self.maxItemBytes else {
             throw SavedMediaError.fileTooLarge(Self.maxItemBytes / (1024 * 1024))
         }
         let ext = url.pathExtension.lowercased()
@@ -162,7 +165,8 @@ final class SavedMediaVault {
         }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let baseName = customName ?? url.deletingPathExtension().lastPathComponent
-        return try await saveFromData(data, suggestedName: baseName, isGIF: isGIF, isVideoLoop: isVideoLoop)
+        return try await saveFromData(data, suggestedName: baseName, isGIF: isGIF, isVideoLoop: isVideoLoop,
+                                      sourceExtension: ext, isUntrustedRemote: false)
     }
 
     /// Downloads a media item strictly from Discord's CDN/proxy (never third-party origins) and saves it locally.
@@ -175,26 +179,47 @@ final class SavedMediaVault {
         let fallbackName = url.deletingPathExtension().lastPathComponent
         let cleanName = (suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty)
             ?? (fallbackName.nonEmpty ?? (isGIF ? "Saved GIF" : "Saved Image"))
-        return try await saveFromData(data, suggestedName: cleanName, isGIF: isGIF, isVideoLoop: isVideoLoop)
+        return try await saveFromData(data, suggestedName: cleanName, isGIF: isGIF, isVideoLoop: isVideoLoop,
+                                      sourceExtension: url.pathExtension.lowercased(), isUntrustedRemote: true)
     }
 
     /// Sanitizes (strips EXIF/metadata), hashes (SHA-256), thumbnails, and writes raw media bytes to the vault.
-    func saveFromData(_ rawData: Data, suggestedName: String, isGIF: Bool, isVideoLoop: Bool = false) async throws -> SavedMediaItem {
-        guard !rawData.isEmpty, rawData.count <= Self.maxItemBytes else {
+    func saveFromData(_ rawData: Data, suggestedName: String, isGIF: Bool, isVideoLoop: Bool = false,
+                      sourceExtension: String? = nil, isUntrustedRemote: Bool = false) async throws -> SavedMediaItem {
+        guard !rawData.isEmpty else {
+            throw SavedMediaError.unsupportedFormat
+        }
+        guard rawData.count <= Self.maxItemBytes else {
             throw SavedMediaError.fileTooLarge(Self.maxItemBytes / (1024 * 1024))
         }
         let cleanName = suggestedName.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? (isGIF ? "Saved GIF" : "Saved Image")
 
+        // Untrusted remote non-video images are decoded first in the sandboxed MediaDecoder XPC helper
+        // so raw untrusted bytes are never parsed in-process before sanitization.
+        if isUntrustedRemote && !isVideoLoop {
+            let processed: ProcessedMedia
+            if isGIF {
+                processed = try await Self.processRemoteGIFViaSandbox(rawData)
+            } else {
+                processed = try await Self.processRemoteImageViaSandbox(rawData)
+            }
+            return try persistProcessed(processed, cleanName: cleanName)
+        }
+
+        let extHint = sourceExtension
         let processed = try await Task.detached(priority: .userInitiated) { () async throws -> ProcessedMedia in
-            try await Self.processOnBackground(rawData, isGIF: isGIF, isVideoLoop: isVideoLoop)
+            try await Self.processOnBackground(rawData, isGIF: isGIF, isVideoLoop: isVideoLoop, sourceExtension: extHint)
         }.value
 
+        return try persistProcessed(processed, cleanName: cleanName)
+    }
+
+    private func persistProcessed(_ processed: ProcessedMedia, cleanName: String) throws -> SavedMediaItem {
         ensureDirectories()
         let digest = SHA256.hash(data: processed.sanitizedData).map { String(format: "%02x", $0) }.joined()
 
         if let existingIdx = items.firstIndex(where: { $0.id == digest }) {
-            // Deduplicated: bump to top so the user sees it immediately.
             var existing = items.remove(at: existingIdx)
             existing.createdAt = Date()
             items.insert(existing, at: 0)
@@ -215,8 +240,12 @@ final class SavedMediaVault {
             byteSize: processed.sanitizedData.count,
             createdAt: Date()
         )
-        try processed.sanitizedData.write(to: mediaURL(for: item), options: .atomic)
-        try processed.thumbnailJPEG.write(to: thumbURL(for: item), options: .atomic)
+        let mURL = mediaURL(for: item)
+        let tURL = thumbURL(for: item)
+        try processed.sanitizedData.write(to: mURL, options: .atomic)
+        try processed.thumbnailJPEG.write(to: tURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mURL.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tURL.path)
         items.insert(item, at: 0)
         saveIndex()
         NotificationCenter.default.post(name: Self.didChange, object: self)
@@ -270,7 +299,10 @@ final class SavedMediaVault {
             )
         }
 
-        // Static image (PNG or JPEG)
+        // Static image (PNG or JPEG): in Private mode route through ImagePrep to match private seal caps/sanitization.
+        if forPrivate {
+            return ImagePrep.prepare(data, name: filename)
+        }
         let kind: PrivateFile.Kind = item.fileExtension.lowercased() == "png" ? .png : .jpeg
         return PreparedAttachment(
             data: data,
@@ -296,9 +328,74 @@ final class SavedMediaVault {
         let height: Int
     }
 
-    private nonisolated static func processOnBackground(_ rawData: Data, isGIF: Bool, isVideoLoop: Bool) async throws -> ProcessedMedia {
+    /// Decodes an untrusted remote still image strictly inside `com.duhcord.app.MediaDecoder.xpc`,
+    /// then re-encodes the raw pixel buffer locally with zero metadata.
+    private static func processRemoteImageViaSandbox(_ rawData: Data) async throws -> ProcessedMedia {
+        let allowed = [UTType.png.identifier, UTType.jpeg.identifier, UTType.webP.identifier, UTType.gif.identifier, UTType.heic.identifier]
+        let decodedImage: NSImage? = await withCheckedContinuation { cont in
+            MediaDecoderClient.shared.decode(rawData, maxPixel: 4096, allowedTypes: allowed,
+                                             maxSourcePixels: 8192, pointSize: NSSize(width: 4096, height: 4096)) { img in
+                cont.resume(returning: img)
+            }
+        }
+        guard let decodedImage, let cg = decodedImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw SavedMediaError.encodeFailed
+        }
+        let box = Handoff(value: cg)
+        return try await Task.detached(priority: .userInitiated) {
+            let image = box.value
+            let thumbCG = Self.downscaleCGImage(image, maxPixel: 320) ?? image
+            guard let thumbJPEG = Self.encodeJPEG(thumbCG, quality: 0.80) else {
+                throw SavedMediaError.encodeFailed
+            }
+            let alpha = image.alphaInfo
+            let hasAlpha = alpha == .premultipliedFirst || alpha == .premultipliedLast || alpha == .first || alpha == .last
+            if hasAlpha, let png = Self.encodePNG(image), png.count <= Self.maxItemBytes {
+                return ProcessedMedia(kind: .image, sanitizedData: png, thumbnailJPEG: thumbJPEG,
+                                      fileExtension: "png", mimeType: "image/png",
+                                      width: image.width, height: image.height)
+            }
+            guard let jpeg = Self.encodeJPEG(image, quality: 0.90), jpeg.count <= Self.maxItemBytes else {
+                throw SavedMediaError.encodeFailed
+            }
+            return ProcessedMedia(kind: .image, sanitizedData: jpeg, thumbnailJPEG: thumbJPEG,
+                                  fileExtension: "jpg", mimeType: "image/jpeg",
+                                  width: image.width, height: image.height)
+        }.value
+    }
+
+    /// Decodes an untrusted remote GIF strictly inside `com.duhcord.app.MediaDecoder.xpc`,
+    /// then re-encodes frames locally with zero metadata (fail-closed).
+    private static func processRemoteGIFViaSandbox(_ rawData: Data) async throws -> ProcessedMedia {
+        let allowed = [UTType.gif.identifier]
+        let (frames, delays): ([CGImage]?, [Double]) = await withCheckedContinuation { cont in
+            MediaDecoderClient.shared.decodeFrames(rawData, maxPixel: 1024, allowedTypes: allowed) { f, d in
+                cont.resume(returning: (f, d))
+            }
+        }
+        guard let frames, !frames.isEmpty, frames.count == delays.count else {
+            throw SavedMediaError.encodeFailed
+        }
+        let box = Handoff(value: (frames, delays))
+        return try await Task.detached(priority: .userInitiated) {
+            let (cgFrames, frameDelays) = box.value
+            let first = cgFrames[0]
+            let thumbCG = Self.downscaleCGImage(first, maxPixel: 320) ?? first
+            guard let thumbJPEG = Self.encodeJPEG(thumbCG, quality: 0.80),
+                  let cleanGIF = Self.encodeCleanGIF(frames: cgFrames, delays: frameDelays),
+                  cleanGIF.count <= Self.maxItemBytes else {
+                throw SavedMediaError.encodeFailed
+            }
+            return ProcessedMedia(kind: .gif, sanitizedData: cleanGIF, thumbnailJPEG: thumbJPEG,
+                                  fileExtension: "gif", mimeType: "image/gif",
+                                  width: first.width, height: first.height)
+        }.value
+    }
+
+    private nonisolated static func processOnBackground(_ rawData: Data, isGIF: Bool, isVideoLoop: Bool,
+                                                        sourceExtension: String? = nil) async throws -> ProcessedMedia {
         if isVideoLoop {
-            return try await processVideoLoop(rawData)
+            return try await processVideoLoop(rawData, sourceExtension: sourceExtension)
         }
 
         guard let source = CGImageSourceCreateWithData(rawData as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
@@ -321,31 +418,21 @@ final class SavedMediaVault {
             throw SavedMediaError.encodeFailed
         }
 
-        // Animated GIF (or multi-frame image saved as GIF): rebuild frames cleanly without EXIF/comments.
+        // Animated GIF (or multi-frame image saved as GIF): fail closed if metadata stripping fails.
         if isGIF || (sourceType == UTType.gif.identifier && count > 1) {
-            if let strippedGIF = stripGIFMetadata(source: source, count: count) {
-                return ProcessedMedia(
-                    kind: .gif,
-                    sanitizedData: strippedGIF,
-                    thumbnailJPEG: thumbJPEG,
-                    fileExtension: "gif",
-                    mimeType: "image/gif",
-                    width: width,
-                    height: height
-                )
+            guard let strippedGIF = stripGIFMetadata(source: source, count: count),
+                  strippedGIF.count <= maxItemBytes else {
+                throw SavedMediaError.encodeFailed
             }
-            // If GIF re-encoding fails on an unusual frame format, still verify it's a valid GIF.
-            if sourceType == UTType.gif.identifier {
-                return ProcessedMedia(
-                    kind: .gif,
-                    sanitizedData: rawData,
-                    thumbnailJPEG: thumbJPEG,
-                    fileExtension: "gif",
-                    mimeType: "image/gif",
-                    width: width,
-                    height: height
-                )
-            }
+            return ProcessedMedia(
+                kind: .gif,
+                sanitizedData: strippedGIF,
+                thumbnailJPEG: thumbJPEG,
+                fileExtension: "gif",
+                mimeType: "image/gif",
+                width: width,
+                height: height
+            )
         }
 
         // Static image: re-encode pixels upright with zero metadata.
@@ -369,7 +456,7 @@ final class SavedMediaVault {
                 height: oriented.height
             )
         }
-        guard let jpeg = encodeJPEG(oriented, quality: 0.90) else {
+        guard let jpeg = encodeJPEG(oriented, quality: 0.90), jpeg.count <= maxItemBytes else {
             throw SavedMediaError.encodeFailed
         }
         return ProcessedMedia(
@@ -383,12 +470,17 @@ final class SavedMediaVault {
         )
     }
 
-    private nonisolated static func processVideoLoop(_ rawData: Data) async throws -> ProcessedMedia {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("duhcord-saved-\(UUID().uuidString).mp4")
-        try rawData.write(to: tmp, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: tmp) }
+    private nonisolated static func processVideoLoop(_ rawData: Data, sourceExtension: String? = nil) async throws -> ProcessedMedia {
+        let ext = (sourceExtension == "mov") ? "mov" : "mp4"
+        let tmpIn = FileManager.default.temporaryDirectory.appendingPathComponent("duhcord-saved-in-\(UUID().uuidString).\(ext)")
+        let tmpOut = FileManager.default.temporaryDirectory.appendingPathComponent("duhcord-saved-out-\(UUID().uuidString).mp4")
+        try rawData.write(to: tmpIn, options: .atomic)
+        defer {
+            try? FileManager.default.removeItem(at: tmpIn)
+            try? FileManager.default.removeItem(at: tmpOut)
+        }
 
-        let asset = AVURLAsset(url: tmp)
+        let asset = AVURLAsset(url: tmpIn)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 320, height: 320)
@@ -397,20 +489,41 @@ final class SavedMediaVault {
             throw SavedMediaError.encodeFailed
         }
         let tracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
-        let natural: CGSize
-        if let first = tracks.first, let loaded = try? await first.load(.naturalSize) {
-            natural = loaded
+        let displaySize: CGSize
+        if let first = tracks.first,
+           let loaded = try? await first.load(.naturalSize),
+           let transform = try? await first.load(.preferredTransform) {
+            let transformed = loaded.applying(transform)
+            displaySize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
         } else {
-            natural = CGSize(width: cg.width, height: cg.height)
+            displaySize = CGSize(width: cg.width, height: cg.height)
         }
+
+        // Remux into a clean MP4 container stripping all GPS, camera, and QuickTime metadata (fail-closed).
+        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough)
+                ?? AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+            throw SavedMediaError.encodeFailed
+        }
+        export.outputURL = tmpOut
+        export.outputFileType = .mp4
+        export.metadata = []
+        export.metadataItemFilter = AVMetadataItemFilter.forSharing()
+        export.shouldOptimizeForNetworkUse = true
+        await export.export()
+        guard export.status == .completed,
+              let sanitized = try? Data(contentsOf: tmpOut),
+              !sanitized.isEmpty, sanitized.count <= maxItemBytes else {
+            throw SavedMediaError.encodeFailed
+        }
+
         return ProcessedMedia(
             kind: .gif,
-            sanitizedData: rawData,
+            sanitizedData: sanitized,
             thumbnailJPEG: thumbJPEG,
             fileExtension: "mp4",
             mimeType: "video/mp4",
-            width: max(1, Int(abs(natural.width))),
-            height: max(1, Int(abs(natural.height)))
+            width: max(1, Int(displaySize.width.rounded())),
+            height: max(1, Int(displaySize.height.rounded()))
         )
     }
 
@@ -424,22 +537,64 @@ final class SavedMediaVault {
         ]
         CGImageDestinationSetProperties(dest, containerProps as CFDictionary)
         for i in 0..<count {
-            guard let frame = CGImageSourceCreateImageAtIndex(source, i, nil) else { return nil }
-            let frameProps = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
-            let gifDict = frameProps?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
-            let delay = (gifDict?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
-                ?? (gifDict?[kCGImagePropertyGIFDelayTime] as? Double)
-                ?? 0.08
-            let cleanFrameProps: [CFString: Any] = [
-                kCGImagePropertyGIFDictionary: [
-                    kCGImagePropertyGIFDelayTime: max(0.02, delay),
-                    kCGImagePropertyGIFUnclampedDelayTime: max(0.02, delay),
+            let added: Bool = autoreleasepool {
+                guard let frame = CGImageSourceCreateImageAtIndex(source, i, nil) else { return false }
+                let frameProps = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
+                let gifDict = frameProps?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+                let delay = (gifDict?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+                    ?? (gifDict?[kCGImagePropertyGIFDelayTime] as? Double)
+                    ?? 0.08
+                let cleanFrameProps: [CFString: Any] = [
+                    kCGImagePropertyGIFDictionary: [
+                        kCGImagePropertyGIFDelayTime: max(0.02, delay),
+                        kCGImagePropertyGIFUnclampedDelayTime: max(0.02, delay),
+                    ]
                 ]
-            ]
-            CGImageDestinationAddImage(dest, frame, cleanFrameProps as CFDictionary)
+                CGImageDestinationAddImage(dest, frame, cleanFrameProps as CFDictionary)
+                return true
+            }
+            if !added { return nil }
         }
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
+    }
+
+    private nonisolated static func encodeCleanGIF(frames: [CGImage], delays: [Double]) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.gif.identifier as CFString, frames.count, nil) else {
+            return nil
+        }
+        CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        for (i, frame) in frames.enumerated() {
+            autoreleasepool {
+                let d = max(0.02, delays[i])
+                let props: [CFString: Any] = [
+                    kCGImagePropertyGIFDictionary: [
+                        kCGImagePropertyGIFDelayTime: d,
+                        kCGImagePropertyGIFUnclampedDelayTime: d,
+                    ]
+                ]
+                CGImageDestinationAddImage(dest, frame, props as CFDictionary)
+            }
+        }
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    private nonisolated static func downscaleCGImage(_ image: CGImage, maxPixel: Int) -> CGImage? {
+        let maxDim = max(image.width, image.height)
+        guard maxDim > maxPixel, maxDim > 0 else { return image }
+        let scale = Double(maxPixel) / Double(maxDim)
+        let w = max(1, Int((Double(image.width) * scale).rounded()))
+        let h = max(1, Int((Double(image.height) * scale).rounded()))
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
     }
 
     private nonisolated static func encodePNG(_ image: CGImage) -> Data? {
@@ -462,8 +617,13 @@ final class SavedMediaVault {
 
     private func ensureDirectories() {
         let fm = FileManager.default
-        try? fm.createDirectory(at: mediaDir, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: thumbsDir, withIntermediateDirectories: true)
+        let attrs: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: attrs)
+        try? fm.createDirectory(at: mediaDir, withIntermediateDirectories: true, attributes: attrs)
+        try? fm.createDirectory(at: thumbsDir, withIntermediateDirectories: true, attributes: attrs)
+        try? fm.setAttributes(attrs, ofItemAtPath: directoryURL.path)
+        try? fm.setAttributes(attrs, ofItemAtPath: mediaDir.path)
+        try? fm.setAttributes(attrs, ofItemAtPath: thumbsDir.path)
     }
 
     private func loadIndex() {
@@ -485,6 +645,7 @@ final class SavedMediaVault {
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(items) else { return }
         try? data.write(to: indexURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: indexURL.path)
     }
 }
 

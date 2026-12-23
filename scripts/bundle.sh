@@ -36,7 +36,7 @@ scripts/build-crypto-core.sh release
 # Apple silicon only: no Intel slice to download, store or page in.
 # Optimise for size: this is a UI app that mostly waits on the network, so a smaller
 # binary (less to load and keep in memory) beats a few percent of raw speed.
-FLAGS=(-c release --arch arm64 -Xswiftc -Osize)
+FLAGS=(-c release --arch arm64 --disable-manifest-caching -Xswiftc -Osize)
 swift build "${FLAGS[@]}"
 BIN_DIR="$(swift build "${FLAGS[@]}" --show-bin-path)"
 

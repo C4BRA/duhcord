@@ -116,10 +116,12 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         return !isPrivate
     }
 
-    // Images and videos attached to the next message, shown in a row above the message box.
+    // Images and videos attached to the next message, shown in a horizontally scrollable row above the message box.
+    private let trayScroll = NSScrollView()
     private let tray = NSStackView()
     private var trayHeight: NSLayoutConstraint!
     private var trayGap: NSLayoutConstraint!
+    private var preEditDraftText: String?
     private var attached: [PreparedAttachment] = []
     /// Attachments still being prepared, shown as spinners (videos with their progress, and ✕ to stop).
     private struct Job {
@@ -290,7 +292,13 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         tray.orientation = .horizontal
         tray.alignment = .centerY
         tray.spacing = Theme.Spacing.tight
+        tray.translatesAutoresizingMaskIntoConstraints = false
         tray.setAccessibilityLabel("Attached files")
+        trayScroll.drawsBackground = false
+        trayScroll.hasHorizontalScroller = true
+        trayScroll.hasVerticalScroller = false
+        trayScroll.autohidesScrollers = true
+        trayScroll.documentView = tray
         input.onTextChange = { [weak self] text in
             guard let self else { return }
             self.refreshComposerStatus()
@@ -353,7 +361,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         composerStatusLabel.alignment = .right
         composerStatusLabel.isHidden = true
 
-        [scrollView, jumpToPresentButton, typingTabs, modeBar, composerStatusLabel, input, attachButton, savedMediaButton, emojiButton, emptyLabel, loadingSpinner, privateBar, tray].forEach {
+        [scrollView, jumpToPresentButton, typingTabs, modeBar, composerStatusLabel, input, attachButton, savedMediaButton, emojiButton, emptyLabel, loadingSpinner, privateBar, trayScroll].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
@@ -363,14 +371,17 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         scrollToTop = scrollView.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor)
         scrollToBar = scrollView.topAnchor.constraint(equalTo: privateBar.bottomAnchor)
         scrollToTop.isActive = true
-        trayHeight = tray.heightAnchor.constraint(equalToConstant: 0)
-        trayGap = modeBar.topAnchor.constraint(equalTo: tray.bottomAnchor)
+        trayHeight = trayScroll.heightAnchor.constraint(equalToConstant: 0)
+        trayGap = modeBar.topAnchor.constraint(equalTo: trayScroll.bottomAnchor)
         modeBarHeight = modeBar.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             trayHeight, trayGap, modeBarHeight,
-            tray.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: Theme.Spacing.group),
-            tray.leadingAnchor.constraint(equalTo: input.leadingAnchor),
-            tray.trailingAnchor.constraint(lessThanOrEqualTo: emojiButton.trailingAnchor),
+            trayScroll.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: Theme.Spacing.group),
+            trayScroll.leadingAnchor.constraint(equalTo: input.leadingAnchor),
+            trayScroll.trailingAnchor.constraint(equalTo: emojiButton.trailingAnchor),
+            tray.topAnchor.constraint(equalTo: trayScroll.contentView.topAnchor),
+            tray.leadingAnchor.constraint(equalTo: trayScroll.contentView.leadingAnchor),
+            tray.heightAnchor.constraint(equalTo: trayScroll.heightAnchor),
 
             modeBar.leadingAnchor.constraint(equalTo: input.leadingAnchor),
             modeBar.trailingAnchor.constraint(equalTo: emojiButton.trailingAnchor),
@@ -426,7 +437,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         autocomplete.dismiss()
         savedMediaPopover?.close()
         emojiPopover?.close()
-        cancelComposerMode(clearEditText: false)
+        cancelComposerMode(clearEditText: true)
         self.channelID = channelID
         self.unreadBoundaryID = channelID.flatMap { store.isUnread($0) ? store.lastReadMessageID(in: $0) : nil }
         olderPagesForPrivate = 0
@@ -524,6 +535,21 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             showSendError("Couldn't stage media", detail: "The saved file could not be read from disk.")
             return
         }
+        // Split private videos must be sent alone.
+        if prepared.sourceURL != nil && (!attached.isEmpty || preparing > 0) {
+            showSendError("Send video on its own", detail: "A video that has to be split must be sent without other attachments.")
+            return
+        }
+        // Enforce Discord per-message combined size limit before staging.
+        if prepared.sourceURL == nil {
+            let currentBytes = attached.reduce(0) { $0 + $1.data.count }
+            if currentBytes + prepared.data.count > store.uploadLimit {
+                let limitText = ByteCountFormatter.string(fromByteCount: Int64(store.uploadLimit), countStyle: .binary)
+                showSendError("File exceeds upload limit",
+                              detail: "Staging this item would exceed your \(limitText) per-message upload limit.")
+                return
+            }
+        }
         attached.append(prepared)
         refreshTray()
         input.focus()
@@ -551,11 +577,22 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     @objc private func jumpToPresentClicked() {
+        if let channelID, store.isDetachedHistory(channelID) {
+            session.jumpToPresent(channelID: channelID) { [weak self] _ in
+                self?.scrollToBottom()
+                self?.updateJumpToPresentVisibility()
+            }
+            return
+        }
         scrollToBottom()
         updateJumpToPresentVisibility()
     }
 
     private func updateJumpToPresentVisibility() {
+        if let channelID, store.isDetachedHistory(channelID) {
+            jumpToPresentButton.isHidden = false
+            return
+        }
         let clip = scrollView.contentView
         let distanceFromBottom = table.bounds.height - clip.bounds.maxY
         jumpToPresentButton.isHidden = rows.isEmpty || distanceFromBottom < 380
@@ -578,6 +615,9 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     private func startEdit(_ message: Message) {
+        if editingMessage == nil {
+            preEditDraftText = input.text
+        }
         replyingTo = nil
         editingMessage = message
         mentionToggle.isHidden = true
@@ -607,8 +647,11 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         editingMessage = nil
         modeBar.isHidden = true
         modeBarHeight.constant = 0
-        if wasEditing && clearEditText {
-            input.text = ""
+        if wasEditing {
+            if clearEditText {
+                input.text = preEditDraftText ?? ""
+            }
+            preEditDraftText = nil
         }
         refreshInput()
         refreshComposerStatus()
@@ -1125,19 +1168,10 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     private func sendWithImages(_ text: String, in channelID: Snowflake) {
         guard let key = draftKey else { return }
         let images = attached
-        if key.isPrivate, let privateChat {
-            if images.contains(where: { $0.sourceURL != nil || $0.kind.isVideo }),
-               !privateChat.recipientsCanOpen(.openVideo, in: channelID) {
-                rejectUnsupportedPrivateFeature(.openVideo, in: channelID)
-                return
-            }
-            if images.contains(where: { $0.sourceURL == nil && !$0.kind.isVideo }),
-               !privateChat.recipientsCanOpen(.openImages, in: channelID) {
-                rejectUnsupportedPrivateFeature(.openImages, in: channelID)
-                return
-            }
-        }
-        // Protocol v4 (Tiers 1–4 MLS + Hybrid PQ + Reel v2) send path
+        let replyTarget = replyingTo
+        let mentionReplied = mentionToggle.state == .on
+
+        // Protocol v4 (Tiers 1–4 MLS + Hybrid PQ + Reel v2) send path — MUST run before v3 checks!
         if let privateV4, privateV4.isChannelPrivate(channelID) || privateV4.mustBlockPlaintext(in: channelID) {
             guard privateV4.canSendEncrypted(in: channelID) else {
                 showSendError(
@@ -1164,14 +1198,25 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                     slowmodeSeconds: ch?.rateLimitPerUser ?? 0,
                     allRecipientsSupportHEVC: summary?.allSupportHEVC ?? false
                 )
+                cancelComposerMode(clearEditText: false)
                 input.text = ""
                 attached = []
                 refreshInput()
                 refreshTray()
+                refreshComposerStatus()
+                return
+            }
+            if !images.isEmpty {
+                showSendError(
+                    "Attachment not supported in PQ-MLS Private mode yet",
+                    detail: "Protocol v4 encrypted channels currently support encrypted text and encrypted Reel v2 videos. Remove the staged image/file or switch to Standard mode."
+                )
                 return
             }
             guard !text.isEmpty else { return }
+            cancelComposerMode(clearEditText: false)
             input.text = ""
+            refreshComposerStatus()
             uploading.insert(key)
             refreshInput()
             Task { @MainActor [weak self] in
@@ -1181,12 +1226,25 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                     self.refreshInput()
                 }
                 do {
-                    try await privateV4.encryptAndSendText(text, in: channelID, hasQuotedReply: false)
+                    try await privateV4.encryptAndSendText(text, in: channelID, hasQuotedReply: replyTarget != nil)
+                    self.startSlowmodeCountdownIfNeeded(in: channelID)
                 } catch {
                     self.reportUnsent(text, images: [], to: key, error: error)
                 }
             }
             return
+        }
+        if key.isPrivate, let privateChat {
+            if images.contains(where: { $0.sourceURL != nil || $0.kind.isVideo }),
+               !privateChat.recipientsCanOpen(.openVideo, in: channelID) {
+                rejectUnsupportedPrivateFeature(.openVideo, in: channelID)
+                return
+            }
+            if images.contains(where: { $0.sourceURL == nil && !$0.kind.isVideo }),
+               !privateChat.recipientsCanOpen(.openImages, in: channelID) {
+                rejectUnsupportedPrivateFeature(.openImages, in: channelID)
+                return
+            }
         }
         if key.isPrivate, images.contains(where: { $0.sourceURL != nil }) {
             guard images.count == 1, let url = images[0].sourceURL, #available(macOS 14, *) else {
@@ -1221,11 +1279,15 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
             showSendError(key.isPrivate ? "Private message not sent" : "Message not sent", detail: error.localizedDescription)
             return
         }
+        cancelComposerMode(clearEditText: false)
         input.text = ""
+        refreshComposerStatus()
         uploading.insert(key)
         refreshInput()
         refreshTray()
-        session.send(content, files: files, to: channelID) { [weak self] error in
+        startSlowmodeCountdownIfNeeded(in: channelID)
+        session.send(content, files: files, replyToMessageID: replyTarget?.id, mentionRepliedUser: mentionReplied,
+                     to: channelID) { [weak self] error in
             guard let self else { return }
             self.uploading.remove(key)
             if error == nil {
@@ -1915,9 +1977,13 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
         let calendar = Calendar.current
         let query = filterText.trimmingCharacters(in: .whitespaces)
 
+        let isV4Private = privateV4?.isChannelPrivate(channelID) == true
         for message in messages {
             if privateView {
-                guard case .encrypted = PrivateMessaging.kind(of: message.content) else { continue }
+                let isV4 = isV4Private && PrivateV4Controller.isV4Carrier(message.content)
+                let isV3: Bool
+                if case .encrypted = PrivateMessaging.kind(of: message.content) { isV3 = true } else { isV3 = false }
+                guard isV4 || isV3 else { continue }
             }
             if !query.isEmpty {
                 let text = displayed(message).content + " " + message.author.displayName + " " + message.author.username
@@ -2258,7 +2324,10 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 self?.showReactionUsers(emoji: emoji, message: message, anchor: anchor)
             }
             cell.onVotePoll = { [weak self] answerID, _ in
-                self?.session.togglePollVote(answerID: answerID, on: message)
+                self?.session.togglePollVote(answerID: answerID, on: message) { [weak self] error in
+                    guard let error, !DiscordSession.isConnectivityError(error) else { return }
+                    self?.showSendError("Couldn't vote on poll", detail: error.localizedDescription)
+                }
             }
             cell.onHoverReply = { [weak self] in self?.startReply(to: message) }
             cell.onHoverEdit = { [weak self] in self?.startEdit(message) }
@@ -2323,7 +2392,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     private func presentForwardSheet(for message: Message) {
-        let sheet = ForwardMessageSheetController(message: message, session: session)
+        let sheet = ForwardMessageSheetController(message: message, session: session, privateV4: privateV4)
         presentAsSheet(sheet)
     }
 
@@ -2412,7 +2481,7 @@ final class MessagesViewController: NSViewController, NSTableViewDataSource, NST
                 self?.presentForwardSheet(for: message)
             })
             if guildID != nil, !(store.channel(message.channelId)?.isThread ?? true) {
-                items.append(ActionMenuItem("Create Thread…", symbol: "bubble.left.and.text.bubble.right") { [weak self] in
+                items.append(ActionMenuItem("Create Thread…", symbol: Theme.threadsSymbol) { [weak self] in
                     self?.promptCreateThread(from: message)
                 })
             }
@@ -2732,7 +2801,7 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
     private let hoverReplyBtn = HoverIconButton(symbol: "arrowshape.turn.up.left", label: "Reply", pointSize: 12)
     private let hoverEditBtn = HoverIconButton(symbol: "pencil", label: "Edit", pointSize: 12)
     private let hoverForwardBtn = HoverIconButton(symbol: "arrowshape.turn.up.right", label: "Forward", pointSize: 12)
-    private let hoverThreadBtn = HoverIconButton(symbol: "bubble.left.and.text.bubble.right", label: "Create Thread", pointSize: 12)
+    private let hoverThreadBtn = HoverIconButton(symbol: Theme.threadsSymbol, label: "Create Thread", pointSize: 12)
     private let hoverMoreBtn = HoverIconButton(symbol: "ellipsis", label: "More", pointSize: 12)
     private var tracking: NSTrackingArea?
     private var isHovered = false { didSet { refreshHoverUI() } }
@@ -2837,7 +2906,7 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
         view.textContainer?.lineFragmentPadding = 0
         view.textContainer?.widthTracksTextView = true
         view.isVerticallyResizable = false
-        view.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
+        view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         view.delegate = self
     }
 
@@ -3123,7 +3192,9 @@ private final class MessageCell: NSTableCellView, NSTextViewDelegate {
             reactionViews[i].frame = pill.frame
         }
         let barSize = hoverBar.fittingSize
-        hoverBar.frame = NSRect(x: max(8, bounds.width - barSize.width - 16), y: 2, width: barSize.width, height: max(26, barSize.height))
+        let barHeight = max(24, barSize.height)
+        let barY = bounds.height <= barHeight + 4 ? max(0, floor((bounds.height - barHeight) / 2)) : 2
+        hoverBar.frame = NSRect(x: max(8, bounds.width - barSize.width - 16), y: barY, width: barSize.width, height: barHeight)
     }
 
     /// Hover tint + embed cards drawn with dynamic colours.

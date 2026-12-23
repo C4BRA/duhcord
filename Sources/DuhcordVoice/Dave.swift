@@ -141,12 +141,14 @@ final class Dave {
 
     private func decryptor(for userID: String) -> OpaquePointer? {
         if let existing = decryptors[userID] { return existing }
+        // Never allocate and immediately destroy a decryptor while E2EE is disabled (prevents UAF).
+        guard latestPreparedVersion != Self.disabledVersion else { return nil }
         guard let created = daveDecryptorCreate() else { return nil }
         daveDecryptorTransitionToPassthroughMode(created, false)
         decryptors[userID] = created
         // Someone we hadn't been told about yet: give them the current keys (never passthrough).
         setUpKeyRatchet(for: userID, version: latestPreparedVersion)
-        return created
+        return decryptors[userID]
     }
 
     // MARK: - Voice gateway events
@@ -240,7 +242,7 @@ final class Dave {
         } else {
             voiceLog.error("DAVE: welcome for transition \(transitionID, privacy: .public) failed; asking to be re-added")
             sendJSON?(31, ["transition_id": Int(transitionID)])
-            sendKeyPackage()
+            handleInit(version: daveSessionGetProtocolVersion(session))
         }
     }
 
@@ -258,10 +260,12 @@ final class Dave {
 
     private func prepareEpochState(_ epoch: Int, version: UInt16) {
         guard epoch == Self.newGroupEpoch else { return }
+        pendingTransitions.removeAll()
         daveSessionInit(session, version, groupID, selfUserID)
     }
 
     private func prepareRatchets(transitionID: UInt16, version: UInt16) {
+        latestPreparedVersion = version
         for userID in recognizedUserIDs where userID != selfUserID {
             setUpKeyRatchet(for: userID, version: version)
         }
@@ -270,7 +274,6 @@ final class Dave {
         } else {
             pendingTransitions[transitionID] = version
         }
-        latestPreparedVersion = version
     }
 
     private func sendReadyIfNeeded(transitionID: UInt16) {

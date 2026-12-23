@@ -243,19 +243,21 @@ impl DuhcordEngine {
     /// Fails closed if an existing vault file is corrupt or the master key is wrong!
     pub fn open(
         vault_path: Option<PathBuf>,
-        master_key: [u8; 32],
+        mut master_key: [u8; 32],
         user_id: u64,
         client_kind: ClientKind,
         host: HostOs,
         features: u16,
     ) -> Result<Self, EngineError> {
         if user_id == 0 {
+            master_key.zeroize();
             return Err(EngineError::Policy("user_id must be nonzero".into()));
         }
         let persistence = match vault_path {
             Some(p) => VaultPersistence::on_disk(p, master_key),
             None => VaultPersistence::in_memory(master_key),
         };
+        master_key.zeroize();
 
         let snapshot = match persistence.load_if_exists()? {
             Some(existing) => {
@@ -2298,7 +2300,8 @@ fn build_mls_client(
     storage: VaultMlsStorage,
 ) -> Client<DuhcordClientConfig> {
     let pk = signing_key.verifying_key().to_bytes().to_vec();
-    let sk = signing_key.to_keypair_bytes().to_vec();
+    let kp = Zeroizing::new(signing_key.to_keypair_bytes());
+    let sk = kp.as_slice().to_vec();
     let signing_identity =
         SigningIdentity::new(credential.to_mls_credential(), SignaturePublicKey::from(pk));
 

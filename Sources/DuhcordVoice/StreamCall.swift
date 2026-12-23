@@ -8,6 +8,8 @@ import Network
 /// RFC 6184 H.264 RTP packets without ever exposing the user's account token.
 final class StreamCall: @unchecked Sendable {
     var onEvent: ((VoiceEvent) -> Void)?
+    /// Direct binary frame callback so decoded remote video bypasses JSON/Base64 XPC encoding.
+    var onVideoFrame: ((_ streamKey: String, _ annexB: Data, _ timestamp: UInt32, _ isKeyframe: Bool) -> Void)?
 
     private let request: StreamJoinRequest
     private let queue: DispatchQueue
@@ -18,6 +20,8 @@ final class StreamCall: @unchecked Sendable {
     private var heartbeat: DispatchSourceTimer?
     private var awaitingAck = false
     private var lastSequence = -1
+    private var resuming = false
+    private var resumeAttempted = false
 
     // UDP & RTP
     private var udp: NWConnection?
@@ -51,9 +55,14 @@ final class StreamCall: @unchecked Sendable {
     }
 
     func start() {
-        onEvent?(.streamConnecting(streamKey: request.streamKey))
-        // DAVE group ID for Go Live streams uses the channel/RTC server snowflake.
-        let groupID = UInt64(request.rtcServerID) ?? UInt64(request.channelID) ?? 0
+        onEvent?(.streamConnecting(streamKey: request.streamKey, isHosting: request.isHosting))
+        // Per Discord's DAVE Go Live protocol, the MLS group ID for a stream server is `rtc_server_id - 1`.
+        let groupID: UInt64
+        if let rtc = UInt64(request.rtcServerID), rtc > 0 {
+            groupID = rtc - 1
+        } else {
+            groupID = UInt64(request.channelID) ?? 0
+        }
         guard let dave = Dave(selfUserID: request.userID, groupID: groupID) else {
             stop(reason: "Couldn't initialize Go Live end-to-end encryption.")
             return
@@ -134,10 +143,35 @@ final class StreamCall: @unchecked Sendable {
                 case .success:
                     break
                 case .failure:
-                    self.stop(reason: "Stream connection closed.")
+                    self.socketClosed(code: task.closeCode == .invalid ? nil : task.closeCode.rawValue)
                     return
                 }
                 self.receive(on: task)
+            }
+        }
+    }
+
+    private func socketClosed(code: Int?) {
+        heartbeat?.cancel()
+        heartbeat = nil
+        socket = nil
+        switch code {
+        case 4014?: stop(reason: "Disconnected from the stream.")
+        case 4006?, 4009?: stop(reason: "The stream session expired.")
+        case 4021?: stop(reason: "Discord is rate limiting stream connections. Try again in a moment.")
+        case 4022?: stop(reason: "The stream ended.")
+        case let code? where (4000..<5000).contains(code) && code != 4015:
+            stop(reason: "The stream server closed the connection (code \(code)).")
+        default:
+            guard connected, !resumeAttempted else {
+                stop(reason: "Stream connection closed.")
+                return
+            }
+            resumeAttempted = true
+            resuming = true
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.openSocket()
             }
         }
     }
@@ -151,22 +185,35 @@ final class StreamCall: @unchecked Sendable {
         switch op {
         case 8: // Hello
             startHeartbeat(milliseconds: Double(Self.int(d["heartbeat_interval"]) ?? 41_250))
-            var identify: [String: Any] = [
-                "server_id": request.rtcServerID,
-                "user_id": request.userID,
-                "session_id": request.sessionID,
-                "token": request.token,
-                "video": true,
-                "max_dave_protocol_version": Int(Dave.maxProtocolVersion),
-            ]
-            if request.isHosting {
-                identify["streams"] = [[
-                    "type": "screen",
-                    "rid": "100",
-                    "quality": 100,
-                ] as [String: Any]]
+            if resuming {
+                sendJSON(op: 7, [
+                    "server_id": request.rtcServerID,
+                    "session_id": request.sessionID,
+                    "token": request.token,
+                    "seq_ack": lastSequence,
+                ])
+            } else {
+                var identify: [String: Any] = [
+                    "server_id": request.rtcServerID,
+                    "user_id": request.userID,
+                    "session_id": request.sessionID,
+                    "token": request.token,
+                    "video": true,
+                    "max_dave_protocol_version": Int(Dave.maxProtocolVersion),
+                ]
+                if request.isHosting {
+                    identify["streams"] = [[
+                        "type": "screen",
+                        "rid": "100",
+                        "quality": 100,
+                    ] as [String: Any]]
+                }
+                sendJSON(op: 0, identify)
             }
-            sendJSON(op: 0, identify)
+
+        case 9: // Resumed
+            resuming = false
+            resumeAttempted = false
 
         case 2: // Ready
             ready(d)
@@ -179,15 +226,23 @@ final class StreamCall: @unchecked Sendable {
 
         case 12: // Video SSRC announcement from another streamer
             if let uid = d["user_id"] as? String {
+                var wants: [String: Any] = ["any": 100]
                 if let vssrc = Self.int(d["video_ssrc"]), vssrc != 0 {
-                    videoUsersBySSRC[UInt32(truncatingIfNeeded: vssrc)] = uid
+                    let s = UInt32(truncatingIfNeeded: vssrc)
+                    videoUsersBySSRC[s] = uid
+                    wants[String(s)] = 100
                 }
                 if let streams = d["streams"] as? [[String: Any]] {
                     for s in streams {
                         if let ssrc = Self.int(s["ssrc"]), ssrc != 0 {
-                            videoUsersBySSRC[UInt32(truncatingIfNeeded: ssrc)] = uid
+                            let u = UInt32(truncatingIfNeeded: ssrc)
+                            videoUsersBySSRC[u] = uid
+                            wants[String(u)] = 100
                         }
                     }
+                }
+                if !request.isHosting {
+                    sendJSON(op: 15, wants)
                 }
             }
 
@@ -261,7 +316,11 @@ final class StreamCall: @unchecked Sendable {
             return
         }
         self.cipher = cipher
-        if let codec = d["video_codec"] as? String, codec.uppercased() == "H264" {
+        if let codec = d["video_codec"] as? String, !codec.isEmpty {
+            guard codec.uppercased() == "H264" else {
+                stop(reason: "This stream uses \(codec), which isn't supported yet (only H.264 is supported).")
+                return
+            }
             videoPayloadType = RTP.h264PayloadType
         }
         dave?.protocolSelected(version: Self.uint16(d["dave_protocol_version"]) ?? 0)
@@ -285,6 +344,9 @@ final class StreamCall: @unchecked Sendable {
                     "max_resolution": ["type": "fixed", "width": request.width, "height": request.height] as [String: Any],
                 ] as [String: Any]],
             ])
+        } else {
+            // Request full-quality video forwarding from Discord's SFU (Op 15 MEDIA_SINK_WANTS).
+            sendJSON(op: 15, ["any": 100])
         }
         reportConnected()
     }
@@ -322,7 +384,15 @@ final class StreamCall: @unchecked Sendable {
         conn.receiveMessage { [weak self, weak conn] data, _, _, error in
             guard let self, let conn, conn === self.udp, !self.stopped else { return }
             if let data { self.udpPacket([UInt8](data)) }
-            if error == nil { self.receiveUDP(on: conn) }
+            if error == nil {
+                self.receiveUDP(on: conn)
+            } else {
+                // Keep receiving across transient UDP ICMP errors while connection remains open.
+                switch conn.state {
+                case .cancelled, .failed: break
+                default: self.receiveUDP(on: conn)
+                }
+            }
         }
     }
 
@@ -331,9 +401,11 @@ final class StreamCall: @unchecked Sendable {
             guard !protocolSelected, let mode, let discovered = IPDiscovery.parse(bytes) else { return }
             protocolSelected = true
             let codecs: [[String: Any]] = [
-                ["name": "opus", "type": "audio", "priority": 1000, "payload_type": 120],
+                ["name": "opus", "type": "audio", "priority": 1000, "payload_type": 120,
+                 "encode": false, "decode": false],
                 ["name": "H264", "type": "video", "priority": 1000,
-                 "payload_type": Int(RTP.h264PayloadType), "rtx_payload_type": Int(RTP.h264PayloadType + 1)],
+                 "payload_type": Int(RTP.h264PayloadType), "rtx_payload_type": Int(RTP.h264PayloadType + 1),
+                 "encode": request.isHosting, "decode": true],
             ]
             sendJSON(op: 1, [
                 "protocol": "udp",
@@ -352,16 +424,12 @@ final class StreamCall: @unchecked Sendable {
             depacketizers[packet.ssrc] = d
             return d
         }()
-        guard let assembled = depack.push(payload: packet.payload, timestamp: packet.timestamp, marker: packet.marker) else { return }
+        guard let assembled = depack.push(payload: packet.payload, timestamp: packet.timestamp,
+                                          marker: packet.marker, sequence: packet.sequence) else { return }
         guard let senderID = videoUsersBySSRC[packet.ssrc] ?? primaryStreamerID else { return }
         // DAVE video decryption (fail-closed)
         guard let clearAnnexB = dave?.decryptVideo(assembled.annexB, from: senderID) else { return }
-        onEvent?(.streamVideoFrame(
-            streamKey: request.streamKey,
-            annexB: Data(clearAnnexB),
-            timestamp: assembled.timestamp,
-            isKeyframe: assembled.isKeyframe
-        ))
+        onVideoFrame?(request.streamKey, Data(clearAnnexB), assembled.timestamp, assembled.isKeyframe)
     }
 
     private func startHeartbeat(milliseconds: Double) {
@@ -393,7 +461,7 @@ final class StreamCall: @unchecked Sendable {
         }
     }
 
-    private func schedule(after delay: Double, repeating interval: Double?, _ action: @escaping () -> Void) {
+    private func schedule(after delay: Double, repeating interval: Double?, _ action: @escaping @Sendable () -> Void) {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         if let interval {
             timer.schedule(deadline: .now() + delay, repeating: interval)
@@ -418,7 +486,7 @@ final class StreamCall: @unchecked Sendable {
     private func reportConnected() {
         guard connected, !stopped, reportedEncryption != encrypted else { return }
         reportedEncryption = encrypted
-        onEvent?(.streamConnected(streamKey: request.streamKey, endToEndEncrypted: encrypted))
+        onEvent?(.streamConnected(streamKey: request.streamKey, isHosting: request.isHosting, endToEndEncrypted: encrypted))
     }
 
     private static func int(_ value: Any?) -> Int? { (value as? NSNumber)?.intValue }

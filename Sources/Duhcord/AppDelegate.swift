@@ -1,11 +1,11 @@
 import AppKit
 import DuhcordCore
-@preconcurrency import UserNotifications
+import UserNotifications
 
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate, NSMenuItemValidation,
-                         @preconcurrency UNUserNotificationCenterDelegate, NSMenuDelegate {
+                         UNUserNotificationCenterDelegate, NSMenuDelegate {
     private static var shared: AppDelegate?
 
     static func main() {
@@ -218,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
     private func refreshSettings() {
         guard let settingsWindow, settingsWindow.window?.isVisible == true else { return }
         settingsWindow.show(accounts: AccountStore.accounts, currentID: sessionAccountID, privateChat: mainWindow?.privateChat,
+                            voice: mainWindow?.voice,
                             premiumType: session.map { session -> Int? in session.store.premiumType })
     }
 
@@ -236,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
         controller.onLimitData = { [weak self] in self?.limitDataCollectionIfNeeded(force: true) }
         settingsWindow = controller
         controller.show(accounts: AccountStore.accounts, currentID: sessionAccountID, privateChat: mainWindow?.privateChat,
+                        voice: mainWindow?.voice,
                         premiumType: session.map { session -> Int? in session.store.premiumType })
     }
 
@@ -285,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
                 // The token was already dead on Discord's side; nothing left to revoke.
             } catch {
                 lock(title: "Couldn't log out", detail: "Duhcord can't reach Discord, so your session is still active. "
-                     + "Duhcord stays locked until it can finish logging you out.") { [weak self] in self?.logOut(nil) }
+                     + "Duhcord stays locked until it can finish logging you out.") { [weak app = self] in app?.logOut(nil) }
                 return
             }
             guard self.session === session else { return }
@@ -473,8 +475,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DiscordSessionDelegate
     }
 
     /// Clicking a notification opens its conversation, as in the official client.
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
-                                withCompletionHandler completionHandler: @escaping () -> Void) {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
         let channelID = response.notification.request.content.userInfo["channelID"] as? String
         let done = Handoff(value: completionHandler)
         let owner = WeakReference(self)

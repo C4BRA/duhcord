@@ -153,6 +153,7 @@ public enum MediaRequest {
         items.append(URLQueryItem(name: "width", value: String(pixelWidth)))
         items.append(URLQueryItem(name: "height", value: String(pixelHeight)))
         components.queryItems = items
-        return components.url
+        guard let url = components.url, isAllowedImageURL(url) else { return nil }
+        return url
     }
 }

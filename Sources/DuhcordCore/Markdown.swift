@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Parses the subset of Discord markdown we render into flat styled spans.
 /// The UI turns spans into an attributed string; keeping parsing here lets us test it without AppKit.
@@ -86,17 +87,23 @@ public enum Markdown {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// One shared formatter: creating a DateFormatter per timestamp is expensive.
-    static let timestampFormatter: DateFormatter = {
+    private struct LockedFormatters: @unchecked Sendable {
+        let timestamp: DateFormatter
+    }
+
+    private static let formatterLock = OSAllocatedUnfairLock(initialState: ())
+    private static let lockedFormatters = LockedFormatters(timestamp: {
         let f = DateFormatter()
         f.dateStyle = .medium
         f.timeStyle = .short
         return f
-    }()
+    }())
 
     static func formatTimestamp(_ seconds: TimeInterval, style: Character?) -> String {
         let date = Date(timeIntervalSince1970: seconds)
-        guard let style else { return timestampFormatter.string(from: date) }
+        guard let style else {
+            return formatterLock.withLock { lockedFormatters.timestamp.string(from: date) }
+        }
         switch style {
         case "t":
             return DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
@@ -113,7 +120,7 @@ public enum Markdown {
             rel.unitsStyle = .full
             return rel.localizedString(for: date, relativeTo: Date())
         default:
-            return timestampFormatter.string(from: date)
+            return formatterLock.withLock { lockedFormatters.timestamp.string(from: date) }
         }
     }
 

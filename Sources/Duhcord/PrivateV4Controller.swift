@@ -41,6 +41,8 @@ final class PrivateV4Controller {
     private var composerPrivateToggle: Set<Snowflake> = []
     /// Tracked pin IDs per channel so Admin checkpoint updates replace the single checkpoint pin cleanly.
     private var checkpointPinMessageIDs: [Snowflake: Snowflake] = [:]
+    /// Carrier message IDs already ingested in this session so repeated scans don't duplicate XPC work.
+    private var ingestedMessageIDs: Set<Snowflake> = []
 
     init(session: DiscordSession) {
         self.session = session
@@ -119,6 +121,7 @@ final class PrivateV4Controller {
         adminAudits = [:]
         channelAlerts = [:]
         composerPrivateToggle = []
+        ingestedMessageIDs = []
         Task { [crypto] in
             await crypto.lockVault()
         }
@@ -194,10 +197,11 @@ final class PrivateV4Controller {
             "is_role_restricted": restricted,
         ]
         if let gid = ch.guildId.flatMap(UInt64.init) { req["guild_id"] = gid }
+        guard let reqData = try? JSONSerialization.data(withJSONObject: req) else { return }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if let summary = try? await self.crypto.callEngine(req, as: CryptoGroupSummary.self) {
+            if let summary = try? await self.crypto.callEngineData(reqData, as: CryptoGroupSummary.self) {
                 self.summaries[channelID] = summary
                 if summary.active {
                     await self.loadCachedHistory(groupChannelID: groupCh, threadID: threadID == 0 ? nil : threadID)
@@ -447,6 +451,7 @@ final class PrivateV4Controller {
 
     func ingest(_ message: Message) {
         guard !vaultLocked, identity != nil, Self.isV4Carrier(message.content) else { return }
+        guard ingestedMessageIDs.insert(message.id).inserted else { return }
         Task { @MainActor [weak self] in
             await self?.ingestAsync(message, expectedFounderOverride: nil)
         }
@@ -463,6 +468,7 @@ final class PrivateV4Controller {
     func handleDeleted(channelID: Snowflake, ids: [Snowflake]) {
         let (groupCh, _) = effectiveGroupChannelID(for: channelID)
         for id in ids {
+            ingestedMessageIDs.remove(id)
             decryptedMessages[groupCh]?[id] = nil
             decryptedMessages[channelID]?[id] = nil
             decodedReels[id] = nil
@@ -470,12 +476,14 @@ final class PrivateV4Controller {
         guard !vaultLocked, identity != nil, let chNum = UInt64(groupCh) else { return }
         let nums = ids.compactMap(UInt64.init)
         guard !nums.isEmpty else { return }
+        let payload: [String: Any] = [
+            "op": "delete_cached_messages",
+            "channel_id": chNum,
+            "message_ids": nums,
+        ]
+        guard let reqData = try? JSONSerialization.data(withJSONObject: payload) else { return }
         Task { [crypto] in
-            _ = try? await crypto.callEngineRaw([
-                "op": "delete_cached_messages",
-                "channel_id": chNum,
-                "message_ids": nums,
-            ])
+            _ = try? await crypto.callEngineRawData(reqData)
         }
     }
 

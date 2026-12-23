@@ -8,8 +8,7 @@ import Network
 /// Everything runs on `queue`.
 // Call state is confined to the serial queue passed at initialization.
 final class VoiceCall: @unchecked Sendable {
-    /// Louder than this (RMS, after voice processing) counts as talking; 300 ms of quiet ends it.
-    private static let talkThreshold: Float = 0.01
+    /// 300 ms of quiet ends speaking after VAD drops below threshold.
     private static let hangoverFrames = 15
     /// Someone shows as speaking for this long after their last non-silent frame.
     private static let speakingHold: UInt64 = 400_000_000
@@ -425,7 +424,14 @@ final class VoiceCall: @unchecked Sendable {
         connection.receiveMessage { [weak self, weak connection] data, _, _, error in
             guard let self, let connection, connection === self.udp, !self.stopped else { return }
             if let data { self.udpPacket([UInt8](data)) }
-            if error == nil { self.receiveUDP(on: connection) }
+            if error == nil {
+                self.receiveUDP(on: connection)
+            } else {
+                switch connection.state {
+                case .cancelled, .failed: break
+                default: self.receiveUDP(on: connection)
+                }
+            }
         }
     }
 
@@ -439,6 +445,8 @@ final class VoiceCall: @unchecked Sendable {
             return
         }
         guard !deafened else { return }
+        // Ignore multiplexed RTCP packets (RFC 5761 payload types 72...76) before stats accounting.
+        if bytes.count >= 2, (72...76).contains(bytes[1] & 0x7F) { return }
         stats.received += 1
         guard let packet = RTP.open(bytes, cipher: cipher) else {
             stats.unreadable += 1
@@ -498,7 +506,7 @@ final class VoiceCall: @unchecked Sendable {
         }
     }
 
-    private func schedule(after delay: Double, repeating interval: Double?, _ action: @escaping () -> Void) {
+    private func schedule(after delay: Double, repeating interval: Double?, _ action: @escaping @Sendable () -> Void) {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         if let interval {
             timer.schedule(deadline: .now() + delay, repeating: interval)
@@ -602,8 +610,11 @@ final class VoiceCall: @unchecked Sendable {
 
     private func stopTalking() {
         talking = false
-        // Five silence frames stop other clients from smoothing over the gap with made-up audio.
-        for _ in 0..<5 { sendAudio(Opus.silence) }
+        // Five silence frames with advancing timestamps stop other clients from smoothing over the gap with made-up audio.
+        for _ in 0..<5 {
+            sendAudio(Opus.silence)
+            sendTimestamp &+= UInt32(Opus.frameSize)
+        }
         sendJSON(op: 5, ["speaking": 0, "delay": 0, "ssrc": Int(ssrc)])
     }
 

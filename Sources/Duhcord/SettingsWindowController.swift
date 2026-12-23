@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import DuhcordCore
 import DuhcordVoiceKit
 
@@ -17,6 +16,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// This Mac, then the account's other Macs that private messages may go to.
     private let deviceList = NSStackView()
     private weak var privateChat: PrivateChatController?
+    private weak var voice: VoiceController?
 
     // General
     private let notifications = NSPopUpButton()
@@ -48,7 +48,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let micMeter = MicLevelMeterView()
     private let testMicButton = NSButton(title: "Test Microphone", target: nil, action: nil)
     private let voiceProcessingCheck = NSButton(checkboxWithTitle: "Echo cancellation & noise suppression", target: nil, action: nil)
-    private var testAudioEngine: AVAudioEngine?
     private var testingMic = false
     private var suppressAudioSync = false
 
@@ -91,8 +90,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// `premiumType`: the logged-in account's Nitro tier, for the upload limit videos are compressed to (nil when
     /// not logged in).
     func show(accounts: [AccountStore.Account], currentID: Snowflake?, privateChat: PrivateChatController?,
-              premiumType: Int?? = nil) {
+              voice: VoiceController? = nil, premiumType: Int?? = nil) {
         self.privateChat = privateChat
+        self.voice = voice
         if let premiumType {
             let limit = min(UploadLimit.discordLimit(premiumType: premiumType), UploadLimit.duhcordCap)
             compressVideos.title = "Compress to fit my upload limit ("
@@ -121,12 +121,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    /// The window fits the selected pane, which grows with the number of accounts and Macs.
+    /// The window fits the selected pane, keeping a minimum width so toolbar tabs never overflow.
     private func fitWindow() {
         guard let window, let item = tabs.tabView.selectedTabViewItem, let content = item.viewController?.view else { return }
         window.title = item.label
         content.layoutSubtreeIfNeeded()
-        window.setContentSize(content.fittingSize)
+        let fit = content.fittingSize
+        window.setContentSize(NSSize(width: max(540, fit.width), height: max(220, fit.height)))
     }
 
     @objc private func devicesChanged() {
@@ -419,10 +420,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         voiceAudio.row(at: 4).topPadding = Theme.Spacing.group
 
         let accessButtons = stack([
-            button("Grant Global Access…") { [weak self] in
-                GlobalKeybindManager.shared.promptAccessibilityPermission()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self?.refreshAccessibilityStatus() }
-            },
             button("Reload Hotkeys") { [weak self] in
                 GlobalKeybindManager.shared.start()
                 self?.refreshAccessibilityStatus()
@@ -562,21 +559,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func populateDevicePopup(_ popup: NSPopUpButton, input: Bool, selectedUID: String?) {
         popup.removeAllItems()
-        popup.addItem(withTitle: "System Default")
-        popup.lastItem?.representedObject = ""
+        let defaultItem = NSMenuItem(title: "System Default", action: nil, keyEquivalent: "")
+        defaultItem.representedObject = ""
+        popup.menu?.addItem(defaultItem)
         var matched = selectedUID == nil
         for dev in AudioDevices.devices(input: input) {
-            popup.addItem(withTitle: dev.name)
-            popup.lastItem?.representedObject = dev.uid
+            let item = NSMenuItem(title: dev.name, action: nil, keyEquivalent: "")
+            item.representedObject = dev.uid
+            popup.menu?.addItem(item)
             if dev.uid == selectedUID {
-                popup.select(popup.lastItem)
+                popup.select(item)
                 matched = true
             }
         }
         if !matched, let selectedUID {
-            popup.addItem(withTitle: "Unavailable Device")
-            popup.lastItem?.representedObject = selectedUID
-            popup.select(popup.lastItem)
+            let unavail = NSMenuItem(title: "Unavailable Device", action: nil, keyEquivalent: "")
+            unavail.representedObject = selectedUID
+            popup.menu?.addItem(unavail)
+            popup.select(unavail)
         } else if selectedUID == nil {
             popup.selectItem(at: 0)
         }
@@ -607,53 +607,36 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func startMicTest() {
         stopMicTest()
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else { return }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let ch = buffer.floatChannelData?[0] else { return }
-            let count = Int(buffer.frameLength)
-            guard count > 0 else { return }
-            var sum: Float = 0
-            for i in 0..<count { sum += ch[i] * ch[i] }
-            let rms = sqrt(sum / Float(count))
-            let normalized = min(1.0, CGFloat(rms) / 0.12)
-            DispatchQueue.main.async { [weak self] in
-                self?.micMeter.level = normalized
-            }
-        }
-        do {
-            try engine.start()
-            testAudioEngine = engine
-            testingMic = true
-            testMicButton.title = "Stop Mic Test"
-        } catch {
-            input.removeTap(onBus: 0)
-            testMicButton.title = "Test Available in Call (Sandboxed)"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+        guard let voice else {
+            testMicButton.title = "Sign In to Test Mic"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 if self?.testingMic == false { self?.testMicButton.title = "Test Microphone" }
             }
+            return
+        }
+        testingMic = true
+        testMicButton.title = "Stop Mic Test"
+        voice.startMicTest(inputDeviceUID: Settings.inputDeviceUID) { [weak self] level in
+            guard let self, self.testingMic else { return }
+            self.micMeter.level = CGFloat(level)
         }
     }
 
     private func stopMicTest() {
-        if let engine = testAudioEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+        if testingMic {
+            voice?.stopMicTest()
         }
-        testAudioEngine = nil
         testingMic = false
         testMicButton.title = "Test Microphone"
         micMeter.level = 0
     }
 
     private func refreshAccessibilityStatus() {
-        if GlobalKeybindManager.shared.hasAccessibilityPermission {
-            accessibilityLabel.stringValue = "Accessibility granted ✓ Global shortcuts work in the background."
+        if GlobalKeybindManager.shared.hasGlobalHotkeysReady {
+            accessibilityLabel.stringValue = "Native global hotkeys active ✓ Modifier & function-key shortcuts work in the background (no Accessibility permission required)."
             accessibilityLabel.textColor = .systemGreen
         } else {
-            accessibilityLabel.stringValue = "Shortcuts work while Duhcord is focused. Grant Accessibility access for global background hotkeys."
+            accessibilityLabel.stringValue = "Shortcuts with modifiers or function keys work globally once signed in."
             accessibilityLabel.textColor = .secondaryLabelColor
         }
     }
@@ -799,6 +782,7 @@ private final class KeybindRecorderControl: NSStackView {
             return
         }
         recording = true
+        GlobalKeybindManager.shared.isRecordingSuspended = true
         refreshTitle()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
@@ -817,6 +801,9 @@ private final class KeybindRecorderControl: NSStackView {
     private func stopRecording() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        if recording {
+            GlobalKeybindManager.shared.isRecordingSuspended = false
+        }
         recording = false
         refreshTitle()
     }

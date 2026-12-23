@@ -129,7 +129,7 @@ public struct Channel: Decodable, Hashable, Sendable {
     public let parentId: Snowflake?
     public var lastMessageId: Snowflake?
     public var recipients: [User]?
-    public let permissionOverwrites: [PermissionOverwrite]?
+    public var permissionOverwrites: [PermissionOverwrite]?
     public let topic: String?
     /// Owner of a Group DM (`type == 3`) or creator of a thread.
     public let ownerId: Snowflake?
@@ -600,7 +600,7 @@ public struct Embed: Decodable, Hashable, Sendable {
     /// A video Duhcord can stream itself: one Discord proxies (Tenor/Giphy GIFs, direct video links).
     /// YouTube and similar players have no such stream and open in the browser instead.
     public var playableVideoURL: String? {
-        guard let proxy = video?.proxyUrl, let host = URL(string: proxy)?.host, MediaRequest.isAllowedHost(host) else { return nil }
+        guard let proxy = video?.proxyUrl, let url = URL(string: proxy), MediaRequest.isAllowedVideoURL(url) else { return nil }
         return proxy
     }
 
@@ -773,6 +773,7 @@ public struct Message: Decodable, Equatable, Sendable {
     public let messageReference: MessageReference?
     public var referencedMessage: ReferencedMessage?
     public let member: Member?
+    public let hit: Bool?
     /// Bumped by the store whenever an edit, reaction, poll vote or late link preview changes the message.
     public internal(set) var revision = 0
 
@@ -790,7 +791,7 @@ public struct Message: Decodable, Equatable, Sendable {
                 messageSnapshots: [MessageSnapshot]? = nil, thread: Channel? = nil, call: MessageCall? = nil,
                 mentions: [User]? = nil, mentionRoles: [Snowflake]? = nil, mentionEveryone: Bool? = nil,
                 messageReference: MessageReference? = nil, referencedMessage: ReferencedMessage? = nil,
-                member: Member? = nil) {
+                member: Member? = nil, hit: Bool? = nil) {
         self.id = id
         self.channelId = channelId
         self.type = type
@@ -813,12 +814,13 @@ public struct Message: Decodable, Equatable, Sendable {
         self.messageReference = messageReference
         self.referencedMessage = referencedMessage
         self.member = member
+        self.hit = hit
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, channelId, type, flags, author, content, timestamp, editedTimestamp, pinned, attachments, embeds,
              reactions, poll, messageSnapshots, thread, call, mentions, mentionRoles, mentionEveryone,
-             messageReference, referencedMessage, member
+             messageReference, referencedMessage, member, hit
     }
 
     public init(from decoder: Decoder) throws {
@@ -845,6 +847,7 @@ public struct Message: Decodable, Equatable, Sendable {
         messageReference = try? c.decodeIfPresent(MessageReference.self, forKey: .messageReference)
         referencedMessage = try? c.decodeIfPresent(ReferencedMessage.self, forKey: .referencedMessage)
         member = try? c.decodeIfPresent(Member.self, forKey: .member)
+        hit = try? c.decodeIfPresent(Bool.self, forKey: .hit)
     }
 }
 
@@ -858,6 +861,7 @@ public struct MessageUpdate: Decodable, Sendable {
     public let attachments: [Attachment]?
     /// Discord fetches link previews after the message is sent and delivers them as an update.
     public let embeds: [Embed]?
+    public let poll: Poll?
 }
 
 /// Someone started typing. Discord repeats it every ~8–10 seconds while they keep going.
@@ -885,6 +889,7 @@ public struct MessageDeleteBulk: Decodable, Sendable {
 public struct MessageAck: Decodable, Sendable {
     public let channelId: Snowflake
     public let messageId: Snowflake
+    public let mentionCount: Int?
 }
 
 /// Members we asked for by ID (gateway op 8).
@@ -1151,9 +1156,11 @@ public struct MessageSearchResult: Decodable, Sendable {
         messages = raw.map(\.elements)
     }
 
-    /// The primary hit message from each context group.
+    /// The primary hit message from each context group (preferring Discord's `hit: true` marker).
     public var hits: [Message] {
-        messages.compactMap(\.first)
+        messages.compactMap { group in
+            group.first(where: { $0.hit == true }) ?? group.first
+        }
     }
 }
 
@@ -1170,6 +1177,11 @@ public struct GuildMemberUpdateEvent: Decodable, Sendable {
     public let avatar: String?
     public let premiumSince: String?
     public let communicationDisabledUntil: String?
+}
+
+public struct GuildMemberRemoveEvent: Decodable, Sendable {
+    public let guildId: Snowflake
+    public let user: User
 }
 
 public struct ReactionEvent: Decodable, Sendable {
@@ -1265,7 +1277,17 @@ public struct ChannelPinsUpdateEvent: Decodable, Sendable {
 
 public struct ThreadListSyncEvent: Decodable, Sendable {
     public let guildId: Snowflake
+    public let channelIds: [Snowflake]?
     public let threads: [Channel]
+
+    private enum CodingKeys: String, CodingKey { case guildId, channelIds, threads }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guildId = try c.decode(Snowflake.self, forKey: .guildId)
+        channelIds = try? c.decodeIfPresent([Snowflake].self, forKey: .channelIds)
+        threads = (try? c.decodeIfPresent(LossyArray<Channel>.self, forKey: .threads))?.elements ?? []
+    }
 }
 
 public struct ThreadDeleteEvent: Decodable, Sendable {
@@ -1308,7 +1330,7 @@ public struct RelationshipRemoveEvent: Decodable, Sendable {
 
 public struct UserNoteUpdateEvent: Decodable, Sendable {
     public let id: Snowflake
-    public let note: String
+    public let note: String?
 }
 
 public struct GuildBan: Decodable, Equatable, Sendable {
@@ -1426,10 +1448,30 @@ public struct AuditLogChange: Decodable, Equatable, Sendable {
 /// Active DM or Group DM voice call state (`V-02`).
 public struct DMCallEvent: Decodable, Equatable, Sendable {
     public let channelId: Snowflake
-    public let messageId: Snowflake?
-    public let region: String?
-    public let ringing: [Snowflake]?
-    public let voiceStates: [VoiceState]?
+    public var messageId: Snowflake?
+    public var region: String?
+    public var ringing: [Snowflake]?
+    public var voiceStates: [VoiceState]?
+
+    private enum CodingKeys: String, CodingKey { case channelId, messageId, region, ringing, voiceStates }
+
+    public init(channelId: Snowflake, messageId: Snowflake? = nil, region: String? = nil,
+                ringing: [Snowflake]? = nil, voiceStates: [VoiceState]? = nil) {
+        self.channelId = channelId
+        self.messageId = messageId
+        self.region = region
+        self.ringing = ringing
+        self.voiceStates = voiceStates
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        channelId = try c.decode(Snowflake.self, forKey: .channelId)
+        messageId = try? c.decodeIfPresent(Snowflake.self, forKey: .messageId)
+        region = try? c.decodeIfPresent(String.self, forKey: .region)
+        ringing = try? c.decodeIfPresent([Snowflake].self, forKey: .ringing)
+        voiceStates = (try? c.decodeIfPresent(LossyArray<VoiceState>.self, forKey: .voiceStates))?.elements
+    }
 }
 
 public struct DMCallDeleteEvent: Decodable, Sendable {
@@ -1555,7 +1597,8 @@ public enum PreloadedUserSettingsDecoder {
             guard let tag = readVarint(bytes, &i) else { break }
             let field = tag >> 3
             let wire = tag & 0x7
-            if field == 14 && wire == 2, let slice = readLengthDelimited(bytes, &i) {
+            if field == 14 && wire == 2 {
+                guard let slice = readLengthDelimited(bytes, &i) else { break }
                 folders.append(contentsOf: decodeGuildFoldersMessage(slice))
             } else if !skipField(wire: wire, bytes: bytes, index: &i) {
                 break
@@ -1571,7 +1614,8 @@ public enum PreloadedUserSettingsDecoder {
             guard let tag = readVarint(bytes, &i) else { break }
             let field = tag >> 3
             let wire = tag & 0x7
-            if field == 1 && wire == 2, let slice = readLengthDelimited(bytes, &i) {
+            if field == 1 && wire == 2 {
+                guard let slice = readLengthDelimited(bytes, &i) else { break }
                 if let folder = decodeOneFolder(slice) { out.append(folder) }
             } else if !skipField(wire: wire, bytes: bytes, index: &i) {
                 break
@@ -1587,30 +1631,30 @@ public enum PreloadedUserSettingsDecoder {
         var color: Int?
         var i = 0
         while i < bytes.count {
-            guard let tag = readVarint(bytes, &i) else { break }
+            guard let tag = readVarint(bytes, &i) else { return nil }
             let field = tag >> 3
             let wire = tag & 0x7
             switch (field, wire) {
             case (1, 1): // fixed64 single guild_id
-                if let v = readFixed64(bytes, &i) { guildIDs.append(String(v)) }
+                guard let v = readFixed64(bytes, &i) else { return nil }
+                guildIDs.append(String(v))
             case (1, 2): // packed repeated fixed64 guild_ids
-                if let packed = readLengthDelimited(bytes, &i) {
-                    var p = 0
-                    while p + 8 <= packed.count {
-                        if let v = readFixed64(packed, &p) { guildIDs.append(String(v)) }
-                    }
+                guard let packed = readLengthDelimited(bytes, &i) else { return nil }
+                var p = 0
+                while p + 8 <= packed.count {
+                    guard let v = readFixed64(packed, &p) else { return nil }
+                    guildIDs.append(String(v))
                 }
             case (2, 2): // Int64Value id
-                if let wrap = readLengthDelimited(bytes, &i) {
-                    id = readWrapperInt64(wrap)
-                }
+                guard let wrap = readLengthDelimited(bytes, &i) else { return nil }
+                id = readWrapperInt64(wrap)
             case (3, 2): // StringValue name
-                if let wrap = readLengthDelimited(bytes, &i) {
-                    name = readWrapperString(wrap)
-                }
+                guard let wrap = readLengthDelimited(bytes, &i) else { return nil }
+                name = readWrapperString(wrap)
             case (4, 2): // UInt64Value color
-                if let wrap = readLengthDelimited(bytes, &i), let v = readWrapperUInt64(wrap) {
-                    color = Int(v)
+                guard let wrap = readLengthDelimited(bytes, &i) else { return nil }
+                if let v = readWrapperUInt64(wrap) {
+                    color = Int(exactly: v)
                 }
             default:
                 if !skipField(wire: wire, bytes: bytes, index: &i) { return nil }
@@ -1621,35 +1665,49 @@ public enum PreloadedUserSettingsDecoder {
     }
 
     private static func readWrapperInt64(_ bytes: [UInt8]) -> Int64? {
+        var value: Int64 = 0
         var i = 0
         while i < bytes.count {
-            guard let tag = readVarint(bytes, &i) else { break }
-            if (tag >> 3) == 1 && (tag & 0x7) == 0, let v = readVarint(bytes, &i) { return Int64(bitPattern: v) }
-            if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) { break }
+            guard let tag = readVarint(bytes, &i) else { return nil }
+            if (tag >> 3) == 1 && (tag & 0x7) == 0 {
+                guard let v = readVarint(bytes, &i) else { return nil }
+                value = Int64(bitPattern: v)
+            } else if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) {
+                return nil
+            }
         }
-        return nil
+        return value
     }
 
     private static func readWrapperUInt64(_ bytes: [UInt8]) -> UInt64? {
+        var value: UInt64 = 0
         var i = 0
         while i < bytes.count {
-            guard let tag = readVarint(bytes, &i) else { break }
-            if (tag >> 3) == 1 && (tag & 0x7) == 0, let v = readVarint(bytes, &i) { return v }
-            if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) { break }
+            guard let tag = readVarint(bytes, &i) else { return nil }
+            if (tag >> 3) == 1 && (tag & 0x7) == 0 {
+                guard let v = readVarint(bytes, &i) else { return nil }
+                value = v
+            } else if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) {
+                return nil
+            }
         }
-        return nil
+        return value
     }
 
     private static func readWrapperString(_ bytes: [UInt8]) -> String? {
+        var value = ""
         var i = 0
         while i < bytes.count {
-            guard let tag = readVarint(bytes, &i) else { break }
-            if (tag >> 3) == 1 && (tag & 0x7) == 2, let s = readLengthDelimited(bytes, &i) {
-                return String(bytes: s, encoding: .utf8)
+            guard let tag = readVarint(bytes, &i) else { return nil }
+            if (tag >> 3) == 1 && (tag & 0x7) == 2 {
+                guard let s = readLengthDelimited(bytes, &i),
+                      let decoded = String(bytes: s, encoding: .utf8) else { return nil }
+                value = decoded
+            } else if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) {
+                return nil
             }
-            if !skipField(wire: tag & 0x7, bytes: bytes, index: &i) { break }
         }
-        return nil
+        return value
     }
 
     private static func readVarint(_ bytes: [UInt8], _ i: inout Int) -> UInt64? {

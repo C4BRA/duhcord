@@ -12,6 +12,7 @@ public enum Permissions {
     public static let manageGuild: UInt64 = 1 << 5
     public static let addReactions: UInt64 = 1 << 6
     public static let viewAuditLog: UInt64 = 1 << 7
+    public static let stream: UInt64 = 1 << 9
     public static let viewChannel: UInt64 = 1 << 10
     public static let sendMessages: UInt64 = 1 << 11
     public static let manageMessages: UInt64 = 1 << 13
@@ -40,14 +41,19 @@ public enum Permissions {
     public static let useExternalStickers: UInt64 = 1 << 37
     public static let sendMessagesInThreads: UInt64 = 1 << 38
     public static let moderateMembers: UInt64 = 1 << 40
+    public static let pinMessages: UInt64 = 1 << 51
 
     /// Computes effective permissions for `userID` in `channel` inside `guild`.
     /// When `channel` is a thread, pass its `parent` channel so overwrites are inherited accurately.
     public static func effective(channel: Channel, parent: Channel? = nil, guild: Guild, userID: Snowflake,
                                  memberRoles: [Snowflake]) -> UInt64 {
         let b = base(in: guild, userID: userID, memberRoles: memberRoles)
-        let target = (channel.isThread ? parent : nil) ?? channel
-        return effective(channel: target, guildID: guild.id, base: b, userID: userID, memberRoles: Set(memberRoles))
+        if b & administrator != 0 { return .max }
+        if channel.isThread {
+            guard let parent else { return 0 }
+            return effective(channel: parent, guildID: guild.id, base: b, userID: userID, memberRoles: Set(memberRoles))
+        }
+        return effective(channel: channel, guildID: guild.id, base: b, userID: userID, memberRoles: Set(memberRoles))
     }
 
     /// Computes effective permissions applying `channel`'s overwrites on top of guild-wide `base`.
@@ -65,7 +71,7 @@ public enum Permissions {
 
         var roleAllow: UInt64 = 0
         var roleDeny: UInt64 = 0
-        for ow in overwrites where ow.type == 0 && memberRoles.contains(ow.id) {
+        for ow in overwrites where ow.type == 0 && ow.id != guildID && memberRoles.contains(ow.id) {
             roleAllow |= UInt64(ow.allow) ?? 0
             roleDeny |= UInt64(ow.deny) ?? 0
         }
@@ -77,6 +83,7 @@ public enum Permissions {
             perms |= UInt64(member.allow) ?? 0
         }
 
+        if (perms & viewChannel) == 0 { return 0 }
         return perms
     }
 

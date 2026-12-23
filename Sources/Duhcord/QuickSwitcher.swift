@@ -111,7 +111,7 @@ final class QuickSwitcher: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                     kind: .text,
                     title: thread.displayName,
                     subtitle: "\(guild.name) · Thread",
-                    symbol: "bubble.left.and.text.bubble.right",
+                    symbol: Theme.threadsSymbol,
                     searchText: (thread.displayName + " " + guild.name + " thread").lowercased()
                 ))
             }

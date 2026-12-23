@@ -64,8 +64,11 @@ public final class Store {
     private var messageCache: [Snowflake: [Message]] = [:]
     /// Voice channel occupants: guild → user → state.
     private var voiceByGuild: [Snowflake: [Snowflake: VoiceState]] = [:]
+    /// DM / Group DM call occupants: channelID → user → state (`V-02`).
+    private var voiceByDMChannel: [Snowflake: [Snowflake: VoiceState]] = [:]
     /// Members we've learned about (from voice states, messages, member list and member requests): guild → user → member.
     private var knownMembers: [Snowflake: [Snowflake: Member]] = [:]
+    private static let maxKnownMembersPerGuild = 2_000
     /// Live virtualized member lists from Gateway Opcode 37 (`GUILD_MEMBER_LIST_UPDATE`).
     private var memberLists: [Snowflake: MemberListState] = [:]
     /// Per-server & per-channel mute / notification overrides (`@me` key for DM settings).
@@ -89,6 +92,8 @@ public final class Store {
     private static let maxRememberedUsers = 20_000
     private var cacheOrder: [Snowflake] = []
     private var fullyLoaded: Set<Snowflake> = []
+    /// Channels currently viewing historical jump-to-message windows (`setAroundHistory`) rather than the live tail.
+    private var detachedChannels: Set<Snowflake> = []
     /// Computed channel lists, since permission checks run on every unread refresh.
     private var channelListCache: [Snowflake: [ChannelListItem]] = [:]
     /// The sorted DM list, rebuilt only when a DM changes rather than on every sidebar refresh.
@@ -125,9 +130,13 @@ public final class Store {
     }
 
     public func isRoleRestrictedChannel(_ channelID: Snowflake) -> Bool {
-        guard let ch = channels[channelID], let gid = ch.guildId, let guild = guilds[gid] else { return false }
-        if ch.isThread, let parentID = ch.parentId, let parent = channels[parentID] {
-            return ch.kind == .privateThread || Permissions.isRoleRestricted(channel: parent, guild: guild)
+        guard let ch = channels[channelID] else { return true }
+        if ch.isPrivate { return false }
+        guard let gid = ch.guildId, let guild = guilds[gid] else { return true }
+        if ch.isThread {
+            if ch.kind == .privateThread { return true }
+            guard let parentID = ch.parentId, let parent = channels[parentID] else { return true }
+            return Permissions.isRoleRestricted(channel: parent, guild: guild)
         }
         return Permissions.isRoleRestricted(channel: ch, guild: guild)
     }
@@ -149,15 +158,26 @@ public final class Store {
     public func canPinMessages(in channelID: Snowflake) -> Bool {
         guard let ch = channels[channelID] else { return false }
         if ch.isPrivate { return true }
-        return (effectivePermissions(in: channelID) & Permissions.manageMessages) != 0
+        return (effectivePermissions(in: channelID) & (Permissions.manageMessages | Permissions.pinMessages)) != 0
     }
 
     public func canSendMessages(in channelID: Snowflake) -> Bool {
         guard let ch = channels[channelID] else { return false }
         if ch.isPrivate { return true }
         let eff = effectivePermissions(in: channelID)
-        let bit = ch.isThread ? Permissions.sendMessagesInThreads : Permissions.sendMessages
-        return (eff & bit) != 0
+        if ch.isThread {
+            if ch.threadMetadata?.locked == true {
+                return (eff & Permissions.manageThreads) != 0
+            }
+            return (eff & Permissions.sendMessagesInThreads) != 0
+        }
+        return (eff & Permissions.sendMessages) != 0
+    }
+
+    public func canStream(in channelID: Snowflake) -> Bool {
+        guard let ch = channels[channelID] else { return false }
+        if ch.isPrivate { return true }
+        return (effectivePermissions(in: channelID) & Permissions.stream) != 0
     }
 
     public func canManageMessages(in channelID: Snowflake) -> Bool {
@@ -210,6 +230,10 @@ public final class Store {
         (guildBasePermissions(in: guildID) & Permissions.moveMembers) != 0
     }
 
+    public func canManageNicknames(in guildID: Snowflake) -> Bool {
+        (guildBasePermissions(in: guildID) & Permissions.manageNicknames) != 0
+    }
+
     public func relationship(with userID: Snowflake) -> Relationship? {
         relationships[userID]
     }
@@ -239,6 +263,27 @@ public final class Store {
         guildOrder.remove(at: from)
         let clamped = max(0, min(index, guildOrder.count))
         guildOrder.insert(guildID, at: clamped)
+        if !guildFolders.isEmpty {
+            // Keep folder ordering aligned with manual sidebar reordering.
+            var updated: [GuildFolder] = []
+            for folder in guildFolders {
+                let remaining = folder.guildIDs.filter { $0 != guildID }
+                if !remaining.isEmpty {
+                    updated.append(GuildFolder(id: folder.id, guildIDs: remaining, name: folder.name, color: folder.color))
+                }
+            }
+            var targetFolderIndex = updated.count
+            var seenGuilds = 0
+            for (i, folder) in updated.enumerated() {
+                if seenGuilds >= clamped {
+                    targetFolderIndex = i
+                    break
+                }
+                seenGuilds += folder.guildIDs.filter { guilds[$0] != nil }.count
+            }
+            updated.insert(GuildFolder(id: nil, guildIDs: [guildID], name: nil, color: nil), at: targetFolderIndex)
+            guildFolders = updated
+        }
         onChange?(.guilds)
     }
 
@@ -320,25 +365,55 @@ public final class Store {
         readStates[channelID]?.lastMessageId
     }
 
+    /// True if `channelID` is currently displaying a jumped historical window instead of the live message tail.
+    public func isDetachedHistory(_ channelID: Snowflake) -> Bool {
+        detachedChannels.contains(channelID)
+    }
+
     /// Replaces the message cache for `channelID` centered around a jump target (`M-11`).
     public func setAroundHistory(_ messages: [Message], for channelID: Snowflake) {
         let sorted = messages.sorted { $0.id.snowflakeValue < $1.id.snowflakeValue }
         for message in sorted {
             remember(message.author)
             message.mentions?.forEach(remember)
+            rememberMessageMember(message, in: channelID)
         }
         messageCache[channelID] = sorted
         fullyLoaded.remove(channelID)
+        detachedChannels.insert(channelID)
         touch(channelID)
         onChange?(.messages(channelID: channelID))
     }
 
-    /// Locally marks a channel unread starting from `messageID`.
-    public func markUnreadLocally(_ channelID: Snowflake, before messageID: Snowflake) {
-        let prevID = String(max(0, messageID.snowflakeValue &- 1))
-        readStates[channelID] = ReadState(id: channelID, lastMessageId: prevID, mentionCount: 1)
+    /// Replaces the message cache for `channelID` with the latest live page (clearing detached jump state).
+    public func replaceHistory(_ newestFirst: [Message], for channelID: Snowflake, requestedLimit: Int) {
+        let page = Array(newestFirst.reversed()).sorted { $0.id.snowflakeValue < $1.id.snowflakeValue }
+        for message in page {
+            remember(message.author)
+            message.mentions?.forEach(remember)
+            rememberMessageMember(message, in: channelID)
+        }
+        messageCache[channelID] = page
+        detachedChannels.remove(channelID)
+        if newestFirst.count < requestedLimit {
+            fullyLoaded.insert(channelID)
+        } else {
+            fullyLoaded.remove(channelID)
+        }
+        touch(channelID)
+        onChange?(.messages(channelID: channelID))
+    }
+
+    /// Locally marks a channel unread starting from `messageID`. Returns the preceding cursor ID to ack to Discord.
+    @discardableResult
+    public func markUnreadLocally(_ channelID: Snowflake, before messageID: Snowflake) -> Snowflake? {
+        let raw = messageID.snowflakeValue
+        guard raw > 0 else { return nil }
+        let prevID = String(raw - 1)
+        readStates[channelID] = ReadState(id: channelID, lastMessageId: prevID, mentionCount: 0)
         mentionTotals = nil
         onChange?(.unread(channelID: channelID))
+        return prevID
     }
 
     /// A member's server-specific avatar hash if known.
@@ -384,12 +459,17 @@ public final class Store {
             .sorted { ($0.lastMessageId ?? $0.id).snowflakeValue > ($1.lastMessageId ?? $1.id).snowflakeValue }
     }
 
-    /// Evaluates `<@myID>`, `@everyone`, `@here`, and `<@&myRoleID>` locally on decrypted Private Mode text.
+    /// Evaluates `<@myID>`, `@everyone`, `@here`, and `<@&myRoleID>` locally on decrypted Private Mode text,
+    /// honoring channel mutes and server mention-suppression flags.
     public func localDecryptedMentionsMe(text: String, in channelID: Snowflake) -> Bool {
-        guard let me else { return false }
+        guard let me, !isChannelMuted(channelID) else { return false }
         if text.contains("<@\(me.id)>") || text.contains("<@!\(me.id)>") { return true }
-        if text.contains("@everyone") || text.contains("@here") { return true }
-        if let gid = channels[channelID]?.guildId {
+        let gid = channels[channelID]?.guildId
+        let settings = gid.flatMap { guildSettings[$0] }
+        if settings?.suppressEveryone != true && (text.contains("@everyone") || text.contains("@here")) {
+            return true
+        }
+        if settings?.suppressRoles != true, let gid {
             for roleID in myRoles[gid] ?? [] {
                 if text.contains("<@&\(roleID)>") { return true }
             }
@@ -539,6 +619,16 @@ public final class Store {
         me.flatMap { voiceByGuild[guildID]?[$0.id] }
     }
 
+    /// Our own voice state in a DM or Group DM call (`V-02`).
+    public func myDMVoiceState(in channelID: Snowflake) -> VoiceState? {
+        me.flatMap { voiceByDMChannel[channelID]?[$0.id] }
+    }
+
+    /// All participants currently connected to a DM or Group DM voice call (`V-02`).
+    public func dmVoiceStates(in channelID: Snowflake) -> [VoiceState] {
+        Array((voiceByDMChannel[channelID] ?? [:]).values)
+    }
+
     /// Cached messages for a channel, oldest first, or nil if we haven't loaded it.
     public func messages(in channelID: Snowflake) -> [Message]? { messageCache[channelID] }
 
@@ -569,11 +659,24 @@ public final class Store {
     public func shouldNotify(_ message: Message) -> Bool {
         guard let me, message.author.id != me.id else { return false }
         if isChannelMuted(message.channelId) { return false }
-        if channels[message.channelId]?.isPrivate == true { return true }
-        let gid = channels[message.channelId]?.guildId
+        guard let ch = channels[message.channelId] else { return false }
+        if ch.isPrivate { return true }
+        let gid = ch.guildId
         let settings = gid.flatMap { guildSettings[$0] }
         let chOverride = settings?.channelOverrides.first(where: { $0.channelId == message.channelId })
-        let level = chOverride?.messageNotifications ?? settings?.messageNotifications ?? 1
+        let parentOverride = ch.parentId.flatMap { pid in
+            settings?.channelOverrides.first(where: { $0.channelId == pid })
+        }
+        func explicitLevel(_ raw: Int?) -> Int? {
+            guard let raw, raw != 3 else { return nil }
+            return raw
+        }
+        let guildDefault = gid.flatMap { guilds[$0]?.defaultMessageNotifications }
+        let level = explicitLevel(chOverride?.messageNotifications)
+            ?? explicitLevel(parentOverride?.messageNotifications)
+            ?? explicitLevel(settings?.messageNotifications)
+            ?? guildDefault
+            ?? 1
         if level == 2 { return false } // Nothing
         if level == 0 { return true }  // All messages
         // Only @mentions: also honor suppress_everyone / suppress_roles
@@ -597,14 +700,7 @@ public final class Store {
         for message in page {
             remember(message.author)
             message.mentions?.forEach(remember)
-            if let member = message.member, let gid = channels[channelID]?.guildId {
-                let resolved = Member(user: member.user ?? message.author, userId: message.author.id,
-                                      roles: member.roles, nick: member.nick, avatar: member.avatar,
-                                      banner: member.banner, joinedAt: member.joinedAt,
-                                      premiumSince: member.premiumSince,
-                                      communicationDisabledUntil: member.communicationDisabledUntil)
-                knownMembers[gid, default: [:]][message.author.id] = resolved
-            }
+            rememberMessageMember(message, in: channelID)
         }
         existing.sort { $0.id.snowflakeValue < $1.id.snowflakeValue }
         messageCache[channelID] = existing
@@ -704,13 +800,26 @@ public final class Store {
             }
 
         case .guildDelete(let id):
+            let removedChannelIDs = channels.values.filter { $0.guildId == id }.map(\.id)
+            for cid in removedChannelIDs {
+                evict(cid)
+                readStates[cid] = nil
+                channels[cid] = nil
+            }
             guilds[id] = nil
             channelListCache[id] = nil
+            myRoles[id] = nil
+            guildSettings[id] = nil
             voiceByGuild[id] = nil
             knownMembers[id] = nil
             memberLists[id] = nil
             guildOrder.removeAll { $0 == id }
-            channels = channels.filter { $0.value.guildId != id }
+            guildFolders = guildFolders.compactMap { folder in
+                let remaining = folder.guildIDs.filter { $0 != id }
+                guard !remaining.isEmpty else { return nil }
+                return GuildFolder(id: folder.id, guildIDs: remaining, name: folder.name, color: folder.color)
+            }
+            activeStreams = activeStreams.filter { StreamKey(rawValue: $0.key)?.guildID != id }
             mentionTotals = nil
             onChange?(.guilds)
 
@@ -721,7 +830,7 @@ public final class Store {
             for entry in touched {
                 let member = entry.member
                 if let uid = member.resolvedUserId {
-                    knownMembers[update.guildId, default: [:]][uid] = member
+                    rememberMember(member, userID: uid, in: update.guildId)
                 }
                 if let user = member.user { remember(user) }
                 if let presence = entry.presence { setPresence(presence) }
@@ -744,14 +853,16 @@ public final class Store {
 
         case .channelCreate(let channel), .channelUpdate(let channel):
             var updated = channel
-            // Updates don't always repeat the last message ID.
-            if updated.lastMessageId == nil { updated.lastMessageId = channels[channel.id]?.lastMessageId }
+            let existing = channels[channel.id]
+            // Updates don't always repeat lastMessageId or DM/Group DM recipients.
+            if updated.lastMessageId == nil { updated.lastMessageId = existing?.lastMessageId }
+            if updated.recipients == nil { updated.recipients = existing?.recipients }
             channels[channel.id] = updated
-            channel.recipients?.forEach(remember)
-            if let guildID = channel.guildId { channelListCache[guildID] = nil }
-            if channel.isPrivate { privateChannelCache = nil }
+            updated.recipients?.forEach(remember)
+            if let guildID = updated.guildId { channelListCache[guildID] = nil }
+            if updated.isPrivate { privateChannelCache = nil }
             mentionTotals = nil
-            onChange?(.channels(guildID: channel.guildId))
+            onChange?(.channels(guildID: updated.guildId))
 
         case .channelDelete(let channel):
             channels[channel.id] = nil
@@ -796,22 +907,42 @@ public final class Store {
         case .threadDelete(let deleted):
             channels[deleted.id] = nil
             evict(deleted.id)
+            mentionTotals = nil
             if let gid = deleted.guildId { channelListCache[gid] = nil }
             onChange?(.channels(guildID: deleted.guildId))
 
         case .threadListSync(let sync):
+            let incomingIDs = Set(sync.threads.map(\.id))
+            let parentFilter = sync.channelIds.map(Set.init)
+            let staleIDs = channels.values.compactMap { ch -> Snowflake? in
+                guard ch.guildId == sync.guildId, ch.isThread, !incomingIDs.contains(ch.id) else { return nil }
+                if let parentFilter {
+                    guard let pid = ch.parentId, parentFilter.contains(pid) else { return nil }
+                }
+                return ch.id
+            }
+            for id in staleIDs {
+                channels[id] = nil
+                evict(id)
+            }
             for var t in sync.threads {
                 t.guildId = sync.guildId
+                if t.lastMessageId == nil { t.lastMessageId = channels[t.id]?.lastMessageId }
                 channels[t.id] = t
             }
+            mentionTotals = nil
             channelListCache[sync.guildId] = nil
             onChange?(.channels(guildID: sync.guildId))
 
         case .guildMemberUpdate(let ev):
             remember(ev.user)
-            knownMembers[ev.guildId, default: [:]][ev.user.id] = Member(
-                user: ev.user, userId: ev.user.id, roles: ev.roles, nick: ev.nick, avatar: ev.avatar,
-                premiumSince: ev.premiumSince, communicationDisabledUntil: ev.communicationDisabledUntil
+            rememberMember(
+                Member(
+                    user: ev.user, userId: ev.user.id, roles: ev.roles, nick: ev.nick, avatar: ev.avatar,
+                    premiumSince: ev.premiumSince, communicationDisabledUntil: ev.communicationDisabledUntil
+                ),
+                userID: ev.user.id,
+                in: ev.guildId
             )
             if ev.user.id == me?.id {
                 myRoles[ev.guildId] = ev.roles
@@ -820,6 +951,13 @@ public final class Store {
             }
             onRolesOrMemberUpdated?(ev.guildId)
             onChange?(.memberList(guildID: ev.guildId))
+
+        case .guildMemberRemove(let ev):
+            knownMembers[ev.guildId]?[ev.user.id] = nil
+            voiceByGuild[ev.guildId]?[ev.user.id] = nil
+            onRolesOrMemberUpdated?(ev.guildId)
+            onChange?(.memberList(guildID: ev.guildId))
+            onChange?(.voice(guildID: ev.guildId))
 
         case .guildRoleCreate(let ev), .guildRoleUpdate(let ev):
             if var guild = guilds[ev.guildId] {
@@ -838,6 +976,19 @@ public final class Store {
             if var guild = guilds[ev.guildId] {
                 guild.roles.removeAll { $0.id == ev.roleId }
                 guilds[ev.guildId] = guild
+                myRoles[ev.guildId]?.removeAll { $0 == ev.roleId }
+                if var members = knownMembers[ev.guildId] {
+                    for (uid, member) in members where member.roles.contains(ev.roleId) {
+                        members[uid] = Member(
+                            user: member.user, userId: member.userId,
+                            roles: member.roles.filter { $0 != ev.roleId },
+                            nick: member.nick, avatar: member.avatar, banner: member.banner,
+                            joinedAt: member.joinedAt, premiumSince: member.premiumSince,
+                            communicationDisabledUntil: member.communicationDisabledUntil
+                        )
+                    }
+                    knownMembers[ev.guildId] = members
+                }
                 channelListCache[ev.guildId] = nil
                 onChange?(.channels(guildID: ev.guildId))
                 onRolesOrMemberUpdated?(ev.guildId)
@@ -853,6 +1004,7 @@ public final class Store {
             if let pinned = update.pinned { messageCache[update.channelId]?[i].pinned = pinned }
             if let attachments = update.attachments { messageCache[update.channelId]?[i].attachments = attachments }
             if let embeds = update.embeds { messageCache[update.channelId]?[i].embeds = embeds }
+            if let poll = update.poll { messageCache[update.channelId]?[i].poll = poll }
             messageCache[update.channelId]?[i].revision += 1
             onChange?(.messages(channelID: update.channelId))
 
@@ -959,19 +1111,33 @@ public final class Store {
             onChange?(.presence(userID: presence.userID))
 
         case .voiceStateUpdate(let state):
-            // Calls outside guilds (DMs) aren't supported.
-            guard let guildID = state.guildId else { return }
-            voiceByGuild[guildID, default: [:]][state.userId] = state.channelId == nil ? nil : state
-            if let member = state.member, let user = member.user {
-                knownMembers[guildID, default: [:]][state.userId] = member
-                remember(user)
+            if let guildID = state.guildId {
+                voiceByGuild[guildID, default: [:]][state.userId] = state.channelId == nil ? nil : state
+                if let member = state.member, let user = member.user {
+                    rememberMember(member, userID: state.userId, in: guildID)
+                    remember(user)
+                }
+                onChange?(.voice(guildID: guildID))
+            } else {
+                var touchedChannels = Set<Snowflake>()
+                for (cid, var occupants) in voiceByDMChannel where occupants[state.userId] != nil && cid != state.channelId {
+                    occupants[state.userId] = nil
+                    voiceByDMChannel[cid] = occupants.isEmpty ? nil : occupants
+                    touchedChannels.insert(cid)
+                }
+                if let cid = state.channelId {
+                    voiceByDMChannel[cid, default: [:]][state.userId] = state
+                    touchedChannels.insert(cid)
+                }
+                for cid in touchedChannels {
+                    onChange?(.dmCall(channelID: cid))
+                }
             }
-            onChange?(.voice(guildID: guildID))
 
         case .guildMembersChunk(let chunk):
             for member in chunk.members {
                 guard let userID = member.resolvedUserId, member.user != nil else { continue }
-                knownMembers[chunk.guildId, default: [:]][userID] = member
+                rememberMember(member, userID: userID, in: chunk.guildId)
                 if let user = member.user { remember(user) }
             }
             for presence in chunk.presences {
@@ -983,12 +1149,13 @@ public final class Store {
             onChange?(.voice(guildID: chunk.guildId))
 
         case .messageAck(let ack):
-            // Read on another device.
-            readStates[ack.channelId] = ReadState(id: ack.channelId, lastMessageId: ack.messageId, mentionCount: 0)
+            // Read or marked unread on this or another device.
+            readStates[ack.channelId] = ReadState(id: ack.channelId, lastMessageId: ack.messageId,
+                                                  mentionCount: ack.mentionCount ?? 0)
             mentionTotals = nil
             onChange?(.unread(channelID: ack.channelId))
 
-        case .relationshipAdd(let rel):
+        case .relationshipAdd(let rel), .relationshipUpdate(let rel):
             relationships[rel.id] = rel
             if let u = rel.user { remember(u) }
             onChange?(.relationships)
@@ -998,15 +1165,39 @@ public final class Store {
             onChange?(.relationships)
 
         case .userNoteUpdate(let ev):
-            userNotes[ev.id] = ev.note.isEmpty ? nil : ev.note
+            let note = ev.note ?? ""
+            userNotes[ev.id] = note.isEmpty ? nil : note
             onChange?(.note(userID: ev.id))
 
-        case .callCreate(let call), .callUpdate(let call):
+        case .callCreate(let call):
             activeDMCalls[call.channelId] = call
+            if let states = call.voiceStates {
+                var map: [Snowflake: VoiceState] = [:]
+                for vs in states where vs.channelId != nil { map[vs.userId] = vs }
+                voiceByDMChannel[call.channelId] = map
+            }
+            onChange?(.dmCall(channelID: call.channelId))
+
+        case .callUpdate(let call):
+            if var existing = activeDMCalls[call.channelId] {
+                if let msg = call.messageId { existing.messageId = msg }
+                if let reg = call.region { existing.region = reg }
+                if let ring = call.ringing { existing.ringing = ring }
+                if let states = call.voiceStates {
+                    existing.voiceStates = states
+                    var map: [Snowflake: VoiceState] = [:]
+                    for vs in states where vs.channelId != nil { map[vs.userId] = vs }
+                    voiceByDMChannel[call.channelId] = map
+                }
+                activeDMCalls[call.channelId] = existing
+            } else {
+                activeDMCalls[call.channelId] = call
+            }
             onChange?(.dmCall(channelID: call.channelId))
 
         case .callDelete(let ev):
             activeDMCalls.removeValue(forKey: ev.channelId)
+            voiceByDMChannel.removeValue(forKey: ev.channelId)
             onChange?(.dmCall(channelID: ev.channelId))
 
         case .guildBanAdd(let ev):
@@ -1051,6 +1242,7 @@ public final class Store {
         readStates = [:]
         messageCache = [:]
         voiceByGuild = [:]
+        voiceByDMChannel = [:]
         knownMembers = [:]
         memberLists = [:]
         guildSettings = [:]
@@ -1063,6 +1255,7 @@ public final class Store {
         users = [:]
         cacheOrder = []
         fullyLoaded = []
+        detachedChannels = []
         channelListCache = [:]
         privateChannelCache = nil
         mentionTotals = nil
@@ -1120,14 +1313,7 @@ public final class Store {
         let id = message.channelId
         remember(message.author)
         message.mentions?.forEach(remember)
-        if let member = message.member, let gid = channels[id]?.guildId {
-            let resolved = Member(user: member.user ?? message.author, userId: message.author.id,
-                                  roles: member.roles, nick: member.nick, avatar: member.avatar,
-                                  banner: member.banner, joinedAt: member.joinedAt,
-                                  premiumSince: member.premiumSince,
-                                  communicationDisabledUntil: member.communicationDisabledUntil)
-            knownMembers[gid, default: [:]][message.author.id] = resolved
-        }
+        rememberMessageMember(message, in: id)
         if var channel = channels[id] {
             channel.lastMessageId = message.id
             channels[id] = channel
@@ -1136,7 +1322,7 @@ public final class Store {
 
         onRawMessage?(message)
 
-        if messageCache[id]?.contains(where: { $0.id == message.id }) == false {
+        if !detachedChannels.contains(id), messageCache[id]?.contains(where: { $0.id == message.id }) == false {
             messageCache[id]?.append(message)
             if let count = messageCache[id]?.count, count > maxMessagesPerChannel {
                 messageCache[id]?.removeFirst(count - maxMessagesPerChannel)
@@ -1178,10 +1364,40 @@ public final class Store {
         }
     }
 
+    private func rememberMessageMember(_ message: Message, in channelID: Snowflake) {
+        guard let member = message.member, let gid = channels[channelID]?.guildId else { return }
+        let resolved = Member(user: member.user ?? message.author, userId: message.author.id,
+                              roles: member.roles, nick: member.nick, avatar: member.avatar,
+                              banner: member.banner, joinedAt: member.joinedAt,
+                              premiumSince: member.premiumSince,
+                              communicationDisabledUntil: member.communicationDisabledUntil)
+        rememberMember(resolved, userID: message.author.id, in: gid)
+    }
+
+    private func rememberMember(_ member: Member, userID: Snowflake, in guildID: Snowflake) {
+        var table = knownMembers[guildID] ?? [:]
+        if table.count >= Self.maxKnownMembersPerGuild, table[userID] == nil {
+            var keep = Set<Snowflake>()
+            if let myID = me?.id { keep.insert(myID) }
+            if let voice = voiceByGuild[guildID] { keep.formUnion(voice.keys) }
+            if let list = memberLists[guildID] {
+                for row in list.loadedRows {
+                    if case .member(let entry) = row, let uid = entry.member.resolvedUserId {
+                        keep.insert(uid)
+                    }
+                }
+            }
+            table = table.filter { keep.contains($0.key) }
+        }
+        table[userID] = member
+        knownMembers[guildID] = table
+    }
+
     private func evict(_ channelID: Snowflake) {
         cacheOrder.removeAll { $0 == channelID }
         messageCache[channelID] = nil
         fullyLoaded.remove(channelID)
+        detachedChannels.remove(channelID)
     }
 }
 

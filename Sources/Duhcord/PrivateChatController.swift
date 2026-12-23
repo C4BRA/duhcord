@@ -95,7 +95,7 @@ final class PrivateChatController {
     }
     private typealias FilmChainResult = (owner: Snowflake?, start: PrivateImage?, follows: [PrivateImage])
     private var filmChainCache: [Data: (stamp: FilmChainStamp, result: FilmChainResult)] = [:]
-    private var settingsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var settingsObserver: NSObjectProtocol?
 
     init(session: DiscordSession) {
         self.session = session

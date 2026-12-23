@@ -300,6 +300,7 @@ private final class SavedMediaTileView: NSView {
         layer?.masksToBounds = true
         layer?.borderWidth = 1
 
+        imageView.wantsLayer = true
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.frame = bounds
         imageView.autoresizingMask = [.width, .height]
@@ -353,7 +354,7 @@ private final class SavedMediaTileView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInActiveApp], owner: self)
         addTrackingArea(area)
         tracking = area
     }
@@ -468,7 +469,7 @@ private final class SavedMediaTileView: NSView {
     private func advanceGIFFrame() {
         guard hovered, !gifFrames.isEmpty else { return }
         let frame = gifFrames[gifIndex]
-        imageView.image = NSImage(cgImage: frame, size: bounds.size)
+        imageView.image = NSImage(cgImage: frame, size: NSSize(width: frame.width, height: frame.height))
         let delay = gifDelays[gifIndex]
         gifIndex = (gifIndex + 1) % gifFrames.count
         gifTimer?.invalidate()

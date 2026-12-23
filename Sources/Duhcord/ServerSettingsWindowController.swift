@@ -74,6 +74,7 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
 
     // Invites state
     private var invites: [Invite] = []
+    private var invitesLoaded = false
     private var loadingInvites = false
     private var invitesError: String?
 
@@ -292,6 +293,10 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
     }
 
     func selectPane(_ pane: Pane) {
+        if selectedPane != pane {
+            isDirty = false
+            pendingIconDataURI = nil
+        }
         selectedPane = pane
         if let idx = Pane.allCases.firstIndex(of: pane) {
             sidebarTable.selectRowIndexes([idx], byExtendingSelection: false)
@@ -435,18 +440,20 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
         filterPopup.target = self
         filterPopup.action = #selector(fieldEdited)
 
-        // System channel picker
+        // System channel picker (text & announcement channels only; excludes Forum/Media)
         systemChannelPopup.removeAllItems()
-        systemChannelPopup.addItem(withTitle: "None")
-        systemChannelPopup.lastItem?.representedObject = ""
+        let noneSys = NSMenuItem(title: "None", action: nil, keyEquivalent: "")
+        noneSys.representedObject = ""
+        systemChannelPopup.menu?.addItem(noneSys)
         let textChannels = store.channelList(guildID: guildID).compactMap { item -> Channel? in
-            if case .channel(let c) = item { return c }
+            if case .channel(let c) = item, !c.isForumOrMedia { return c }
             return nil
         }
         for ch in textChannels {
-            systemChannelPopup.addItem(withTitle: "#\(ch.displayName)")
-            systemChannelPopup.lastItem?.representedObject = ch.id
-            if ch.id == guild.systemChannelId { systemChannelPopup.select(systemChannelPopup.lastItem) }
+            let item = NSMenuItem(title: "#\(ch.displayName)", action: nil, keyEquivalent: "")
+            item.representedObject = ch.id
+            systemChannelPopup.menu?.addItem(item)
+            if ch.id == guild.systemChannelId { systemChannelPopup.select(item) }
         }
         systemChannelPopup.isEnabled = canEdit
         systemChannelPopup.target = self
@@ -454,16 +461,18 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
 
         // AFK channel picker
         afkChannelPopup.removeAllItems()
-        afkChannelPopup.addItem(withTitle: "No Inactive Channel")
-        afkChannelPopup.lastItem?.representedObject = ""
+        let noneAfk = NSMenuItem(title: "No Inactive Channel", action: nil, keyEquivalent: "")
+        noneAfk.representedObject = ""
+        afkChannelPopup.menu?.addItem(noneAfk)
         let voiceChannels = store.channelList(guildID: guildID).compactMap { item -> Channel? in
             if case .voiceChannel(let c) = item { return c }
             return nil
         }
         for ch in voiceChannels {
-            afkChannelPopup.addItem(withTitle: ch.displayName)
-            afkChannelPopup.lastItem?.representedObject = ch.id
-            if ch.id == guild.afkChannelId { afkChannelPopup.select(afkChannelPopup.lastItem) }
+            let item = NSMenuItem(title: ch.displayName, action: nil, keyEquivalent: "")
+            item.representedObject = ch.id
+            afkChannelPopup.menu?.addItem(item)
+            if ch.id == guild.afkChannelId { afkChannelPopup.select(item) }
         }
         afkChannelPopup.isEnabled = canEdit
         afkChannelPopup.target = self
@@ -547,9 +556,10 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
         let picker = NSPopUpButton()
         for role in sortedRoles {
             let suffix = role.managed ? " (Managed)" : ""
-            picker.addItem(withTitle: role.name + suffix)
-            picker.lastItem?.representedObject = role.id
-            if role.id == selectedRoleID { picker.select(picker.lastItem) }
+            let item = NSMenuItem(title: role.name + suffix, action: nil, keyEquivalent: "")
+            item.representedObject = role.id
+            picker.menu?.addItem(item)
+            if role.id == selectedRoleID { picker.select(item) }
         }
         picker.target = self
         picker.action = #selector(roleSelectionChanged(_:))
@@ -572,7 +582,7 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
         roleNameField.isEnabled = editableThisRole && !isEveryone
         roleNameField.delegate = nil
 
-        roleColorWell.color = role.color == 0 ? .secondaryLabelColor : NSColor(discordColor: role.color)
+        roleColorWell.color = role.color == 0 ? .clear : NSColor(discordColor: role.color)
         roleColorWell.isEnabled = editableThisRole && !isEveryone
         let clearColorBtn = ClosureActionButton(title: "Default Color") { [weak self] in
             self?.roleColorWell.color = .clear
@@ -706,7 +716,10 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
     private func saveSelectedRole(_ role: Role) {
         let isEveryone = role.id == guildID
         let newName = isEveryone ? nil : roleNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        var bits: UInt64 = 0
+        // Preserve unmanaged Discord permission bits that aren't displayed in our checklist.
+        let editableMask = rolePermChecks.reduce(UInt64(0)) { $0 | $1.bit }
+        let originalBits = UInt64(role.permissions) ?? 0
+        var bits: UInt64 = originalBits & ~editableMask
         for (bit, btn) in rolePermChecks where btn.state == .on {
             bits |= bit
         }
@@ -727,7 +740,6 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
         let mentionable: Bool? = isEveryone ? nil : (roleMentionableCheck.state == .on)
 
         roleStatusText = "Saving…"
-        rebuildPane()
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -741,6 +753,7 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
             } catch {
                 self.roleStatusText = nil
                 self.showError("Couldn't save role", detail: error.localizedDescription)
+                if self.selectedPane == .roles { self.rebuildPane() }
             }
         }
     }
@@ -1255,7 +1268,7 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
             return
         }
 
-        if invites.isEmpty && !loadingInvites && invitesError == nil {
+        if !invitesLoaded && !loadingInvites && invitesError == nil {
             reloadInvites()
             return
         }
@@ -1449,9 +1462,11 @@ final class ServerSettingsWindowController: NSWindowController, NSWindowDelegate
             guard let self else { return }
             do {
                 self.invites = try await self.session.rest.guildInvites(in: self.guildID)
+                self.invitesLoaded = true
                 self.loadingInvites = false
                 if self.selectedPane == .invites { self.rebuildPane() }
             } catch {
+                self.invitesLoaded = true
                 self.loadingInvites = false
                 self.invitesError = error.localizedDescription
                 if self.selectedPane == .invites { self.rebuildPane() }
@@ -1659,7 +1674,7 @@ enum ModerationMenuHelper {
         let menu = NSMenu()
 
         // 1. Change Nickname
-        if store.canManageGuild(in: guildID) || store.canModerateMembers(in: guildID) {
+        if store.canManageNicknames(in: guildID) {
             menu.addItem(ActionMenuItem("Change Nickname…", symbol: "pencil") {
                 guard let window else { return }
                 let alert = NSAlert()

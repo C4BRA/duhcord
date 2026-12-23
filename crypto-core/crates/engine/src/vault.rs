@@ -64,11 +64,13 @@ pub struct IdentityRecord {
     pub features: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct StoredKeyPackage {
+    #[zeroize(skip)]
     pub key_package_bytes: Vec<u8>,
     pub init_key: Vec<u8>,
     pub leaf_node_key: Vec<u8>,
+    #[zeroize(skip)]
     pub expiration: u64,
 }
 
@@ -137,30 +139,54 @@ pub struct PinnedGuildPolicy {
 }
 
 /// Forward-secret per-(guild, epoch, channel, thread, sender_device) symmetric ratchet.
-#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuildSenderRatchet {
-    #[zeroize(skip)]
     pub epoch: u64,
-    #[zeroize(skip)]
     pub next_generation: u32,
     pub chain_key: [u8; 32],
     /// Out-of-order skipped keys (deleted immediately on decrypt; capped at `MAX_SKIPPED_GUILD_KEYS`).
-    #[zeroize(skip)]
     pub skipped: BTreeMap<u32, [u8; 32]>,
 }
 
+impl Zeroize for GuildSenderRatchet {
+    fn zeroize(&mut self) {
+        self.chain_key.zeroize();
+        for key in self.skipped.values_mut() {
+            key.zeroize();
+        }
+        self.skipped.clear();
+    }
+}
+
+impl Drop for GuildSenderRatchet {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for GuildSenderRatchet {}
+
 /// Decrypted application message stored locally in the encrypted vault (Strict Forward Secrecy).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct StoredMessage {
+    #[zeroize(skip)]
     pub message_id: u64,
+    #[zeroize(skip)]
     pub channel_id: u64,
+    #[zeroize(skip)]
     pub thread_id: u64,
+    #[zeroize(skip)]
     pub sender_user_id: u64,
+    #[zeroize(skip)]
     pub sender_device_id_hex: String,
+    #[zeroize(skip)]
     pub kind: u8,
+    #[zeroize(skip)]
     pub sent_at: u32,
+    #[zeroize(skip)]
     pub posted_at: u64,
     pub body: Vec<u8>,
+    #[zeroize(skip)]
     pub warnings: Vec<String>,
 }
 
@@ -180,6 +206,34 @@ pub struct MlsStorageData {
     pub group_epochs: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
     pub key_packages: BTreeMap<String, StoredKeyPackage>,
 }
+
+impl Zeroize for MlsStorageData {
+    fn zeroize(&mut self) {
+        for bytes in self.group_states.values_mut() {
+            bytes.zeroize();
+        }
+        self.group_states.clear();
+        for epochs in self.group_epochs.values_mut() {
+            for bytes in epochs.values_mut() {
+                bytes.zeroize();
+            }
+            epochs.clear();
+        }
+        self.group_epochs.clear();
+        for kp in self.key_packages.values_mut() {
+            kp.zeroize();
+        }
+        self.key_packages.clear();
+    }
+}
+
+impl Drop for MlsStorageData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MlsStorageData {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultSnapshot {
@@ -243,8 +297,14 @@ impl VaultMlsStorage {
     pub fn remove_group(&self, group_id: &[u8]) -> Result<(), VaultError> {
         let key = hex::encode(group_id);
         let mut guard = self.inner.write().map_err(|_| VaultError::LockPoisoned)?;
-        guard.group_states.remove(&key);
-        guard.group_epochs.remove(&key);
+        if let Some(mut state) = guard.group_states.remove(&key) {
+            state.zeroize();
+        }
+        if let Some(mut epochs) = guard.group_epochs.remove(&key) {
+            for bytes in epochs.values_mut() {
+                bytes.zeroize();
+            }
+        }
         Ok(())
     }
 }
@@ -283,13 +343,19 @@ impl GroupStateStorage for VaultMlsStorage {
     ) -> Result<(), Self::Error> {
         let key = hex::encode(&state.id);
         let mut guard = self.inner.write().map_err(|_| VaultError::LockPoisoned)?;
-        guard.group_states.insert(key.clone(), state.data.to_vec());
+        if let Some(mut old) = guard.group_states.insert(key.clone(), state.data.to_vec()) {
+            old.zeroize();
+        }
         let epochs = guard.group_epochs.entry(key).or_default();
         for rec in epoch_inserts {
-            epochs.insert(rec.id, rec.data.to_vec());
+            if let Some(mut old) = epochs.insert(rec.id, rec.data.to_vec()) {
+                old.zeroize();
+            }
         }
         for rec in epoch_updates {
-            epochs.insert(rec.id, rec.data.to_vec());
+            if let Some(mut old) = epochs.insert(rec.id, rec.data.to_vec()) {
+                old.zeroize();
+            }
         }
         // Strict FS bound: retain only the newest MAX_PRIOR_EPOCHS prior epochs for out-of-order jitter
         while epochs.len() > MAX_PRIOR_EPOCHS {

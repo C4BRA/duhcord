@@ -142,7 +142,7 @@ final class ForumViewController: NSViewController {
         guard isViewLoaded, let channelID, let channel = store.channel(channelID) else { return }
         let isMedia = channel.kind == .media
         iconView.image = NSImage(
-            systemSymbolName: isMedia ? "photo.stack" : "bubble.left.and.text.bubble.right",
+            systemSymbolName: isMedia ? "photo.stack" : Theme.threadsSymbol,
             accessibilityDescription: isMedia ? "Media Channel" : "Forum Channel"
         )
         titleLabel.stringValue = channel.displayName
@@ -377,6 +377,15 @@ final class CreateForumPostSheetController: NSViewController {
         heading.font = Theme.headingFont
 
         titleField.placeholderString = "Post title…"
+        bodyTextView.frame = NSRect(x: 0, y: 0, width: 420, height: 150)
+        bodyTextView.minSize = NSSize(width: 0, height: 150)
+        bodyTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        bodyTextView.isVerticallyResizable = true
+        bodyTextView.isHorizontallyResizable = false
+        bodyTextView.autoresizingMask = [.width]
+        bodyTextView.textContainer?.widthTracksTextView = true
+        bodyTextView.textContainer?.containerSize = NSSize(width: 420, height: CGFloat.greatestFiniteMagnitude)
+        bodyTextView.textContainerInset = NSSize(width: 6, height: 6)
         bodyTextView.font = Theme.bodyFont
         bodyTextView.isRichText = false
         bodyTextView.isAutomaticQuoteSubstitutionEnabled = false
@@ -395,14 +404,24 @@ final class CreateForumPostSheetController: NSViewController {
             let row = NSStackView()
             row.orientation = .horizontal
             row.spacing = 8
-            for t in tags.prefix(6) {
+            row.translatesAutoresizingMaskIntoConstraints = false
+            for t in tags.prefix(10) {
                 let prefix = t.emojiName.map { "\($0) " } ?? ""
                 let check = NSButton(checkboxWithTitle: prefix + t.name, target: self, action: #selector(tagToggled(_:)))
                 check.controlSize = .small
                 check.identifier = NSUserInterfaceItemIdentifier(t.id)
                 row.addArrangedSubview(check)
             }
-            tagViews.append(row)
+            let tagScroll = NSScrollView()
+            tagScroll.drawsBackground = false
+            tagScroll.hasHorizontalScroller = true
+            tagScroll.hasVerticalScroller = false
+            tagScroll.autohidesScrollers = true
+            tagScroll.documentView = row
+            tagScroll.translatesAutoresizingMaskIntoConstraints = false
+            tagScroll.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            tagScroll.widthAnchor.constraint(equalToConstant: 420).isActive = true
+            tagViews.append(tagScroll)
         }
 
         statusLabel.font = Theme.captionFont

@@ -395,7 +395,7 @@ enum Settings {
     /// Settings that change how messages are laid out.
     static let messageLayoutKeys: Set<String> = [
         Key.compact, Key.mediaPreviews, Key.animateGIFs,
-        Key.fontScale, Key.use24HourTime, Key.showRoleColors,
+        Key.appearanceMode, Key.fontScale, Key.use24HourTime, Key.showRoleColors,
     ]
 
     /// Settings the voice helper needs to hear about.

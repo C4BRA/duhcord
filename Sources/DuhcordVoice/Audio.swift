@@ -8,7 +8,7 @@ import os
 ///
 /// Written from the call's queue, read on the real-time audio thread. Each speaker has a fixed ring buffer
 /// allocated up front; the audio thread only takes a short lock and copies, and never allocates.
-final class Mixer {
+final class Mixer: @unchecked Sendable {
     /// Interleaved stereo samples per speaker: 0.5 s of room.
     private static let capacity = 48_000
     /// Start playing a speaker once 40 ms is buffered; trim back to 60 ms if they drift past 200 ms.
@@ -55,11 +55,17 @@ final class Mixer {
     }
 
     func remove(_ ssrc: UInt32) {
-        lock.withLockUnchecked { rings[ssrc] = nil }
+        let removed: Ring? = lock.withLockUnchecked { rings.removeValue(forKey: ssrc) }
+        _ = removed // Deallocate outside lock so real-time audio render never blocks.
     }
 
     func removeAll() {
-        lock.withLockUnchecked { rings.removeAll() }
+        let removed: [UInt32: Ring] = lock.withLockUnchecked {
+            let copy = rings
+            rings.removeAll()
+            return copy
+        }
+        _ = removed
     }
 
     /// Fills the output (non-interleaved stereo) for the audio hardware. Real-time thread.
@@ -94,7 +100,7 @@ final class Mixer {
 ///
 /// Rebuilt whenever mute or deafen changes: the microphone is only opened while unmuted and nothing runs while
 /// deafened, so macOS's microphone indicator is on exactly when Duhcord can hear you.
-final class AudioIO {
+final class AudioIO: @unchecked Sendable {
     private static let stereo = AVAudioFormat(standardFormatWithSampleRate: Opus.sampleRate, channels: 2)!
     private static let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Opus.sampleRate, channels: 1,
                                             interleaved: false)!
@@ -113,6 +119,12 @@ final class AudioIO {
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var listenerQueue: DispatchQueue?
     private var listenersRegistered = false
+    private var configObserver: NSObjectProtocol?
+
+    deinit {
+        stopMonitoringDevices()
+        stop()
+    }
 
     func startMonitoringDevices(on queue: DispatchQueue) {
         guard !listenersRegistered else { return }
@@ -177,20 +189,29 @@ final class AudioIO {
 
         if capture {
             let input = engine.inputNode
+            // Select hardware device before enabling voice processing so VPIO binds to the chosen device.
+            select(inputUID, on: input)
+            if playback { select(outputUID, on: engine.outputNode) }
             try input.setVoiceProcessingEnabled(voiceProcessing)
             if voiceProcessing, #available(macOS 14.0, *) {
                 // Voice processing lowers other apps' audio by default; keep that to a minimum.
                 input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)
             }
-            select(inputUID, on: input)
             let format = input.outputFormat(forBus: 0)
             guard format.sampleRate > 0 else {
                 throw NSError(domain: "DuhcordVoice.AudioIO", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "Microphone input reported a 0 Hz sample rate"])
             }
+            let needsFullFormatConvert = format.commonFormat != .pcmFormatFloat32 || format.isInterleaved
             let converter: AVAudioConverter?
-            if format.sampleRate == Opus.sampleRate {
+            if !needsFullFormatConvert && format.sampleRate == Opus.sampleRate {
                 converter = nil
+            } else if needsFullFormatConvert {
+                guard let created = AVAudioConverter(from: format, to: Self.mono) else {
+                    throw NSError(domain: "DuhcordVoice.AudioIO", code: 2,
+                                  userInfo: [NSLocalizedDescriptionKey: "Could not configure audio input converter"])
+                }
+                converter = created
             } else {
                 guard let monoInput = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
                                                     channels: 1, interleaved: false),
@@ -203,13 +224,13 @@ final class AudioIO {
             let tapBuffer = TapBuffer()
             self.tapBuffer = tapBuffer
             input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(Opus.frameSize), format: format) { [weak self] buffer, _ in
-                self?.captured(buffer, converter: converter, tapBuffer: tapBuffer)
+                self?.captured(buffer, converter: converter, fullFormatConvert: needsFullFormatConvert, tapBuffer: tapBuffer)
             }
             capturing = true
         }
 
         if playback {
-            select(outputUID, on: engine.outputNode)
+            if !capture { select(outputUID, on: engine.outputNode) }
             let mixer = self.mixer
             let source = AVAudioSourceNode(format: Self.stereo) { _, _, frameCount, bufferList -> OSStatus in
                 mixer.render(frames: Int(frameCount), into: UnsafeMutableAudioBufferListPointer(bufferList))
@@ -221,8 +242,30 @@ final class AudioIO {
 
         engine.prepare()
         engine.mainMixerNode.outputVolume = self.outputVolume
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            if capturing {
+                engine.inputNode.removeTap(onBus: 0)
+                capturing = false
+            }
+            tapBuffer?.invalidate()
+            tapBuffer = nil
+            throw error
+        }
         self.engine = engine
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            if let q = self.listenerQueue {
+                q.async { self.onDevicesChanged?() }
+            } else {
+                self.onDevicesChanged?()
+            }
+        }
     }
 
     /// Opens one device on an input or output node. Failure leaves the system default in place.
@@ -238,29 +281,42 @@ final class AudioIO {
     }
 
     func stop() {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        let wasCapturing = capturing
+        capturing = false
         tapBuffer?.invalidate()
         tapBuffer = nil
         guard let engine else { return }
         // The input node is only touched if it was used: creating it can wake the microphone.
-        if capturing { engine.inputNode.removeTap(onBus: 0) }
-        capturing = false
+        if wasCapturing { engine.inputNode.removeTap(onBus: 0) }
         engine.stop()
         self.engine = nil
         mixer.removeAll()
     }
 
-    /// First channel only (voice processing may hand over several), converted to 48 kHz, cut into 20 ms frames.
-    private func captured(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter?, tapBuffer: TapBuffer) {
-        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+    /// Converts mic buffer (interleaved, non-float32, multi-channel, or non-48 kHz) to 48 kHz mono 20 ms frames.
+    private func captured(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter?, fullFormatConvert: Bool,
+                          tapBuffer: TapBuffer) {
+        guard buffer.frameLength > 0 else { return }
         var samples: [Float]
         if let converter {
-            guard let mono = AVAudioPCMBuffer(pcmFormat: converter.inputFormat, frameCapacity: buffer.frameLength),
-                  let monoChannel = mono.floatChannelData?[0] else { return }
-            monoChannel.update(from: channel, count: Int(buffer.frameLength))
-            mono.frameLength = buffer.frameLength
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * Opus.sampleRate / converter.inputFormat.sampleRate) + 64
+            let sourceBuffer: AVAudioPCMBuffer
+            if fullFormatConvert {
+                sourceBuffer = buffer
+            } else {
+                guard let channel = buffer.floatChannelData?[0],
+                      let mono = AVAudioPCMBuffer(pcmFormat: converter.inputFormat, frameCapacity: buffer.frameLength),
+                      let monoChannel = mono.floatChannelData?[0] else { return }
+                monoChannel.update(from: channel, count: Int(buffer.frameLength))
+                mono.frameLength = buffer.frameLength
+                sourceBuffer = mono
+            }
+            let capacity = AVAudioFrameCount(Double(sourceBuffer.frameLength) * Opus.sampleRate / max(1, converter.inputFormat.sampleRate)) + 64
             guard let out = AVAudioPCMBuffer(pcmFormat: Self.mono, frameCapacity: capacity) else { return }
-            let input = ConverterInput(mono)
+            let input = ConverterInput(sourceBuffer)
             var error: NSError?
             converter.convert(to: out, error: &error) { _, status in
                 input.next(status)
@@ -268,6 +324,7 @@ final class AudioIO {
             guard error == nil, let converted = out.floatChannelData?[0] else { return }
             samples = Array(UnsafeBufferPointer(start: converted, count: Int(out.frameLength)))
         } else {
+            guard let channel = buffer.floatChannelData?[0] else { return }
             samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
         }
 

@@ -144,7 +144,10 @@ pub fn padme_len(plain_len: usize) -> usize {
     let s = e.ilog2() + 1;
     let z = e - s;
     let mask = (1usize << z) - 1;
-    (plain_len + mask) & !mask
+    match plain_len.checked_add(mask) {
+        Some(v) => v & !mask,
+        None => plain_len,
+    }
 }
 
 fn derive_chunk_key(

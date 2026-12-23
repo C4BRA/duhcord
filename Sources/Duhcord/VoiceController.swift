@@ -56,6 +56,9 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     /// Go Live screen share status & decoded remote H.264 frames (`V-06`).
     var onStreamChange: (() -> Void)?
     var onStreamVideoFrame: ((_ streamKey: String, _ annexB: Data, _ timestamp: UInt32, _ isKeyframe: Bool) -> Void)?
+    /// Sandbox-safe mic test level callback (`0...1`) while Settings → Voice mic test is running.
+    private var onMicTestLevel: ((Float) -> Void)?
+    private var micTestActive = false
     private(set) var latestStats: VoiceStats?
 
     /// Whether the helper should measure and send connection details: only while the details panel is open.
@@ -82,6 +85,7 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     private var pendingStreamRTCServerID: Snowflake?
     private var pendingStreamServer: StreamServerUpdateEvent?
     private var pendingStreamConfig: (width: Int, height: Int, fps: Int) = (1280, 720, 30)
+    private var streamJoinTimer: Timer?
     /// Discord doesn't answer a join it won't allow (no permission, channel full), so give up after this.
     private static let joinTimeout: TimeInterval = 15
 
@@ -110,7 +114,11 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
 
     func join(_ channel: Channel) {
         guard let guildID = channel.guildId, channel.id != channelID else { return }
-        if isInCall { endHelperCall() }
+        stopMicTest()
+        if isInCall {
+            stopStream()
+            endHelperCall()
+        }
         self.guildID = guildID
         channelID = channel.id
         voiceSessionID = nil
@@ -127,7 +135,11 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     /// Joins or initiates a DM or Group DM voice call (`V-02`).
     func joinDMCall(channelID targetChannelID: Snowflake, ring: Bool = false) {
         guard targetChannelID != channelID else { return }
-        if isInCall { endHelperCall() }
+        stopMicTest()
+        if isInCall {
+            stopStream()
+            endHelperCall()
+        }
         self.guildID = nil
         self.channelID = targetChannelID
         voiceSessionID = nil
@@ -142,6 +154,24 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         }
         startJoinTimer()
         onChange?()
+    }
+
+    /// Starts sandbox-safe microphone level monitoring inside `DuhcordVoice.xpc` (no `audio-input` needed in main app).
+    func startMicTest(inputDeviceUID: String?, onLevel: @escaping (Float) -> Void) {
+        onMicTestLevel = onLevel
+        micTestActive = true
+        helper?.startMicTest(inputDeviceUID)
+    }
+
+    func stopMicTest() {
+        let wasActive = micTestActive
+        micTestActive = false
+        onMicTestLevel = nil
+        guard wasActive, connection != nil else { return }
+        helper?.stopMicTest()
+        if !isInCall {
+            endHelperCall()
+        }
     }
 
     func setPeerVolume(_ userID: Snowflake, volume: Float) {
@@ -166,6 +196,7 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         pendingStreamServer = nil
         pendingStreamConfig = (width, height, fps)
         streamStatus = .connecting(streamKey: key, isHosting: true)
+        startStreamJoinTimer(for: key)
         session.createStream(guildID: guildID, channelID: channelID)
         onStreamChange?()
     }
@@ -178,12 +209,13 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         pendingStreamRTCServerID = session.store.activeStreams[streamKey]?.rtcServerID
         pendingStreamServer = nil
         streamStatus = .connecting(streamKey: streamKey, isHosting: false)
+        startStreamJoinTimer(for: streamKey)
         session.watchStream(streamKey: streamKey)
         onStreamChange?()
     }
 
     func sendStreamVideoFrame(_ annexB: Data, timestamp: UInt32, isKeyframe: Bool) {
-        guard case .live(_, true, _) = streamStatus else { return }
+        guard case .live(_, true, _) = streamStatus, connection != nil else { return }
         helper?.sendStreamVideoFrame(annexB, timestamp: timestamp, isKeyframe: isKeyframe)
     }
 
@@ -193,6 +225,8 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     }
 
     func stopStream() {
+        streamJoinTimer?.invalidate()
+        streamJoinTimer = nil
         let key = streamStatus.streamKey ?? pendingStreamKey
         pendingStreamKey = nil
         pendingStreamRTCServerID = nil
@@ -200,10 +234,24 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         if let key {
             session.deleteStream(streamKey: key)
         }
-        helper?.leaveStream()
+        if connection != nil {
+            helper?.leaveStream()
+        }
         if streamStatus != .idle {
             streamStatus = .idle
             onStreamChange?()
+        }
+    }
+
+    private func startStreamJoinTimer(for key: String) {
+        streamJoinTimer?.invalidate()
+        streamJoinTimer = Timer.scheduledTimer(withTimeInterval: Self.joinTimeout, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingStreamKey == key,
+                      case .connecting(let activeKey, _) = self.streamStatus, activeKey == key else { return }
+                self.stopStream()
+                self.onProblem?("Couldn't connect to the stream", "The stream didn't respond in time or may have ended.")
+            }
         }
     }
 
@@ -221,10 +269,14 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
 
     private func streamDeleted(_ ev: StreamDeleteEvent) {
         guard ev.streamKey == (streamStatus.streamKey ?? pendingStreamKey) else { return }
+        streamJoinTimer?.invalidate()
+        streamJoinTimer = nil
         pendingStreamKey = nil
         pendingStreamRTCServerID = nil
         pendingStreamServer = nil
-        helper?.leaveStream()
+        if connection != nil {
+            helper?.leaveStream()
+        }
         streamStatus = .idle
         onStreamChange?()
     }
@@ -259,8 +311,15 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     }
 
     private var voiceIsOnThisDevice: Bool {
-        guard let guildID else { return true }
-        guard let mine = session.store.myVoiceState(in: guildID) else { return true }
+        let mine: VoiceState?
+        if let guildID {
+            mine = session.store.myVoiceState(in: guildID)
+        } else if let channelID {
+            mine = session.store.myDMVoiceState(in: channelID)
+        } else {
+            return true
+        }
+        guard let mine else { return true }
         return mine.sessionId == nil || mine.sessionId == session.sessionID
     }
 
@@ -342,13 +401,19 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
             return
         }
         guard let newChannel = state.channelId else {
+            // Ignore stale leave echo while we're still awaiting our initial join voice state.
+            if status == .connecting && voiceSessionID == nil { return }
             // A moderator took us out of the channel.
+            stopStream()
             endHelperCall()
             reset()
             onProblem?("You were disconnected from voice", "A moderator removed you from the voice channel.")
             return
         }
-        // Moved by a moderator: Discord also sends a new voice server, which restarts the call there.
+        // Moved by a moderator: stop any stream in the old channel and restart voice in the new channel.
+        if let oldChannel = channelID, oldChannel != newChannel {
+            stopStream()
+        }
         channelID = newChannel
         voiceSessionID = state.sessionId
         if serverMuted != state.mute || serverDeafened != state.deaf {
@@ -358,6 +423,7 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
             onChange?()
         }
         startHelperCallIfReady()
+        startHelperStreamIfReady()
     }
 
     private func voiceServerChanged(_ update: VoiceServerUpdate) {
@@ -365,7 +431,7 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         if let guildID {
             guard update.guildId == guildID else { return }
         } else {
-            guard update.guildId == nil && update.channelId == channelID else { return }
+            guard update.guildId == nil && (update.channelId == nil || update.channelId == channelID) else { return }
         }
         server = update
         if update.endpoint == nil, status != .connecting {
@@ -407,6 +473,8 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
     private func reset() {
         joinTimer?.invalidate()
         joinTimer = nil
+        streamJoinTimer?.invalidate()
+        streamJoinTimer = nil
         serverMuted = false
         serverDeafened = false
         status = .idle
@@ -478,7 +546,25 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
         Task { @MainActor [weak self] in self?.handle(event) }
     }
 
+    /// Direct binary H.264 video frame from the helper (no JSON/Base64 overhead).
+    nonisolated func streamVideoFrame(_ streamKey: String, annexB: Data, timestamp: UInt32, isKeyframe: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.isInCall, self.streamStatus.streamKey == streamKey else { return }
+            self.onStreamVideoFrame?(streamKey, annexB, timestamp, isKeyframe)
+        }
+    }
+
     private func handle(_ event: VoiceEvent) {
+        if case .micTestLevel(let level) = event {
+            if micTestActive { onMicTestLevel?(level) }
+            return
+        }
+        if case .microphoneDenied = event, micTestActive, !isInCall {
+            stopMicTest()
+            onProblem?("Duhcord can't use the microphone",
+                       "Allow it in System Settings → Privacy & Security → Microphone, then try again.")
+            return
+        }
         guard isInCall else { return }
         switch event {
         case .connecting:
@@ -491,28 +577,34 @@ final class VoiceController: NSObject, DuhcordVoiceClientProtocol {
             latestStats = stats
             onStats?(stats)
             return
+        case .micTestLevel:
+            return
         case .microphoneDenied:
             onProblem?("Duhcord can't use the microphone", "Others in the call can't hear you. "
                        + "Allow it in System Settings → Privacy & Security → Microphone, then rejoin the channel.")
         case .ended(let reason):
             connection?.invalidate()
             connection = nil
+            connectionID = nil
             leave()
             if let reason { onProblem?("The call ended", reason) }
             return
-        case .streamConnecting(let streamKey):
-            streamStatus = .connecting(streamKey: streamKey, isHosting: pendingStreamIsHosting)
+        case .streamConnecting(let streamKey, let isHosting):
+            guard streamKey == pendingStreamKey || streamKey == streamStatus.streamKey else { return }
+            streamStatus = .connecting(streamKey: streamKey, isHosting: isHosting)
             onStreamChange?()
             return
-        case .streamConnected(let streamKey, let e2ee):
-            streamStatus = .live(streamKey: streamKey, isHosting: pendingStreamIsHosting, endToEndEncrypted: e2ee)
+        case .streamConnected(let streamKey, let isHosting, let e2ee):
+            guard streamKey == pendingStreamKey || streamKey == streamStatus.streamKey else { return }
+            streamJoinTimer?.invalidate()
+            streamJoinTimer = nil
+            streamStatus = .live(streamKey: streamKey, isHosting: isHosting, endToEndEncrypted: e2ee)
             onStreamChange?()
-            return
-        case .streamVideoFrame(let streamKey, let annexB, let timestamp, let isKeyframe):
-            onStreamVideoFrame?(streamKey, annexB, timestamp, isKeyframe)
             return
         case .streamEnded(let streamKey, let reason):
             if streamStatus.streamKey == streamKey || pendingStreamKey == streamKey {
+                streamJoinTimer?.invalidate()
+                streamJoinTimer = nil
                 pendingStreamKey = nil
                 pendingStreamRTCServerID = nil
                 pendingStreamServer = nil

@@ -27,27 +27,28 @@ final class PrivateGovernanceViewController: NSViewController {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override func loadView() {
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 480))
+        let scroll = VerticalScrollView(frame: NSRect(x: 0, y: 0, width: 280, height: 480))
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
 
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 16, right: 16)
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 16, right: 14)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let doc = NSView()
+        let doc = GovernanceFlippedView()
         doc.translatesAutoresizingMaskIntoConstraints = false
         doc.addSubview(stack)
+        scroll.documentView = doc
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: doc.topAnchor),
             stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
-            doc.widthAnchor.constraint(equalToConstant: 364),
+            doc.widthAnchor.constraint(equalTo: scroll.widthAnchor),
         ])
-        scroll.documentView = doc
         view = scroll
         rebuild()
     }
@@ -98,10 +99,9 @@ final class PrivateGovernanceViewController: NSViewController {
         }
 
         statusLabel.font = .systemFont(ofSize: 11)
-        statusLabel.textColor = .secondaryLabelColor
-        if !statusLabel.stringValue.isEmpty {
-            stack.addArrangedSubview(statusLabel)
-        }
+        statusLabel.textColor = statusLabel.stringValue.hasPrefix("Error:") ? .systemRed : .secondaryLabelColor
+        statusLabel.isHidden = statusLabel.stringValue.isEmpty
+        stack.addArrangedSubview(statusLabel)
     }
 
     private func addSetupSection(channel: Channel?, summary: CryptoGroupSummary?) {
@@ -386,7 +386,14 @@ final class PrivateGovernanceViewController: NSViewController {
 
     private func setStatus(_ text: String) {
         statusLabel.stringValue = text
+        statusLabel.textColor = text.hasPrefix("Error:") ? .systemRed : .secondaryLabelColor
+        statusLabel.isHidden = text.isEmpty
     }
+}
+
+@MainActor
+private final class GovernanceFlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 @MainActor

@@ -18,18 +18,23 @@ use std::{
     ptr,
     sync::Mutex,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct DuhcordCryptoHandle {
     engine: Mutex<DuhcordEngine>,
 }
 
 fn into_c_string(s: String) -> *mut c_char {
-    CString::new(s)
-        .unwrap_or_else(|_| {
-            CString::new(r#"{"ok":false,"error":"interior NUL in output"}"#).unwrap()
-        })
-        .into_raw()
+    match CString::new(s) {
+        Ok(cs) => cs.into_raw(),
+        Err(err) => {
+            let mut bad = err.into_vec();
+            bad.zeroize();
+            CString::new(r#"{"ok":false,"error":"interior NUL in output"}"#)
+                .unwrap()
+                .into_raw()
+        }
+    }
 }
 
 fn ok_json<T: Serialize>(result: T) -> *mut c_char {
@@ -178,7 +183,8 @@ pub unsafe extern "C" fn duhcord_crypto_reel_call(request_json_utf8: *const c_ch
 #[no_mangle]
 pub unsafe extern "C" fn duhcord_crypto_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        drop(CString::from_raw(ptr));
+        let mut bytes = CString::from_raw(ptr).into_bytes_with_nul();
+        bytes.zeroize();
     }
 }
 
@@ -688,25 +694,32 @@ struct ReelChunkEntryDto {
 fn dispatch_reel(req: ReelRequest) -> Result<Value, String> {
     match req {
         ReelRequest::SealChunk {
-            master_file_key_b64,
+            mut master_file_key_b64,
             reel_id_b64,
             channel_id,
             chunk_index,
             chunk_count,
             total_bytes,
-            plaintext_b64,
+            mut plaintext_b64,
         } => {
-            let key: [u8; 32] = B64
-                .decode(master_file_key_b64)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "master_file_key must be 32 bytes")?;
+            let key_vec = Zeroizing::new(
+                B64.decode(&master_file_key_b64)
+                    .map_err(|e| e.to_string())?,
+            );
+            master_file_key_b64.zeroize();
+            let key: Zeroizing<[u8; 32]> = Zeroizing::new(
+                key_vec
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "master_file_key must be 32 bytes")?,
+            );
             let reel_id: [u8; 16] = B64
                 .decode(reel_id_b64)
                 .map_err(|e| e.to_string())?
                 .try_into()
                 .map_err(|_| "reel_id must be 16 bytes")?;
-            let plain = Zeroizing::new(B64.decode(plaintext_b64).map_err(|e| e.to_string())?);
+            let plain = Zeroizing::new(B64.decode(&plaintext_b64).map_err(|e| e.to_string())?);
+            plaintext_b64.zeroize();
             let (sealed, sha256) = seal_reel_chunk(
                 &key,
                 &reel_id,
@@ -723,7 +736,7 @@ fn dispatch_reel(req: ReelRequest) -> Result<Value, String> {
             }))
         }
         ReelRequest::OpenChunk {
-            master_file_key_b64,
+            mut master_file_key_b64,
             reel_id_b64,
             channel_id,
             chunk_index,
@@ -733,11 +746,17 @@ fn dispatch_reel(req: ReelRequest) -> Result<Value, String> {
             expected_sha256_b64,
             sealed_b64,
         } => {
-            let key: [u8; 32] = B64
-                .decode(master_file_key_b64)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "master_file_key must be 32 bytes")?;
+            let key_vec = Zeroizing::new(
+                B64.decode(&master_file_key_b64)
+                    .map_err(|e| e.to_string())?,
+            );
+            master_file_key_b64.zeroize();
+            let key: Zeroizing<[u8; 32]> = Zeroizing::new(
+                key_vec
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "master_file_key must be 32 bytes")?,
+            );
             let reel_id: [u8; 16] = B64
                 .decode(reel_id_b64)
                 .map_err(|e| e.to_string())?
@@ -768,7 +787,7 @@ fn dispatch_reel(req: ReelRequest) -> Result<Value, String> {
         ReelRequest::EncodeManifest {
             codec,
             reel_id_b64,
-            master_file_key_b64,
+            mut master_file_key_b64,
             width,
             height,
             duration_ms,
@@ -784,11 +803,17 @@ fn dispatch_reel(req: ReelRequest) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .try_into()
                 .map_err(|_| "reel_id must be 16 bytes")?;
-            let master_file_key: [u8; 32] = B64
-                .decode(master_file_key_b64)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "master_file_key must be 32 bytes")?;
+            let key_vec = Zeroizing::new(
+                B64.decode(&master_file_key_b64)
+                    .map_err(|e| e.to_string())?,
+            );
+            master_file_key_b64.zeroize();
+            let master_file_key: Zeroizing<[u8; 32]> = Zeroizing::new(
+                key_vec
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "master_file_key must be 32 bytes")?,
+            );
             let poster_jpeg = B64.decode(poster_jpeg_b64).map_err(|e| e.to_string())?;
             let mut entries = Vec::with_capacity(chunks.len());
             for ch in chunks {
@@ -809,7 +834,7 @@ fn dispatch_reel(req: ReelRequest) -> Result<Value, String> {
                 transport: ReelTransport::Discord,
                 codec: c,
                 reel_id,
-                master_file_key,
+                master_file_key: *master_file_key,
                 width,
                 height,
                 duration_ms,
@@ -819,11 +844,12 @@ fn dispatch_reel(req: ReelRequest) -> Result<Value, String> {
                 seek_table,
                 caption,
             };
-            let bytes = manifest.encode().map_err(|e| e.to_string())?;
-            Ok(json!({ "manifest_b64": B64.encode(bytes) }))
+            let bytes = Zeroizing::new(manifest.encode().map_err(|e| e.to_string())?);
+            Ok(json!({ "manifest_b64": B64.encode(bytes.as_slice()) }))
         }
-        ReelRequest::DecodeManifest { manifest_b64 } => {
-            let bytes = B64.decode(manifest_b64).map_err(|e| e.to_string())?;
+        ReelRequest::DecodeManifest { mut manifest_b64 } => {
+            let bytes = Zeroizing::new(B64.decode(&manifest_b64).map_err(|e| e.to_string())?);
+            manifest_b64.zeroize();
             let m = ReelManifest::decode(&bytes).map_err(|e| e.to_string())?;
             let chunks: Vec<ReelChunkEntryDto> = m
                 .chunks

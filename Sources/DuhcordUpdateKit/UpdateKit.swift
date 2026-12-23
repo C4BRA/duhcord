@@ -13,6 +13,10 @@ public enum UpdateKit {
     public static let serviceName = "com.duhcord.app.Updater"
     /// The voice helper, whose limits the installer also checks.
     public static let voiceServiceName = "com.duhcord.app.Voice"
+    /// The sandboxed media decoder helper.
+    public static let mediaDecoderServiceName = "com.duhcord.app.MediaDecoder"
+    /// The sandboxed v4 crypto helper.
+    public static let cryptoServiceName = "com.duhcord.app.Crypto"
     public static let appBundleIdentifier = "com.duhcord.app"
 
     /// Updates can only replace Duhcord in /Applications or ~/Applications. Shared by the app (to warn) and the

@@ -113,14 +113,17 @@ public struct VoiceAudioSettings: Codable, Equatable, Sendable {
         return min(0.25, max(0.001, raw))
     }
 
-    /// A device ID Core Audio would actually return: short, printable ASCII, with no path characters.
+    /// A device ID Core Audio would actually return: short, printable Unicode (including USB vendor names),
+    /// rejecting control characters and path-traversal sequences.
     public static func uid(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (1 ... 256).contains(trimmed.count) else { return nil }
+        guard (1 ... 256).contains(trimmed.count),
+              !trimmed.contains(".."),
+              !trimmed.contains("\\") else { return nil }
         let printable = trimmed.unicodeScalars.allSatisfy { scalar in
             let value = scalar.value
-            return value >= 0x20 && value < 0x7F && scalar != "/" && scalar != "\\"
+            return value >= 0x20 && value != 0x7F && !(0x80...0x9F).contains(value)
         }
         return printable ? trimmed : nil
     }
@@ -175,10 +178,11 @@ public enum VoiceEvent: Codable, Equatable, Sendable {
     case ended(reason: String?)
     /// Connection details, sent about once a second while the app has its details panel open.
     case stats(VoiceStats)
-    /// Go Live stream lifecycle & decoded H.264 Annex-B video frames (`V-06`).
-    case streamConnecting(streamKey: String)
-    case streamConnected(streamKey: String, endToEndEncrypted: Bool)
-    case streamVideoFrame(streamKey: String, annexB: Data, timestamp: UInt32, isKeyframe: Bool)
+    /// Sandbox-safe microphone level sample (`0...1`) reported during Settings → Voice mic testing.
+    case micTestLevel(Float)
+    /// Go Live stream lifecycle (`V-06`). Decoded video frames use the binary XPC method on `DuhcordVoiceClientProtocol`.
+    case streamConnecting(streamKey: String, isHosting: Bool)
+    case streamConnected(streamKey: String, isHosting: Bool, endToEndEncrypted: Bool)
     case streamEnded(streamKey: String, reason: String?)
 }
 
@@ -269,9 +273,14 @@ public enum PrivacyCode {
     func joinStream(_ request: Data)
     func sendStreamVideoFrame(_ annexB: Data, timestamp: UInt32, isKeyframe: Bool)
     func leaveStream()
+    /// Sandbox-safe microphone test inside the voice helper (main app never needs `audio-input` entitlement).
+    func startMicTest(_ inputDeviceUID: String?)
+    func stopMicTest()
 }
 
 /// The app's side, for events from the helper.
 @objc public protocol DuhcordVoiceClientProtocol {
     func voiceEvent(_ event: Data)
+    /// Direct binary delivery for decoded remote H.264 frames (avoids Base64/JSON serialization at 30–60 fps).
+    func streamVideoFrame(_ streamKey: String, annexB: Data, timestamp: UInt32, isKeyframe: Bool)
 }

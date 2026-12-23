@@ -285,10 +285,13 @@ extension MediaRequest {
         guard let image = activity.assets?.largeImage, !image.isEmpty else { return nil }
         if image.hasPrefix("mp:") {
             let path = image.dropFirst(3)
-            guard !path.contains(".."), let url = URL(string: "https://media.discordapp.net/\(path)") else { return nil }
+            guard let url = URL(string: "https://media.discordapp.net/\(path)"),
+                  isAllowedImageURL(url) else { return nil }
             return url
         }
-        guard !image.contains(":"), image.allSatisfy(\.isNumber), let app = activity.applicationId else { return nil }
-        return URL(string: "https://cdn.discordapp.com/app-assets/\(app)/\(image).webp?size=\(cdnSize(forPixels: pixels))")
+        guard !image.contains(":"), image.allSatisfy(\.isNumber), let app = activity.applicationId,
+              let url = URL(string: "https://cdn.discordapp.com/app-assets/\(app)/\(image).webp?size=\(cdnSize(forPixels: pixels))"),
+              isAllowedImageURL(url) else { return nil }
+        return url
     }
 }

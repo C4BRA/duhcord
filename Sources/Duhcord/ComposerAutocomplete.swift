@@ -166,6 +166,11 @@ final class ComposerAutocompleteController: NSObject, NSTableViewDataSource, NST
     private let table = NSTableView()
     private var suggestions: [Suggestion] = []
     private var activeRange: NSRange = NSRange(location: NSNotFound, length: 0)
+    nonisolated(unsafe) private var resignObserver: NSObjectProtocol?
+
+    deinit {
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+    }
 
     var isVisible: Bool { panel.isVisible && !suggestions.isEmpty }
 
@@ -270,11 +275,25 @@ final class ComposerAutocompleteController: NSObject, NSTableViewDataSource, NST
         let width = min(max(300, anchorView.bounds.width * 0.72), 420)
         let rectInWindow = anchorView.convert(anchorView.bounds, to: nil)
         let rectOnScreen = window.convertToScreen(rectInWindow)
-        let frame = NSRect(x: rectOnScreen.minX, y: rectOnScreen.maxY + 6, width: width, height: height)
+        var x = rectOnScreen.minX
+        var y = rectOnScreen.maxY + 6
+        if let vis = (window.screen ?? NSScreen.main)?.visibleFrame {
+            x = min(max(vis.minX + 6, x), vis.maxX - width - 6)
+            if y + height > vis.maxY - 6 {
+                y = max(vis.minY + 6, rectOnScreen.minY - height - 6)
+            }
+        }
+        let frame = NSRect(x: x, y: y, width: width, height: height)
         panel.setFrame(frame, display: true)
         if panel.parent !== window {
             panel.parent?.removeChildWindow(panel)
             window.addChildWindow(panel, ordered: .above)
+            if let obs = resignObserver { NotificationCenter.default.removeObserver(obs) }
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.dismiss() }
+            }
         }
         panel.orderFront(nil)
     }
@@ -334,27 +353,25 @@ final class ComposerAutocompleteController: NSObject, NSTableViewDataSource, NST
     }
 
     private func detectTrigger(in prefix: String) -> TriggerMatch? {
-        let ns = prefix as NSString
-        var idx = ns.length - 1
-        while idx >= 0 {
-            let codeUnit = ns.character(at: idx)
-            guard let scalar = UnicodeScalar(codeUnit) else { return nil }
-            let ch = Character(scalar)
+        // Walk backwards by Swift Characters so multi-unit emoji / surrogate pairs never fail trigger detection.
+        var idx = prefix.endIndex
+        while idx > prefix.startIndex {
+            idx = prefix.index(before: idx)
+            let ch = prefix[idx]
             if ch.isWhitespace || ch.isNewline { return nil }
             if ch == "@" || ch == "#" || ch == ":" {
-                // Trigger must be at start of text or preceded by whitespace/punctuation (not inside email/URL)
-                if idx > 0 {
-                    let prev = UnicodeScalar(ns.character(at: idx - 1)).map(Character.init)
-                    if let prev, !prev.isWhitespace && !prev.isNewline && prev != "(" && prev != "[" {
+                if idx > prefix.startIndex {
+                    let prev = prefix[prefix.index(before: idx)]
+                    if !prev.isWhitespace && !prev.isNewline && prev != "(" && prev != "[" {
                         return nil
                     }
                 }
-                let query = ns.substring(from: idx + 1)
+                let after = prefix.index(after: idx)
+                let query = String(prefix[after...])
                 if ch == ":" && query.count < 2 { return nil }
-                return TriggerMatch(trigger: ch, query: query.lowercased(),
-                                    range: NSRange(location: idx, length: ns.length - idx))
+                let nsRange = NSRange(idx..<prefix.endIndex, in: prefix)
+                return TriggerMatch(trigger: ch, query: query.lowercased(), range: nsRange)
             }
-            idx -= 1
         }
         return nil
     }

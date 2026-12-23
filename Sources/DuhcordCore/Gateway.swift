@@ -21,6 +21,7 @@ public enum GatewayEvent: Sendable {
     case threadDelete(ThreadDeleteEvent)
     case threadListSync(ThreadListSyncEvent)
     case guildMemberUpdate(GuildMemberUpdateEvent)
+    case guildMemberRemove(GuildMemberRemoveEvent)
     case guildRoleCreate(GuildRoleEvent)
     case guildRoleUpdate(GuildRoleEvent)
     case guildRoleDelete(GuildRoleDeleteEvent)
@@ -43,6 +44,7 @@ public enum GatewayEvent: Sendable {
     /// Someone's status or activities changed.
     case presenceUpdate(Presence)
     case relationshipAdd(Relationship)
+    case relationshipUpdate(Relationship)
     case relationshipRemove(RelationshipRemoveEvent)
     case userNoteUpdate(UserNoteUpdateEvent)
     case callCreate(DMCallEvent)
@@ -280,7 +282,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
         let withMembers = channelID != nil && ranges?.isEmpty == false
         var options: [String: Any] = [
             "typing": true,
-            "threads": withMembers,
+            "threads": true,
             "activities": withMembers,
             "member_updates": withMembers,
         ]
@@ -488,6 +490,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "THREAD_DELETE": event = d(ThreadDeleteEvent.self).map { .threadDelete($0) }
             case "THREAD_LIST_SYNC": event = d(ThreadListSyncEvent.self).map { .threadListSync($0) }
             case "GUILD_MEMBER_UPDATE": event = d(GuildMemberUpdateEvent.self).map { .guildMemberUpdate($0) }
+            case "GUILD_MEMBER_REMOVE": event = d(GuildMemberRemoveEvent.self).map { .guildMemberRemove($0) }
             case "GUILD_ROLE_CREATE": event = d(GuildRoleEvent.self).map { .guildRoleCreate($0) }
             case "GUILD_ROLE_UPDATE": event = d(GuildRoleEvent.self).map { .guildRoleUpdate($0) }
             case "GUILD_ROLE_DELETE": event = d(GuildRoleDeleteEvent.self).map { .guildRoleDelete($0) }
@@ -496,6 +499,7 @@ public final class GatewayClient: NSObject, @unchecked Sendable {
             case "GUILD_MEMBERS_CHUNK": event = d(GuildMembersChunk.self).map { .guildMembersChunk($0) }
             case "PRESENCE_UPDATE": event = d(RawPresence.self).map { .presenceUpdate($0.presence) }
             case "RELATIONSHIP_ADD": event = d(Relationship.self).map { .relationshipAdd($0) }
+            case "RELATIONSHIP_UPDATE": event = d(Relationship.self).map { .relationshipUpdate($0) }
             case "RELATIONSHIP_REMOVE": event = d(RelationshipRemoveEvent.self).map { .relationshipRemove($0) }
             case "USER_NOTE_UPDATE": event = d(UserNoteUpdateEvent.self).map { .userNoteUpdate($0) }
             case "CALL_CREATE": event = d(DMCallEvent.self).map { .callCreate($0) }

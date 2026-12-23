@@ -209,40 +209,92 @@ public enum H264RTP {
     }
 
     /// Stateful RFC 6184 depacketizer reassembling Single NAL, STAP-A, and FU-A packets into Annex-B frames.
+    /// Enforces RTP sequence continuity inside each access unit and a strict per-frame byte cap.
     public final class Depacketizer {
+        public static let maxFrameBytes = 2 * 1024 * 1024
         private var currentTimestamp: UInt32?
+        private var lastSequence: UInt16?
         private var frameBuffer: [UInt8] = []
         private var fuBuffer: [UInt8] = []
         private var inFU = false
         private var sawIDR = false
+        private var corrupted = false
         private static let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
         public init() {}
 
         public func reset() {
             currentTimestamp = nil
+            lastSequence = nil
             frameBuffer.removeAll(keepingCapacity: true)
             fuBuffer.removeAll(keepingCapacity: true)
             inFU = false
             sawIDR = false
+            corrupted = false
         }
 
-        /// Feeds one RTP video payload. Returns a complete Annex-B access unit when the marker bit ends a frame.
-        public func push(payload: [UInt8], timestamp: UInt32, marker: Bool) -> (annexB: [UInt8], timestamp: UInt32, isKeyframe: Bool)? {
+        private func clearFrame() {
+            frameBuffer.removeAll(keepingCapacity: true)
+            fuBuffer.removeAll(keepingCapacity: true)
+            inFU = false
+            sawIDR = false
+            corrupted = false
+        }
+
+        /// Feeds one RTP video payload. Returns a complete Annex-B access unit when the marker bit ends a valid frame.
+        public func push(payload: [UInt8], timestamp: UInt32, marker: Bool,
+                         sequence: UInt16? = nil) -> (annexB: [UInt8], timestamp: UInt32, isKeyframe: Bool)? {
             guard !payload.isEmpty else { return nil }
-            if let cur = currentTimestamp, cur != timestamp {
-                // New frame started without seeing previous marker: drop incomplete old buffer.
+            let sameFrame = (currentTimestamp == timestamp)
+            if !sameFrame {
+                // New frame started: discard any incomplete prior access unit.
+                clearFrame()
+                currentTimestamp = timestamp
+            }
+
+            if let seq = sequence {
+                if sameFrame, let prev = lastSequence {
+                    let delta = Int16(bitPattern: seq &- prev)
+                    if delta <= 0 {
+                        // Duplicate or out-of-order stale packet.
+                        return nil
+                    }
+                    if delta > 1 {
+                        // Packet loss mid-frame: mark access unit corrupted so we don't emit broken NALUs.
+                        corrupted = true
+                        frameBuffer.removeAll(keepingCapacity: true)
+                        fuBuffer.removeAll(keepingCapacity: true)
+                        inFU = false
+                    }
+                }
+                lastSequence = seq
+            }
+
+            if corrupted {
+                if marker { clearFrame() }
+                return nil
+            }
+
+            let nalType = payload[0] & 0x1F
+            if nalType != 28 && inFU {
+                // Previous FU-A never terminated before a new NAL arrived: discard corrupted frame.
+                corrupted = true
                 frameBuffer.removeAll(keepingCapacity: true)
                 fuBuffer.removeAll(keepingCapacity: true)
                 inFU = false
-                sawIDR = false
+                if marker { clearFrame() }
+                return nil
             }
-            currentTimestamp = timestamp
 
-            let nalType = payload[0] & 0x1F
             switch nalType {
             case 1...23:
                 // Single NAL Unit
+                guard frameBuffer.count + Self.startCode.count + payload.count <= Self.maxFrameBytes else {
+                    corrupted = true
+                    frameBuffer.removeAll(keepingCapacity: true)
+                    if marker { clearFrame() }
+                    return nil
+                }
                 if nalType == 5 { sawIDR = true }
                 frameBuffer.append(contentsOf: Self.startCode)
                 frameBuffer.append(contentsOf: payload)
@@ -253,6 +305,12 @@ public enum H264RTP {
                     let size = (Int(payload[offset]) << 8) | Int(payload[offset + 1])
                     offset += 2
                     guard size > 0, offset + size <= payload.count else { break }
+                    guard frameBuffer.count + Self.startCode.count + size <= Self.maxFrameBytes else {
+                        corrupted = true
+                        frameBuffer.removeAll(keepingCapacity: true)
+                        if marker { clearFrame() }
+                        return nil
+                    }
                     let slice = payload[offset..<(offset + size)]
                     if (slice.first ?? 0) & 0x1F == 5 { sawIDR = true }
                     frameBuffer.append(contentsOf: Self.startCode)
@@ -267,7 +325,22 @@ public enum H264RTP {
                 let start = (fuHeader & 0x80) != 0
                 let end = (fuHeader & 0x40) != 0
                 let origType = fuHeader & 0x1F
+                let fragBytes = payload.count - 2
                 if start {
+                    if inFU {
+                        corrupted = true
+                        frameBuffer.removeAll(keepingCapacity: true)
+                        fuBuffer.removeAll(keepingCapacity: true)
+                        inFU = false
+                        if marker { clearFrame() }
+                        return nil
+                    }
+                    guard frameBuffer.count + Self.startCode.count + 1 + fragBytes <= Self.maxFrameBytes else {
+                        corrupted = true
+                        frameBuffer.removeAll(keepingCapacity: true)
+                        if marker { clearFrame() }
+                        return nil
+                    }
                     fuBuffer.removeAll(keepingCapacity: true)
                     let reconstructedHeader = (fuIndicator & 0xE0) | origType
                     fuBuffer.append(reconstructedHeader)
@@ -275,7 +348,21 @@ public enum H264RTP {
                     inFU = true
                     if origType == 5 { sawIDR = true }
                 } else if inFU {
+                    guard frameBuffer.count + fuBuffer.count + Self.startCode.count + fragBytes <= Self.maxFrameBytes else {
+                        corrupted = true
+                        frameBuffer.removeAll(keepingCapacity: true)
+                        fuBuffer.removeAll(keepingCapacity: true)
+                        inFU = false
+                        if marker { clearFrame() }
+                        return nil
+                    }
                     fuBuffer.append(contentsOf: payload[2...])
+                } else {
+                    // Continuation fragment without start: missing start packet.
+                    corrupted = true
+                    frameBuffer.removeAll(keepingCapacity: true)
+                    if marker { clearFrame() }
+                    return nil
                 }
                 if end && inFU {
                     frameBuffer.append(contentsOf: Self.startCode)
@@ -287,14 +374,10 @@ public enum H264RTP {
                 break
             }
 
-            guard marker, !frameBuffer.isEmpty else { return nil }
-            let completed = frameBuffer
-            let keyframe = sawIDR
-            frameBuffer.removeAll(keepingCapacity: true)
-            fuBuffer.removeAll(keepingCapacity: true)
-            inFU = false
-            sawIDR = false
-            return (completed, timestamp, keyframe)
+            guard marker else { return nil }
+            defer { clearFrame() }
+            guard !corrupted, !inFU, !frameBuffer.isEmpty else { return nil }
+            return (frameBuffer, timestamp, sawIDR)
         }
     }
 }

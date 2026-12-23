@@ -42,10 +42,10 @@ public actor RESTClient {
         return try decoder.decode(LossyArray<Message>.self, from: data).elements
     }
 
-    /// Marks a channel manually unread starting from `messageID`.
+    /// Marks a channel manually unread starting before `messageID` (caller passes the preceding cursor ID).
     public func markUnread(channelID: Snowflake, messageID: Snowflake) async throws {
         _ = try await request("POST", "/channels/\(channelID)/messages/\(messageID)/ack",
-                              body: ["manual": true, "mention_count": 1] as [String: Any])
+                              body: ["manual": true, "mention_count": 0] as [String: Any])
     }
 
     /// Forwards `sourceMessageID` from `sourceChannelID` into `targetChannelID` (`message_reference.type = 1`).
@@ -67,12 +67,10 @@ public actor RESTClient {
 
     // MARK: - Polls (`M-16`)
 
-    public func votePollAnswer(_ answerID: Int, on messageID: Snowflake, in channelID: Snowflake) async throws {
-        _ = try await request("PUT", "/channels/\(channelID)/polls/\(messageID)/answers/\(answerID)")
-    }
-
-    public func unvotePollAnswer(_ answerID: Int, on messageID: Snowflake, in channelID: Snowflake) async throws {
-        _ = try await request("DELETE", "/channels/\(channelID)/polls/\(messageID)/answers/\(answerID)")
+    /// Sets the current user's selected poll answer IDs via Discord's `PUT .../answers/@me` endpoint.
+    public func setPollAnswers(_ answerIDs: [Int], on messageID: Snowflake, in channelID: Snowflake) async throws {
+        _ = try await request("PUT", "/channels/\(channelID)/polls/\(messageID)/answers/@me",
+                              body: ["answer_ids": answerIDs])
     }
 
     // MARK: - Server & DM Search (`M-07`)
@@ -96,7 +94,7 @@ public actor RESTClient {
         } else {
             throw RESTError.invalidResponse
         }
-        let data = try await request("GET", path, query: query)
+        let data = try await request("GET", path, query: query, retryOnAccepted: true)
         return try decoder.decode(MessageSearchResult.self, from: data)
     }
 
@@ -129,10 +127,10 @@ public actor RESTClient {
     }
 
     public func archivedThreads(in channelID: Snowflake, isPrivate: Bool = false) async throws -> [Channel] {
-        struct Response: Decodable { let threads: [Channel] }
+        struct Response: Decodable { let threads: LossyArray<Channel> }
         let segment = isPrivate ? "private" : "public"
         let data = try await request("GET", "/channels/\(channelID)/threads/archived/\(segment)")
-        return (try? decoder.decode(Response.self, from: data).threads) ?? []
+        return try decoder.decode(Response.self, from: data).threads.elements
     }
 
     /// Creates a new post (thread with starter message) inside a Forum (`15`) or Media (`16`) channel (`C-05`).
@@ -614,13 +612,25 @@ public actor RESTClient {
 
     // MARK: - Friends & Relationships (`S-01`), Profile Editors (`S-02`), Group DMs (`S-04`), Notes (`S-05`), Mentions (`S-06`)
 
-    /// Sends a friend request by Discord username (e.g. `"alice"` or `"alice#1234"`).
+    /// Sends a friend request by Discord username (e.g. `"alice"` or `"alice#0001"`).
     public func sendFriendRequest(username: String) async throws {
         let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(separator: "#", maxSplits: 1).map(String.init)
-        var body: [String: Any] = ["username": parts[0]]
-        if parts.count == 2, let disc = Int(parts[1]) {
-            body["discriminator"] = disc
+        guard !trimmed.isEmpty else {
+            throw RESTError.http(status: 400, message: "Enter a Discord username.")
+        }
+        let parts = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let handle = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !handle.isEmpty else {
+            throw RESTError.http(status: 400, message: "Enter a valid Discord username.")
+        }
+        var body: [String: Any] = ["username": handle]
+        if parts.count == 2 {
+            let disc = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !disc.isEmpty && disc != "0" {
+                body["discriminator"] = disc
+            } else {
+                body["discriminator"] = NSNull()
+            }
         } else {
             body["discriminator"] = NSNull()
         }
@@ -741,20 +751,34 @@ public actor RESTClient {
         _ = try await request("DELETE", "/guilds/\(guildID)/roles/\(roleID)")
     }
 
+    private struct MemberSearchResponse: Decodable {
+        struct Entry: Decodable { let member: Member }
+        let members: LossyArray<Entry>
+    }
+
     public func guildMembers(in guildID: Snowflake, limit: Int = 100, after: Snowflake? = nil) async throws -> [Member] {
-        var query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 1000)))]
-        if let after { query.append(URLQueryItem(name: "after", value: after)) }
-        let data = try await request("GET", "/guilds/\(guildID)/members", query: query)
-        return try decoder.decode(LossyArray<Member>.self, from: data).elements
+        var body: [String: Any] = ["limit": min(max(limit, 1), 1000)]
+        if let after {
+            body["after"] = ["user_id": after]
+        }
+        let data = try await request("POST", "/guilds/\(guildID)/members-search", body: body, retryOnAccepted: true)
+        return try decoder.decode(MemberSearchResponse.self, from: data).members.elements.map(\.member)
     }
 
     public func searchGuildMembers(in guildID: Snowflake, query: String, limit: Int = 50) async throws -> [Member] {
-        let q = [
-            URLQueryItem(name: "query", value: query),
-            URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100))),
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return try await guildMembers(in: guildID, limit: limit)
+        }
+        let body: [String: Any] = [
+            "limit": min(max(limit, 1), 100),
+            "or_query": [
+                "usernames": ["or_query": [trimmed]],
+                "nick": ["or_query": [trimmed]],
+            ] as [String: Any],
         ]
-        let data = try await request("GET", "/guilds/\(guildID)/members/search", query: q)
-        return try decoder.decode(LossyArray<Member>.self, from: data).elements
+        let data = try await request("POST", "/guilds/\(guildID)/members-search", body: body, retryOnAccepted: true)
+        return try decoder.decode(MemberSearchResponse.self, from: data).members.elements.map(\.member)
     }
 
     public func updateMember(_ userID: Snowflake, in guildID: Snowflake, nick: String?? = nil,
@@ -924,6 +948,28 @@ public actor RESTClient {
         captchaCooldownUntil = nil
     }
 
+    /// Builds a Discord API URL preserving already percent-encoded path segments (such as Unicode reaction emoji).
+    public static func buildURL(path: String, query: [URLQueryItem] = []) -> URL? {
+        guard var components = URLComponents(url: ClientIdentity.apiBase, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let trimmed = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let base = components.percentEncodedPath.hasSuffix("/")
+            ? String(components.percentEncodedPath.dropLast())
+            : components.percentEncodedPath
+        components.percentEncodedPath = trimmed.isEmpty ? base : "\(base)/\(trimmed)"
+        if !query.isEmpty { components.queryItems = query }
+        return components.url
+    }
+
+    private func majorParameter(for path: String) -> String {
+        let parts = path.split(separator: "/").map(String.init)
+        if parts.count >= 2, (parts[0] == "channels" || parts[0] == "guilds") {
+            return "\(parts[0]):\(parts[1])"
+        }
+        return "global"
+    }
+
     private func routeKey(method: String, path: String) -> String {
         let parts = path.split(separator: "/").map(String.init)
         if parts.count >= 2, (parts[0] == "channels" || parts[0] == "guilds") {
@@ -944,13 +990,15 @@ public actor RESTClient {
     }
 
     private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Any? = nil,
-                         uploadFile: (url: URL, contentType: String)? = nil, attempt: Int = 0) async throws -> Data {
+                         uploadFile: (url: URL, contentType: String)? = nil,
+                         retryOnAccepted: Bool = false, attempt: Int = 0) async throws -> Data {
         let route = routeKey(method: method, path: path)
         try await waitForRouteBucket(route)
-        var components = URLComponents(url: ClientIdentity.apiBase.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
-        if !query.isEmpty { components.queryItems = query }
+        guard let url = Self.buildURL(path: path, query: query) else {
+            throw RESTError.invalidResponse
+        }
 
-        var req = URLRequest(url: components.url!)
+        var req = URLRequest(url: url)
         req.httpMethod = method
         if uploadFile != nil { req.timeoutInterval = 300 }
         if let token { req.setValue(token, forHTTPHeaderField: "Authorization") }
@@ -969,6 +1017,12 @@ public actor RESTClient {
         rememberRateLimit(http, method: method, path: path, route: route, body: data)
 
         switch http.statusCode {
+        case 202 where retryOnAccepted && attempt < 4:
+            let wait = (try? decoder.decode(RateLimited.self, from: data).retryAfter) ?? 1.5
+            try await Task.sleep(nanoseconds: UInt64(min(max(wait, 0.5), 10) * 1_000_000_000))
+            return try await request(
+                method, path, query: query, body: body, uploadFile: uploadFile,
+                retryOnAccepted: true, attempt: attempt + 1)
         case 200..<300:
             return data
         case 401:
@@ -983,7 +1037,8 @@ public actor RESTClient {
             // Clamped so a bogus value can't overflow the sleep or stall a request for hours.
             try await Task.sleep(nanoseconds: UInt64(min(max(wait, 0.2), 60) * 1_000_000_000))
             return try await request(
-                method, path, query: query, body: body, uploadFile: uploadFile, attempt: attempt + 1)
+                method, path, query: query, body: body, uploadFile: uploadFile,
+                retryOnAccepted: retryOnAccepted, attempt: attempt + 1)
         default:
             let body = try? decoder.decode(ErrorBody.self, from: data)
             if body?.captchaKey != nil {
@@ -1020,8 +1075,9 @@ public actor RESTClient {
            let resetAfter = http.value(forHTTPHeaderField: "X-RateLimit-Reset-After").flatMap(Double.init) {
             let slot = BucketSlot(remaining: remaining, resetAt: now.addingTimeInterval(resetAfter))
             if let bucket = http.value(forHTTPHeaderField: "X-RateLimit-Bucket"), !bucket.isEmpty {
-                routeToBucket[route] = bucket
-                bucketSlots[bucket] = slot
+                let scopedBucket = "\(bucket):\(majorParameter(for: path))"
+                routeToBucket[route] = scopedBucket
+                bucketSlots[scopedBucket] = slot
             }
             let parts = path.split(separator: "/").map(String.init)
             if method == "POST", parts.count == 3, parts[0] == "channels", parts[2] == "messages" {

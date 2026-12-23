@@ -147,12 +147,22 @@ final class StandardImagePreviewWindow: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             if let data = await CappedDownload.data(from: url, limit: SavedMediaVault.maxItemBytes) {
                 self.rawData = data
-                if let img = NSImage(data: data) {
-                    self.imageView.image = img
-                    self.updateImageFrame()
-                }
                 let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
                 self.statusLabel.stringValue = sizeStr
+                if self.isGIF {
+                    if let img = NSImage(data: data) {
+                        self.imageView.image = img
+                        self.updateImageFrame()
+                    }
+                } else {
+                    let allowed = [UTType.png.identifier, UTType.jpeg.identifier, UTType.webP.identifier, UTType.gif.identifier, UTType.heic.identifier]
+                    MediaDecoderClient.shared.decode(data, maxPixel: 4096, allowedTypes: allowed,
+                                                     maxSourcePixels: 8192, pointSize: self.imageView.image?.size ?? NSSize(width: 1024, height: 1024)) { [weak self] decoded in
+                        guard let self, let decoded else { return }
+                        self.imageView.image = decoded
+                        self.updateImageFrame()
+                    }
+                }
             } else {
                 self.statusLabel.stringValue = ""
             }
@@ -199,8 +209,12 @@ final class StandardImagePreviewWindow: NSWindowController, NSWindowDelegate {
 
     @objc private func saveToDisk() {
         guard let window else { return }
-        let data = rawData ?? imageView.image?.tiffRepresentation
-        guard let data else { return }
+        let fallbackPNG: Data? = {
+            guard let tiff = imageView.image?.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff) else { return nil }
+            return rep.representation(using: .png, properties: [:])
+        }()
+        guard let data = rawData ?? fallbackPNG else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedName.contains(".") ? suggestedName : "\(suggestedName).\(isGIF ? "gif" : "png")"
         panel.beginSheetModal(for: window) { response in
@@ -216,8 +230,12 @@ final class StandardImagePreviewWindow: NSWindowController, NSWindowDelegate {
             do {
                 if let data = self.rawData {
                     _ = try await SavedMediaVault.shared.saveFromData(data, suggestedName: self.suggestedName, isGIF: self.isGIF)
-                } else if let url = self.openURL ?? self.sourceURL {
+                } else if let url = [self.openURL, self.sourceURL].compactMap({ $0 }).first(where: {
+                    MediaRequest.isAllowedImageURL($0) || MediaRequest.isAllowedAttachmentURL($0)
+                }) {
                     _ = try await SavedMediaVault.shared.saveFromRemoteURL(url, suggestedName: self.suggestedName, isGIF: self.isGIF)
+                } else {
+                    throw SavedMediaError.downloadFailed
                 }
                 self.statusLabel.stringValue = "Saved to Library ✓"
             } catch {
@@ -229,6 +247,10 @@ final class StandardImagePreviewWindow: NSWindowController, NSWindowDelegate {
     @objc private func openInBrowser() {
         guard let openURL else { return }
         LinkOpener.open(openURL, shownText: nil, from: window)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        updateImageFrame()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -361,8 +383,12 @@ final class AudioAttachmentView: NSView, Playable {
     private var player: AVPlayer?
     private var loader: StreamingLoader?
     private var timeObserver: Any?
-    private var endObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var endObserver: NSObjectProtocol?
     private var totalSeconds: Double = 0
+
+    deinit {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -419,6 +445,10 @@ final class AudioAttachmentView: NSView, Playable {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     func configure(_ attachment: Attachment) {
+        if self.attachment?.id == attachment.id && player != nil {
+            refreshColors()
+            return
+        }
         stopPlayback()
         self.attachment = attachment
         totalSeconds = attachment.durationSecs ?? 0
@@ -542,8 +572,14 @@ final class PollCardView: NSView {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     static func estimatedHeight(for poll: Poll) -> CGFloat {
-        // Header (~24) + answers (each 34 + 6 gap) + footer (~22) + padding (20)
-        return 24 + CGFloat(poll.answers.count) * 40 + 22 + 24
+        let qText = "📊 " + (poll.question.text ?? "Poll")
+        let qRect = (qText as NSString).boundingRect(
+            with: NSSize(width: 376, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: Theme.boldFont]
+        )
+        let qHeight = max(24, ceil(qRect.height) + 4)
+        return qHeight + CGFloat(poll.answers.count) * 40 + 22 + 28
     }
 
     func configure(_ poll: Poll) {
@@ -908,16 +944,23 @@ final class ForwardMessageSheetController: NSViewController, NSTableViewDataSour
     private var allTargets: [Target] = []
     private var filtered: [Target] = []
 
-    init(message: Message, session: DiscordSession) {
+    init(message: Message, session: DiscordSession, privateV4: PrivateV4Controller? = nil) {
         self.message = message
         self.session = session
         super.init(nibName: nil, bundle: nil)
         let store = session.store
-        var targets: [Target] = store.privateChannels.map {
-            Target(channelID: $0.id, title: $0.displayName, subtitle: "Direct Message", symbol: "person.fill")
+        func isAllowedPlaintextTarget(_ channelID: Snowflake) -> Bool {
+            guard let privateV4 else { return true }
+            return !privateV4.isChannelPrivate(channelID) && !privateV4.mustBlockPlaintext(in: channelID)
         }
+        var targets: [Target] = store.privateChannels
+            .filter { isAllowedPlaintextTarget($0.id) }
+            .map {
+                Target(channelID: $0.id, title: $0.displayName, subtitle: "Direct Message", symbol: "person.fill")
+            }
         for guild in store.orderedGuilds {
-            for case .channel(let c) in store.channelList(guildID: guild.id) where store.canSendMessages(in: c.id) {
+            for case .channel(let c) in store.channelList(guildID: guild.id)
+                where !c.isForumOrMedia && store.canSendMessages(in: c.id) && isAllowedPlaintextTarget(c.id) {
                 targets.append(Target(channelID: c.id, title: "#\(c.displayName)", subtitle: guild.name, symbol: "number"))
             }
         }

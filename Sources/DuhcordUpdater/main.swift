@@ -112,16 +112,30 @@ final class Installer: NSObject, DuhcordUpdaterProtocol {
             [sandbox, network, "com.apple.security.files.user-selected.read-write"],
         ], name: "the app")
         // The helpers inside keep their own limits: this one with none at all, the voice helper with network and
-        // microphone access, and the optional media decoder with only the app sandbox.
+        // microphone access, and the media decoder and crypto helpers with only the app sandbox.
         let services = url.appendingPathComponent("Contents/XPCServices")
+        let allowedServices: Set<String> = [
+            UpdateKit.serviceName + ".xpc",
+            UpdateKit.voiceServiceName + ".xpc",
+            UpdateKit.mediaDecoderServiceName + ".xpc",
+            UpdateKit.cryptoServiceName + ".xpc",
+        ]
+        guard let presentServices = try? fileManager.contentsOfDirectory(atPath: services.path),
+              Set(presentServices).isSubset(of: allowedServices) else {
+            throw UpdateError.invalidApp("unexpected helper services inside the app")
+        }
         try checkLimits(at: services.appendingPathComponent(UpdateKit.serviceName + ".xpc"), entitlements: [], name: "the installer")
         let voice = services.appendingPathComponent(UpdateKit.voiceServiceName + ".xpc")
         if fileManager.fileExists(atPath: voice.path) {
             try checkLimits(at: voice, entitlements: [sandbox, network, "com.apple.security.device.audio-input"], name: "the voice helper")
         }
-        let mediaDecoder = services.appendingPathComponent("com.duhcord.app.MediaDecoder.xpc")
+        let mediaDecoder = services.appendingPathComponent(UpdateKit.mediaDecoderServiceName + ".xpc")
         if fileManager.fileExists(atPath: mediaDecoder.path) {
             try checkLimits(at: mediaDecoder, entitlements: [sandbox], name: "the media decoder")
+        }
+        let crypto = services.appendingPathComponent(UpdateKit.cryptoServiceName + ".xpc")
+        if fileManager.fileExists(atPath: crypto.path) {
+            try checkLimits(at: crypto, entitlements: [sandbox], name: "the crypto helper")
         }
         guard Self.version(of: url) == expectedVersion else { throw UpdateError.invalidApp("version doesn't match the manifest") }
     }
